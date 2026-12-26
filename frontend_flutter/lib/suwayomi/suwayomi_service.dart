@@ -82,6 +82,8 @@ class SuwayomiService extends ChangeNotifier {
   String? managedNotice;
 
   bool initialized = false;
+  bool _preferencesOnly = false;
+  bool get isEmbeddedMode => _preferencesOnly;
   int _activeLoads = 0;
   bool get loading => _activeLoads > 0;
   String? lastError;
@@ -382,9 +384,10 @@ class SuwayomiService extends ChangeNotifier {
     return 4567;
   }
 
-  Future<void> init() async {
+  Future<void> init({bool preferencesOnly = false}) async {
     if (initialized) return;
     initialized = true;
+    _preferencesOnly = preferencesOnly;
     final prefs = await SharedPreferences.getInstance();
     serverUrl = prefs.getString('suwayomi_url') ?? serverUrl;
     authMode = SuwayomiAuthMode.fromWire(prefs.getString('suwayomi_auth_mode'));
@@ -514,6 +517,10 @@ class SuwayomiService extends ChangeNotifier {
         prefs.getBool('suwayomi_disable_non_ascii_filenames') ?? false;
     includeChapterUrlHash =
         prefs.getBool('suwayomi_include_chapter_url_hash') ?? true;
+    if (preferencesOnly) {
+      notifyListeners();
+      return;
+    }
     _rebuildClient();
     final connected = await checkConnection();
     if (!connected &&

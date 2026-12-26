@@ -69,8 +69,8 @@ dependencies:
     git:
       url: https://github.com/wgh136/webdav_client
       ref: main
-  dio_http2_adapter: 2.3.1+1
   sqlite3: 2.1.0
+  archive: ^3.6.1
   sqlite3_flutter_libs: ">=0.5.25 <0.6.0"
   zip_flutter:
     git:
@@ -121,6 +121,7 @@ dependencies:
   unorm_dart: ^0.3.2
   ffi: ^2.2.0
   flutter_avif: ^1.0.1
+  flutter_avif_platform_interface: ^1.0.1
 
 dev_dependencies:
   flutter_test:

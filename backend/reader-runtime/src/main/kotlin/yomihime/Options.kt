@@ -1,0 +1,173 @@
+package yomihime
+
+import android.app.Application
+import androidx.preference.*
+import eu.kanade.tachiyomi.source.ConfigurableSource
+import eu.kanade.tachiyomi.source.sourcePreferences
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.serialization.json.*
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
+
+private fun strings(values: Array<*>?) = buildJsonArray {
+    values?.forEach { add(it.toString()) }
+}
+
+fun filterOptions(filters: List<*>, changes: JsonObject? = null, prefix: String = ""): JsonArray = buildJsonArray {
+    filters.forEachIndexed { i, f ->
+        if (f !is Filter<*>) return@forEachIndexed
+        val id = "$prefix$i"
+        val change = changes?.get(id)?.takeUnless { it == JsonNull }
+        addJsonObject {
+            put("name", f.name)
+            put("key", id)
+            when (f) {
+                is Filter.Select<*> -> {
+                    put("type", "choice")
+                    put("labels", strings(f.values))
+                    if (change != null) f.state = change.jsonPrimitive.int.also { require(it in f.values.indices) }
+                    put("value", f.state)
+                }
+                is Filter.Text -> {
+                    put("type", "text")
+                    if (change != null) f.state = change.jsonPrimitive.content
+                    put("value", f.state)
+                }
+                is Filter.CheckBox -> {
+                    put("type", "bool")
+                    if (change != null) f.state = change.jsonPrimitive.boolean
+                    put("value", f.state)
+                }
+                is Filter.TriState -> {
+                    put("type", "choice")
+                    put("labels", strings(arrayOf("不限", "包含", "排除")))
+                    if (change != null) f.state = change.jsonPrimitive.int.also { require(it in 0..2) }
+                    put("value", f.state)
+                }
+                is Filter.Sort -> {
+                    put("type", "choice")
+                    put("labels", strings(f.values.flatMap { listOf("$it ↑", "$it ↓") }.toTypedArray()))
+                    if (change != null) {
+                        val n = change.jsonPrimitive.int
+                        require(n in 0 until f.values.size * 2)
+                        f.state = Filter.Sort.Selection(n / 2, n % 2 == 0)
+                    }
+                    f.state?.let { put("value", it.index * 2 + if (it.ascending) 0 else 1) }
+                }
+                else -> put("type", "heading")
+            }
+        }
+        if (f is Filter.Group<*>) filterOptions(f.state, changes, "$id.").forEach { add(it) }
+    }
+}
+
+fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonElement {
+    if (source !is ConfigurableSource) return JsonArray(emptyList())
+    val screen = PreferenceScreen(app)
+    screen.sharedPreferences = source.sourcePreferences()
+    source.setupPreferenceScreen(screen)
+    if (edit != null) {
+        val p = screen.preferences.single { it.key == edit.getValue("key").jsonPrimitive.content }
+        require(p.isEnabled && p.javaClass.name == edit.getValue("class").jsonPrimitive.content)
+        val raw = edit.getValue("value")
+        val value: Any = when (p) {
+            is TwoStatePreference -> raw.jsonPrimitive.boolean
+            is MultiSelectListPreference -> raw.jsonArray.map { it.jsonPrimitive.content }.toSet().also { set ->
+                require(p.entryValues.orEmpty().map { it.toString() }.containsAll(set))
+            }
+            is ListPreference -> raw.jsonPrimitive.content.also { v -> require(p.entryValues.orEmpty().any { it.toString() == v }) }
+            is EditTextPreference -> raw.jsonPrimitive.content
+            else -> error("Unsupported preference")
+        }
+        require(p.callChangeListener(value)) { "图源没有接受该值，请重新打开设置检查" }
+        // The caller restarts the worker immediately to rebuild cached source clients.
+        // Android's asynchronous apply() can be lost before the new worker starts.
+        val editor = requireNotNull(p.sharedPreferences).edit()
+        when (value) {
+            is Boolean -> editor.putBoolean(p.key, value)
+            is String -> editor.putString(p.key, value)
+            is Set<*> -> editor.putStringSet(p.key, value.filterIsInstance<String>().toSet())
+            else -> error("Invalid preference type")
+        }
+        check(editor.commit()) { "无法保存图源选项" }
+        return JsonPrimitive(true)
+    }
+    return buildJsonArray {
+        screen.preferences.forEach { pref ->
+            addJsonObject {
+                put("name", (pref.title ?: pref.key ?: "").toString())
+                put("class", pref.javaClass.name)
+                put("key", pref.key.orEmpty())
+                put("enabled", pref.isEnabled && !pref.key.isNullOrEmpty())
+                val value = pref.currentValue
+                when (pref) {
+                    is TwoStatePreference -> { put("type", "bool"); put("value", value == true) }
+                    is MultiSelectListPreference -> {
+                        put("type", "multi")
+                        put("labels", strings(pref.entries))
+                        put("values", strings(pref.entryValues))
+                        put("value", buildJsonArray { (value as? Set<*>)?.forEach { add(it.toString()) } })
+                    }
+                    is ListPreference -> {
+                        put("type", "choice")
+                        put("labels", strings(pref.entries))
+                        put("values", strings(pref.entryValues))
+                        put("value", value?.toString().orEmpty())
+                    }
+                    is EditTextPreference -> {
+                        put("type", "text")
+                        put("value", value?.toString().orEmpty())
+                    }
+                    else -> put("type", "heading")
+                }
+            }
+        }
+    }
+}
+
+internal fun cookieDomainMatches(requestHost: String, cookieDomain: String?): Boolean {
+    val host = requestHost.lowercase().trim()
+    if (host.isEmpty()) return false
+    if (cookieDomain.isNullOrBlank()) return true
+    val trimmed = cookieDomain.lowercase().trim()
+    if (trimmed.contains("..") || trimmed.any { it.isWhitespace() || it == '/' || it == ':' }) return false
+    val normalized = trimmed.removePrefix(".")
+    if (normalized.isEmpty()) return false
+    val isIp = host.all { it.isDigit() || it == '.' } || host.contains(':')
+    return if (isIp) host == normalized else host == normalized || host.endsWith(".$normalized")
+}
+
+fun importSession(source: HttpSource, session: JsonObject): Int {
+    val url = source.baseUrl.toHttpUrl()
+    val sessionUrl = session.getValue("url").jsonPrimitive.content
+    require(url.isHttps) { "仅允许 HTTPS 图源导入会话" }
+    require(url.toString() == sessionUrl) { "会话地址与当前图源不匹配" }
+    val now = System.currentTimeMillis()
+    val cookies = session.getValue("cookies").jsonArray.mapNotNull {
+        val c = it.jsonObject
+        val domain = c["domain"]?.jsonPrimitive?.contentOrNull
+        if (!cookieDomainMatches(url.host, domain)) return@mapNotNull null
+        val expiry = c["expires"]?.jsonPrimitive?.longOrNull
+        if (expiry != null && expiry <= now) return@mapNotNull null
+        val name = c["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val value = c["value"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val path = c["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        if (name.isEmpty() || !path.startsWith('/')) return@mapNotNull null
+        try {
+            Cookie.Builder().hostOnlyDomain(url.host).secure()
+                .name(name)
+                .value(value)
+                .path(path)
+                .apply {
+                    if (expiry != null) expiresAt(expiry)
+                    if (c["httpOnly"]?.jsonPrimitive?.booleanOrNull == true) httpOnly()
+                }.build()
+        } catch (_: IllegalArgumentException) {
+            // Never propagate cookie names or values in error messages.
+            throw IllegalArgumentException("会话包含无效的 Cookie 字段")
+        }
+    }
+    source.client.cookieJar.saveFromResponse(url, cookies)
+    return cookies.size
+}

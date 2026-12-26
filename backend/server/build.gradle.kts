@@ -132,6 +132,7 @@ sourceSets {
             srcDir("build/generated/src/main/resources")
         }
         kotlin {
+            srcDir("../extension-api/src/main/kotlin")
             srcDir("build/generated/src/main/kotlin")
         }
     }

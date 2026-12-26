@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_avif_platform_interface/flutter_avif_platform_interface.dart';
+import 'windows_avif.dart';
 
 int _avifDecoderSeq = 0;
 FlutterAvif? _fallbackAvifApi;
@@ -40,6 +41,9 @@ FlutterAvif _ensureAvifApi() {
   }
 }
 
+const int _maxAvifPixels = 48000000;
+const int _maxFtypScanBytes = 256;
+
 /// Returns `true` when [bytes] begins with an ISO BMFF `ftyp` box declaring
 /// an AVIF (`avif`, `avis`, `avio`) brand.
 bool isAvifBytes(Uint8List bytes) {
@@ -52,9 +56,14 @@ bool isAvifBytes(Uint8List bytes) {
     return false;
   }
   final boxSize =
-      (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+      ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3])
+          .toUnsigned(32);
+  // Box sizes 1..11 are malformed/extended sizes where bytes 8..11 are not a major brand.
+  if (boxSize >= 1 && boxSize < 12) return false;
+  final cappedLength =
+      bytes.length < _maxFtypScanBytes ? bytes.length : _maxFtypScanBytes;
   final scanEnd =
-      boxSize >= 12 && boxSize <= bytes.length ? boxSize : bytes.length;
+      boxSize >= 12 && boxSize < cappedLength ? boxSize : cappedLength;
   // Major brand (8..11) and compatible brands (16, 20, ...).
   bool matchesBrand(int offset) {
     if (offset + 4 > bytes.length) return false;
@@ -100,12 +109,28 @@ class _OwnedRawImageCodec implements ui.Codec {
   }
 }
 
-/// Decodes AVIF image bytes into a Flutter engine [ui.Codec] using the bundled
-/// `flutter_avif` native decoder (`libavif` + `dav1d`).
+/// Prefers the Windows image codec and falls back to bundled libavif.
 ///
 /// The underlying [ui.ImageDescriptor] and [ui.ImmutableBuffer] are retained
 /// until the returned codec's [ui.Codec.dispose] is invoked.
 Future<ui.Codec> decodeAvifToCodec(Uint8List bytes) async {
+  if (bytes.length < 16 || !isAvifBytes(bytes)) {
+    throw FormatException('Invalid or truncated AVIF data (${bytes.length}B)');
+  }
+  if (Platform.isWindows) {
+    try {
+      final decoded = await decodeWindowsAvif(bytes);
+      if (decoded != null &&
+          decoded.width > 0 &&
+          decoded.height > 0 &&
+          decoded.width * decoded.height <= _maxAvifPixels &&
+          decoded.data.length >= decoded.width * decoded.height * 4) {
+        return await _rawCodec(decoded.data, decoded.width, decoded.height);
+      }
+    } catch (_) {
+      // Some Windows installations lack HEIF/AV1 support or fail on corrupt streams.
+    }
+  }
   final key = 'yomihime_avif_${_avifDecoderSeq++}';
   final api = _ensureAvifApi();
   var initialized = false;
@@ -113,44 +138,55 @@ Future<ui.Codec> decodeAvifToCodec(Uint8List bytes) async {
     final info = await api.initMemoryDecoder(key: key, avifBytes: bytes);
     initialized = true;
     if (info.imageCount <= 0) {
-      throw StateError(
+      throw FormatException(
         'AVIF decoder returned empty image sequence (count=${info.imageCount})',
       );
     }
     final frame = await api.getNextFrame(key: key);
-    if (frame.width <= 0 || frame.height <= 0 || frame.data.isEmpty) {
-      throw StateError(
-        'AVIF decoder returned empty frame (${frame.width}x${frame.height}, bytes=${frame.data.length})',
+    if (frame.width <= 0 ||
+        frame.height <= 0 ||
+        frame.width * frame.height > _maxAvifPixels ||
+        frame.data.isEmpty) {
+      throw FormatException(
+        'AVIF decoder returned invalid frame (${frame.width}x${frame.height}, bytes=${frame.data.length})',
       );
     }
     final expectedBytes = frame.width * frame.height * 4;
     if (frame.data.length < expectedBytes) {
-      throw StateError(
+      throw FormatException(
         'AVIF frame buffer too small (${frame.data.length} < $expectedBytes for ${frame.width}x${frame.height})',
       );
     }
-    final buffer = await ui.ImmutableBuffer.fromUint8List(frame.data);
-    ui.ImageDescriptor? descriptor;
-    try {
-      descriptor = ui.ImageDescriptor.raw(
-        buffer,
-        width: frame.width,
-        height: frame.height,
-        rowBytes: frame.width * 4,
-        pixelFormat: ui.PixelFormat.rgba8888,
-      );
-      final codec = await descriptor.instantiateCodec();
-      return _OwnedRawImageCodec(codec, descriptor, buffer);
-    } catch (_) {
-      descriptor?.dispose();
-      buffer.dispose();
-      rethrow;
-    }
+    return await _rawCodec(frame.data, frame.width, frame.height);
+  } on FormatException {
+    rethrow;
+  } catch (e) {
+    throw FormatException('AVIF 解码失败 (${bytes.length}B): $e');
   } finally {
     if (initialized) {
       try {
         await api.disposeDecoder(key: key);
       } catch (_) {}
     }
+  }
+}
+
+Future<ui.Codec> _rawCodec(Uint8List data, int width, int height) async {
+  final buffer = await ui.ImmutableBuffer.fromUint8List(data);
+  ui.ImageDescriptor? descriptor;
+  try {
+    descriptor = ui.ImageDescriptor.raw(
+      buffer,
+      width: width,
+      height: height,
+      rowBytes: width * 4,
+      pixelFormat: ui.PixelFormat.rgba8888,
+    );
+    final codec = await descriptor.instantiateCodec();
+    return _OwnedRawImageCodec(codec, descriptor, buffer);
+  } catch (_) {
+    descriptor?.dispose();
+    buffer.dispose();
+    rethrow;
   }
 }

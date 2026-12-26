@@ -1,0 +1,1103 @@
+package yomihime
+
+import com.android.apksig.ApkVerifier
+import com.googlecode.d2j.dex.Dex2jar
+import com.googlecode.d2j.reader.MultiDexFileReader
+import com.googlecode.dex2jar.tools.BaksmaliBaseDexExceptionHandler
+import eu.kanade.tachiyomi.App
+import eu.kanade.tachiyomi.createAppModule
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.source.SourceFactory
+import eu.kanade.tachiyomi.source.model.*
+import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import net.dongliu.apk.parser.ApkFile
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.koin.core.context.startKoin
+import suwayomi.tachidesk.manga.impl.util.ConstructorRepairReader
+import xyz.nulldev.androidcompat.*
+import xyz.nulldev.ts.config.configManagerModule
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.CookieHandler
+import java.net.CookieManager
+import java.net.URL
+import java.net.URLClassLoader
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.security.Security
+import java.util.Base64
+import java.util.jar.JarFile
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipFile
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.w3c.dom.Element
+import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.system.exitProcess
+
+private fun convert(apk: File, target: File) {
+    require(!target.exists() && target.parentFile == apk.parentFile)
+    val handler = BaksmaliBaseDexExceptionHandler()
+    try {
+        Dex2jar.from(ConstructorRepairReader(MultiDexFileReader.open(apk.readBytes())))
+            .withExceptionHandler(handler).skipDebug(true).dontSanitizeNames(true).computeFrames(true).to(target.toPath())
+        check(!handler.hasException()) { "DEX conversion failed" }
+        FileSystems.newFileSystem(target.toPath()).use { fs ->
+            ApkFile(apk).use { Files.writeString(fs.getPath("/AndroidManifest.xml"), it.manifestXml) }
+            ZipFile(apk).use { z ->
+                for (e in z.entries()) {
+                    if (e.isDirectory || !(e.name.startsWith("assets/") || e.name.startsWith("res/") || e.name == "resources.arsc")) continue
+                    require('\\' !in e.name && ".." !in e.name.split('/'))
+                    val dst = fs.getPath("/" + e.name)
+                    Files.createDirectories(dst.parent)
+                    z.getInputStream(e).use { Files.copy(it, dst, StandardCopyOption.REPLACE_EXISTING) }
+                }
+            }
+        }
+    } catch (e: Throwable) {
+        runCatching { target.delete() }
+        throw e
+    }
+}
+
+private fun entry(file: File, expectedPackage: String?, expectedCode: String?): String = ZipFile(file).use { z ->
+    val parser = DocumentBuilderFactory.newInstance().apply {
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        isNamespaceAware = true
+    }.newDocumentBuilder()
+    val doc = z.getInputStream(requireNotNull(z.getEntry("AndroidManifest.xml"))).use { parser.parse(it) }
+    val pkg = doc.documentElement.getAttribute("package")
+    val meta = doc.getElementsByTagName("meta-data")
+    val ns = "http://schemas.android.com/apk/res/android"
+    if (expectedPackage != null) {
+        require(pkg == expectedPackage && doc.documentElement.getAttributeNS(ns, "versionCode") == expectedCode) {
+            "插件包名或版本与仓库索引不匹配"
+        }
+    }
+    for (i in 0 until meta.length) {
+        val fields = meta.item(i).attributes
+        val key = fields.getNamedItemNS(ns, "name")?.nodeValue
+        if (key == "tachiyomi.extension.class" || key == "tachiyomi.extension.factory") {
+            val name = fields.getNamedItemNS(ns, "value")?.nodeValue
+            if (!name.isNullOrBlank()) {
+                return@use if (name.startsWith(".")) pkg + name else name
+            }
+        }
+    }
+    error("Missing extension class")
+}
+
+private fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val chars = CharArray(digest.size * 2)
+    val hex = "0123456789abcdef"
+    for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        chars[i * 2] = hex[v ushr 4]
+        chars[i * 2 + 1] = hex[v and 0x0F]
+    }
+    return String(chars)
+}
+
+private fun isJarSignatureEntry(name: String): Boolean {
+    val upper = name.uppercase()
+    if (!upper.startsWith("META-INF/")) return false
+    val rel = upper.removePrefix("META-INF/")
+    if ('/' in rel) return false
+    return rel == "MANIFEST.MF" ||
+        rel.endsWith(".SF") ||
+        rel.endsWith(".RSA") ||
+        rel.endsWith(".DSA") ||
+        rel.endsWith(".EC") ||
+        rel.startsWith("SIG-")
+}
+
+/**
+ * Checks whether an APK Signing Block with v2 or v3 scheme IDs is present.
+ * Note: This only detects block presence for reporting on failures —
+ * cryptographic APK v1/v2/v3/v3.1 verification is performed by [ApkVerifier].
+ */
+private fun detectApkSigningBlock(file: File): Pair<Boolean, Boolean> {
+    var hasV2 = false
+    var hasV3 = false
+    try {
+        RandomAccessFile(file, "r").use { raf ->
+            val fileLen = raf.length()
+            if (fileLen < 22) return false to false
+            val maxTail = minOf(fileLen, 65535L + 22L).toInt()
+            val tailStart = fileLen - maxTail
+            val tail = ByteArray(maxTail)
+            raf.seek(tailStart)
+            raf.readFully(tail)
+            var eocdIndex = -1
+            for (i in maxTail - 22 downTo 0) {
+                if (tail[i] == 0x50.toByte() &&
+                    tail[i + 1] == 0x4B.toByte() &&
+                    tail[i + 2] == 0x05.toByte() &&
+                    tail[i + 3] == 0x06.toByte()
+                ) {
+                    val commentLen = ((tail[i + 20].toInt() and 0xFF) or
+                        ((tail[i + 21].toInt() and 0xFF) shl 8))
+                    if (i + 22 + commentLen == maxTail) {
+                        eocdIndex = i
+                        break
+                    }
+                }
+            }
+            if (eocdIndex < 0) return false to false
+            val cdOffset = ByteBuffer.wrap(tail, eocdIndex + 16, 4)
+                .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            if (cdOffset == 0xFFFFFFFFL || cdOffset < 32L || cdOffset > tailStart + eocdIndex) {
+                return false to false
+            }
+            val footer = ByteArray(24)
+            raf.seek(cdOffset - 24L)
+            raf.readFully(footer)
+            val magic = String(footer, 8, 16, Charsets.US_ASCII)
+            if (magic != "APK Sig Block 42") return false to false
+            val footerSize = ByteBuffer.wrap(footer, 0, 8)
+                .order(ByteOrder.LITTLE_ENDIAN).long
+            if (footerSize < 24L || footerSize > cdOffset - 8L) return false to false
+            val blockStart = cdOffset - footerSize - 8L
+            if (blockStart < 0L) return false to false
+            val header = ByteArray(8)
+            raf.seek(blockStart)
+            raf.readFully(header)
+            val headerSize = ByteBuffer.wrap(header, 0, 8)
+                .order(ByteOrder.LITTLE_ENDIAN).long
+            if (headerSize != footerSize) return false to false
+            var pos = blockStart + 8L
+            val pairsEnd = cdOffset - 24L
+            val pairHeader = ByteArray(12)
+            while (pos + 12L <= pairsEnd) {
+                raf.seek(pos)
+                raf.readFully(pairHeader)
+                val bb = ByteBuffer.wrap(pairHeader).order(ByteOrder.LITTLE_ENDIAN)
+                val pairLen = bb.long
+                if (pairLen < 4L || pairLen > pairsEnd - pos - 8L) break
+                val id = bb.int
+                when (id) {
+                    0x7109871a -> hasV2 = true
+                    0xf05368c0.toInt(), 0x1b93ad61 -> hasV3 = true
+                }
+                pos += 8L + pairLen
+            }
+        }
+    } catch (_: Throwable) {
+        return false to false
+    }
+    return hasV2 to hasV3
+}
+
+/**
+ * Cryptographically verifies APK v1/v2/v3/v3.1 signatures via [ApkVerifier]
+ * (`apksig`) and JAR v1 signatures via [JarFile] (`verify = true`).
+ *
+ * Fails closed (`signatureVerified = false`, `signers = []`) whenever
+ * verification fails, no verified signer certificate is present, or an error
+ * occurs.
+ */
+private fun inspectSignature(file: File): JsonObject {
+    require(file.isFile) { "插件文件不存在或不是常规文件" }
+    return if (file.extension.equals("apk", ignoreCase = true)) {
+        inspectApkSignature(file)
+    } else {
+        inspectJarSignature(file)
+    }
+}
+
+private fun inspectApkSignature(file: File): JsonObject {
+    val (blockV2Present, blockV3Present) = detectApkSigningBlock(file)
+    val entryCount = runCatching {
+        ZipFile(file).use { zip ->
+            var count = 0
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (!entry.isDirectory && !isJarSignatureEntry(entry.name)) {
+                    count++
+                }
+            }
+            count
+        }
+    }.getOrDefault(0)
+    var verifiedSigners = emptyList<String>()
+    var signatureVerified = false
+    var scheme = "none"
+    var apkV2Present = blockV2Present
+    var apkV3Present = blockV3Present
+    var hasUnsignedEntry = false
+    var error: String? = null
+    try {
+        val result = ApkVerifier.Builder(file).build().verify()
+        apkV2Present = blockV2Present || result.isVerifiedUsingV2Scheme
+        apkV3Present = blockV3Present ||
+            result.isVerifiedUsingV3Scheme ||
+            result.isVerifiedUsingV31Scheme
+        if (result.isVerified) {
+            val certs = result.signerCertificates
+            verifiedSigners = certs
+                .map { sha256Hex(it.encoded) }
+                .distinct()
+                .sorted()
+            if (verifiedSigners.isNotEmpty()) {
+                signatureVerified = true
+                scheme = when {
+                    result.isVerifiedUsingV31Scheme -> "apk-v3.1"
+                    result.isVerifiedUsingV3Scheme -> "apk-v3"
+                    result.isVerifiedUsingV2Scheme -> "apk-v2"
+                    result.isVerifiedUsingV1Scheme -> "apk-v1"
+                    else -> "none"
+                }
+                if (scheme == "none") {
+                    signatureVerified = false
+                    verifiedSigners = emptyList()
+                    error = "未能识别已验证的 APK 签名方案"
+                }
+            } else {
+                error = "未找到有效签名证书"
+            }
+        } else {
+            val firstError = result.errors.firstOrNull()?.toString()
+            error = (firstError ?: "APK 签名验证未通过").take(300)
+            hasUnsignedEntry = result.errors.any {
+                val name = it.issue.name
+                name.contains("UNSIGNED") ||
+                    name.contains("UNPROTECTED") ||
+                    name.contains("NO_SIG")
+            }
+        }
+    } catch (e: Exception) {
+        verifiedSigners = emptyList()
+        signatureVerified = false
+        scheme = "none"
+        error = (e.message ?: e.toString()).take(300)
+    }
+    return buildJsonObject {
+        putJsonArray("signers") {
+            verifiedSigners.forEach { add(it) }
+        }
+        put("signatureVerified", signatureVerified)
+        put("scheme", scheme)
+        put("apkV2Present", apkV2Present)
+        put("apkV3Present", apkV3Present)
+        put("hasUnsignedEntry", hasUnsignedEntry)
+        put("entryCount", entryCount)
+        if (error != null) put("error", error)
+    }
+}
+
+private const val JAR_SIG_MAX_TOTAL_BYTES = 256L * 1024 * 1024
+
+private fun inspectJarSignature(file: File): JsonObject {
+    val (apkV2Present, apkV3Present) = detectApkSigningBlock(file)
+    var commonSigners: MutableSet<String>? = null
+    var hasUnsignedEntry = false
+    var entryCount = 0
+    var v1Failed = false
+    var v1Error: String? = null
+    var totalRead = 0L
+    val buffer = ByteArray(8192)
+    try {
+        JarFile(file, true).use { jar ->
+            val entries = jar.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory || isJarSignatureEntry(entry.name)) continue
+                entryCount++
+                try {
+                    jar.getInputStream(entry).use { input ->
+                        var n = input.read(buffer)
+                        while (n >= 0) {
+                            totalRead += n
+                            if (totalRead > JAR_SIG_MAX_TOTAL_BYTES) {
+                                v1Failed = true
+                                v1Error = "JAR decompressed size exceeds limit"
+                                break
+                            }
+                            n = input.read(buffer)
+                        }
+                    }
+                } catch (e: Exception) {
+                    v1Failed = true
+                    v1Error = (e.message ?: e.toString()).take(300)
+                    break
+                }
+                if (v1Failed) break
+                val entrySigners = buildSet {
+                    val codeSigners = entry.codeSigners
+                    if (!codeSigners.isNullOrEmpty()) {
+                        for (cs in codeSigners) {
+                            cs.signerCertPath.certificates.firstOrNull()?.encoded?.let {
+                                add(sha256Hex(it))
+                            }
+                        }
+                    } else {
+                        entry.certificates?.firstOrNull()?.encoded?.let {
+                            add(sha256Hex(it))
+                        }
+                    }
+                }
+                if (entrySigners.isEmpty()) {
+                    hasUnsignedEntry = true
+                    commonSigners = mutableSetOf()
+                } else if (commonSigners == null) {
+                    commonSigners = entrySigners.toMutableSet()
+                } else {
+                    commonSigners.retainAll(entrySigners)
+                }
+            }
+        }
+    } catch (e: Exception) {
+        v1Failed = true
+        v1Error = (e.message ?: e.toString()).take(300)
+    }
+    val verifiedSigners = if (!v1Failed && !hasUnsignedEntry && entryCount > 0) {
+        commonSigners?.sorted().orEmpty()
+    } else {
+        emptyList()
+    }
+    val signatureVerified = verifiedSigners.isNotEmpty()
+    val scheme = when {
+        signatureVerified -> "v1"
+        v1Failed -> "v1-invalid"
+        apkV3Present -> "v3-unverified"
+        apkV2Present -> "v2-unverified"
+        else -> "none"
+    }
+    return buildJsonObject {
+        putJsonArray("signers") {
+            verifiedSigners.forEach { add(it) }
+        }
+        put("signatureVerified", signatureVerified)
+        put("scheme", scheme)
+        put("apkV2Present", apkV2Present)
+        put("apkV3Present", apkV3Present)
+        put("hasUnsignedEntry", hasUnsignedEntry)
+        put("entryCount", entryCount)
+        if (v1Error != null) put("error", v1Error)
+    }
+}
+
+private const val PROTO_REPO_MAX_BYTES = 16 * 1024 * 1024
+private const val PROTO_REPO_MAX_ENTRIES = 10_000
+private const val META_MANIFEST_MAX_BYTES = 2 * 1024 * 1024
+private const val META_ICON_MAX_BYTES = 256 * 1024
+private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
+private const val EXTENSION_FEATURE = "tachiyomi.extension"
+
+private class ProtoWireReader(
+    private val data: ByteArray,
+    private var pos: Int = 0,
+    private val end: Int = data.size,
+) {
+    fun hasRemaining(): Boolean = pos < end
+
+    fun readVarint(): Long {
+        var result = 0L
+        var shift = 0
+        for (i in 0 until 10) {
+            if (pos >= end) throw IllegalArgumentException("Truncated protobuf varint")
+            val b = data[pos++].toInt() and 0xFF
+            if (i == 9 && (b and 0x7E) != 0) {
+                throw IllegalArgumentException("Malformed protobuf varint")
+            }
+            result = result or ((b and 0x7F).toLong() shl shift)
+            if ((b and 0x80) == 0) return result
+            shift += 7
+        }
+        throw IllegalArgumentException("Malformed protobuf varint")
+    }
+
+    fun readTag(): Int {
+        val raw = readVarint()
+        if (raw <= 0L || raw > 0xFFFFFFFFL) {
+            throw IllegalArgumentException("Invalid protobuf tag")
+        }
+        val tag = raw.toInt()
+        if ((tag ushr 3) == 0) {
+            throw IllegalArgumentException("Invalid protobuf field number 0")
+        }
+        return tag
+    }
+
+    fun readBytesSlice(): Pair<Int, Int> {
+        val len = readVarint()
+        if (len < 0L || len > (end - pos).toLong()) {
+            throw IllegalArgumentException("Protobuf length out of bounds")
+        }
+        val start = pos
+        pos += len.toInt()
+        return start to pos
+    }
+
+    fun readString(): String {
+        val (s, e) = readBytesSlice()
+        return String(data, s, e - s, Charsets.UTF_8)
+    }
+
+    fun skipField(wireType: Int) {
+        when (wireType) {
+            0 -> readVarint()
+            1 -> {
+                if (end - pos < 8) throw IllegalArgumentException("Truncated 64-bit field")
+                pos += 8
+            }
+            2 -> readBytesSlice()
+            5 -> {
+                if (end - pos < 4) throw IllegalArgumentException("Truncated 32-bit field")
+                pos += 4
+            }
+            else -> throw IllegalArgumentException("Unsupported protobuf wire type $wireType")
+        }
+    }
+}
+
+private fun decodeProtoResources(data: ByteArray, start: Int, end: Int): Triple<String, String, String> {
+    var apkUrl = ""
+    var iconUrl = ""
+    var jarUrl = ""
+    val reader = ProtoWireReader(data, start, end)
+    while (reader.hasRemaining()) {
+        val tag = reader.readTag()
+        val field = tag ushr 3
+        val wt = tag and 0x7
+        when {
+            field == 1 && wt == 2 -> apkUrl = reader.readString()
+            field == 2 && wt == 2 -> iconUrl = reader.readString()
+            field == 501 && wt == 2 -> jarUrl = reader.readString()
+            else -> reader.skipField(wt)
+        }
+    }
+    return Triple(apkUrl, iconUrl, jarUrl)
+}
+
+private fun decodeProtoSourceLang(data: ByteArray, start: Int, end: Int): String {
+    var lang = ""
+    val reader = ProtoWireReader(data, start, end)
+    while (reader.hasRemaining()) {
+        val tag = reader.readTag()
+        val field = tag ushr 3
+        val wt = tag and 0x7
+        if (field == 3 && wt == 2) {
+            lang = reader.readString()
+        } else {
+            reader.skipField(wt)
+        }
+    }
+    return lang
+}
+
+private fun decodeProtoExtension(data: ByteArray, start: Int, end: Int): JsonObject? {
+    var name = ""
+    var pkg = ""
+    var apkUrl = ""
+    var iconUrl = ""
+    var jarUrl = ""
+    var version = ""
+    var code = 0L
+    var contentWarning = 0L
+    val langs = LinkedHashSet<String>()
+    val reader = ProtoWireReader(data, start, end)
+    while (reader.hasRemaining()) {
+        val tag = reader.readTag()
+        val field = tag ushr 3
+        val wt = tag and 0x7
+        when {
+            field == 1 && wt == 2 -> name = reader.readString()
+            field == 2 && wt == 2 -> pkg = reader.readString()
+            field == 3 && wt == 2 -> {
+                val (s, e) = reader.readBytesSlice()
+                val res = decodeProtoResources(data, s, e)
+                if (res.first.isNotEmpty()) apkUrl = res.first
+                if (res.second.isNotEmpty()) iconUrl = res.second
+                if (res.third.isNotEmpty()) jarUrl = res.third
+            }
+            field == 5 && wt == 0 -> code = reader.readVarint()
+            field == 6 && wt == 2 -> version = reader.readString()
+            field == 7 && wt == 0 -> contentWarning = reader.readVarint()
+            field == 8 && wt == 2 -> {
+                val (s, e) = reader.readBytesSlice()
+                val lang = decodeProtoSourceLang(data, s, e).trim()
+                if (lang.isNotEmpty()) langs.add(lang)
+            }
+            else -> reader.skipField(wt)
+        }
+    }
+    if (pkg.isBlank() && name.isBlank()) return null
+    val url = jarUrl.ifBlank { apkUrl }
+    val lang = if (langs.size == 1) langs.first() else "all"
+    val nsfw = contentWarning == 2L || contentWarning == 3L
+    return buildJsonObject {
+        put("name", name)
+        put("pkg", pkg)
+        put("url", url)
+        put("iconUrl", iconUrl)
+        put("version", version)
+        put("code", code)
+        put("lang", lang)
+        put("nsfw", nsfw)
+    }
+}
+
+private fun decodeProtoExtensionList(
+    data: ByteArray,
+    start: Int,
+    end: Int,
+    maxEntries: Int = PROTO_REPO_MAX_ENTRIES,
+): List<JsonObject> {
+    val entries = mutableListOf<JsonObject>()
+    val reader = ProtoWireReader(data, start, end)
+    while (reader.hasRemaining() && entries.size < maxEntries) {
+        val tag = reader.readTag()
+        val field = tag ushr 3
+        val wt = tag and 0x7
+        if (field == 1 && wt == 2) {
+            val (s, e) = reader.readBytesSlice()
+            decodeProtoExtension(data, s, e)?.let { entries.add(it) }
+        } else {
+            reader.skipField(wt)
+        }
+    }
+    return entries
+}
+
+private fun JsonObject.strOrEmpty(vararg keys: String): String {
+    for (k in keys) {
+        val v = (this[k] as? JsonPrimitive)?.contentOrNull
+        if (!v.isNullOrBlank()) return v
+    }
+    return ""
+}
+
+private fun normalizeJsonRepoEntry(obj: JsonObject): JsonObject? {
+    val name = obj.strOrEmpty("name")
+    val pkg = obj.strOrEmpty("pkg", "packageName")
+    if (pkg.isBlank() && name.isBlank()) return null
+    val resources = obj["resources"] as? JsonObject
+    val url = obj.strOrEmpty("jarUrl", "url", "apkUrl", "apk")
+        .ifBlank { resources?.strOrEmpty("jarUrl", "apkUrl").orEmpty() }
+    val iconUrl = obj.strOrEmpty("iconUrl")
+        .ifBlank { resources?.strOrEmpty("iconUrl").orEmpty() }
+    val version = obj.strOrEmpty("version", "versionName")
+    val code = (obj["code"] as? JsonPrimitive)?.longOrNull
+        ?: (obj["versionCode"] as? JsonPrimitive)?.longOrNull
+        ?: 0L
+    val sources = obj["sources"] as? JsonArray
+    val derivedLang = if (sources != null) {
+        val langs = sources.mapNotNull { el ->
+            (el as? JsonObject)?.strOrEmpty("lang", "language")?.takeIf { it.isNotBlank() }
+        }.toSet()
+        if (langs.size == 1) langs.first() else "all"
+    } else {
+        "all"
+    }
+    val lang = obj.strOrEmpty("lang").ifBlank { derivedLang }
+    val nsfwPrim = obj["nsfw"] as? JsonPrimitive
+    val cwPrim = obj["contentWarning"] as? JsonPrimitive
+    val nsfw = when {
+        nsfwPrim != null -> nsfwPrim.booleanOrNull
+            ?: ((nsfwPrim.longOrNull ?: 0L) != 0L)
+        cwPrim != null -> {
+            val cwInt = cwPrim.longOrNull
+            if (cwInt != null) {
+                cwInt == 2L || cwInt == 3L
+            } else {
+                val cwText = cwPrim.contentOrNull.orEmpty().uppercase()
+                cwText.endsWith("NSFW") || cwText.endsWith("MIXED")
+            }
+        }
+        else -> false
+    }
+    return buildJsonObject {
+        put("name", name)
+        put("pkg", pkg)
+        put("url", url)
+        put("iconUrl", iconUrl)
+        put("version", version)
+        put("code", code)
+        put("lang", lang)
+        put("nsfw", nsfw)
+    }
+}
+
+private fun tryParseJsonRepo(raw: ByteArray): JsonArray? {
+    var offset = 0
+    if (raw.size >= 3 &&
+        raw[0] == 0xEF.toByte() &&
+        raw[1] == 0xBB.toByte() &&
+        raw[2] == 0xBF.toByte()
+    ) {
+        offset = 3
+    }
+    while (offset < raw.size && raw[offset].toInt().let { it == 0x20 || it == 0x09 || it == 0x0A || it == 0x0D }) {
+        offset++
+    }
+    if (offset >= raw.size) return null
+    val first = raw[offset].toInt() and 0xFF
+    if (first != '['.code && first != '{'.code) return null
+    val text = String(raw, offset, raw.size - offset, Charsets.UTF_8)
+    val root = runCatching { Json.parseToJsonElement(text) }.getOrNull() ?: return null
+    val items: List<JsonElement> = when (root) {
+        is JsonArray -> root
+        is JsonObject -> {
+            val direct = root["extensions"] as? JsonArray
+            val nested = (root["extensionList"] as? JsonObject)?.get("extensions") as? JsonArray
+            direct ?: nested ?: emptyList()
+        }
+        else -> emptyList()
+    }
+    return buildJsonArray {
+        var count = 0
+        for (el in items) {
+            if (count >= PROTO_REPO_MAX_ENTRIES) break
+            (el as? JsonObject)?.let(::normalizeJsonRepoEntry)?.let {
+                add(it)
+                count++
+            }
+        }
+    }
+}
+
+private fun readProtoRepo(file: File): JsonArray {
+    require(file.isFile) { "Repo index file not found" }
+    val raw = file.inputStream().buffered().use { input ->
+        input.mark(2)
+        val b0 = input.read()
+        val b1 = input.read()
+        input.reset()
+        val gz = b0 == 0x1F && b1 == 0x8B
+        if (!gz && file.length() > PROTO_REPO_MAX_BYTES) {
+            throw IllegalArgumentException("Repo index exceeds 16 MiB limit")
+        }
+        (if (gz) GZIPInputStream(input) else input).use { it.readNBytes(PROTO_REPO_MAX_BYTES + 1) }
+    }
+    require(raw.size in 1..PROTO_REPO_MAX_BYTES) { "Invalid repo index size" }
+    tryParseJsonRepo(raw)?.let { return it }
+
+    val extensionListSlices = mutableListOf<Pair<Int, Int>>()
+    val topField1Slices = mutableListOf<Pair<Int, Int>>()
+    val reader = ProtoWireReader(raw)
+    while (reader.hasRemaining()) {
+        val tag = reader.readTag()
+        val field = tag ushr 3
+        val wt = tag and 0x7
+        when {
+            field == 101 && wt == 2 -> extensionListSlices.add(reader.readBytesSlice())
+            field == 1 && wt == 2 -> topField1Slices.add(reader.readBytesSlice())
+            else -> reader.skipField(wt)
+        }
+    }
+    val entries = mutableListOf<JsonObject>()
+    if (extensionListSlices.isNotEmpty()) {
+        for ((s, e) in extensionListSlices) {
+            val remaining = PROTO_REPO_MAX_ENTRIES - entries.size
+            if (remaining <= 0) break
+            entries.addAll(decodeProtoExtensionList(raw, s, e, remaining))
+        }
+    } else if (topField1Slices.isNotEmpty()) {
+        for ((s, e) in topField1Slices) {
+            if (entries.size >= PROTO_REPO_MAX_ENTRIES) break
+            val decoded = runCatching { decodeProtoExtension(raw, s, e) }.getOrNull()
+            if (decoded != null && decoded.strOrEmpty("pkg").isNotBlank()) {
+                entries.add(decoded)
+            }
+        }
+    }
+    return JsonArray(entries)
+}
+
+private fun Element.androidAttr(name: String): String =
+    getAttributeNS(ANDROID_NS, name).ifEmpty { getAttribute("android:$name") }
+
+private fun iconCandidateRank(entryName: String): Int {
+    val lower = entryName.lowercase()
+    if (lower == "icon.png") return 50
+    val isMipmap = lower.startsWith("res/mipmap-") && (lower.endsWith("/ic_launcher.png") || lower.endsWith("/ic_launcher_round.png"))
+    val isDrawable = lower.startsWith("res/drawable-") && (lower.endsWith("/ic_launcher.png") || lower.endsWith("/ic_launcher_round.png"))
+    if (!isMipmap && !isDrawable) return -1
+    val base = if (isMipmap) 100 else 60
+    val density = when {
+        "xxxhdpi" in lower -> 50
+        "xxhdpi" in lower -> 40
+        "xhdpi" in lower -> 30
+        "hdpi" in lower -> 20
+        "mdpi" in lower -> 10
+        else -> 5
+    }
+    val roundPenalty = if (lower.endsWith("/ic_launcher_round.png")) -1 else 0
+    return base + density + roundPenalty
+}
+
+private fun extractIconBase64(file: File): String = ZipFile(file).use { zip ->
+    var bestEntry: java.util.zip.ZipEntry? = null
+    var bestRank = -1
+    val entries = zip.entries()
+    while (entries.hasMoreElements()) {
+        val entry = entries.nextElement()
+        if (entry.isDirectory) continue
+        if (entry.size > META_ICON_MAX_BYTES) continue
+        val rank = iconCandidateRank(entry.name)
+        if (rank > bestRank) {
+            bestRank = rank
+            bestEntry = entry
+        }
+    }
+    val chosen = bestEntry ?: return@use ""
+    val bytes = zip.getInputStream(chosen).use { it.readNBytes(META_ICON_MAX_BYTES + 1) }
+    if (bytes.isEmpty() || bytes.size > META_ICON_MAX_BYTES) "" else Base64.getEncoder().encodeToString(bytes)
+}
+
+private fun readManifestXml(file: File, isApk: Boolean): String? {
+    val raw = ZipFile(file).use { zip ->
+        val entry = zip.getEntry("AndroidManifest.xml") ?: return@use null
+        if (entry.size > META_MANIFEST_MAX_BYTES) return@use null
+        zip.getInputStream(entry).use { it.readNBytes(META_MANIFEST_MAX_BYTES + 1) }
+    } ?: return null
+    if (raw.isEmpty() || raw.size > META_MANIFEST_MAX_BYTES) return null
+    if (!isApk) {
+        val text = String(raw, Charsets.UTF_8).removePrefix("\uFEFF")
+        if (text.trimStart().startsWith("<")) {
+            return text.takeIf { it.length <= META_MANIFEST_MAX_BYTES }
+        }
+    }
+    val xml = ApkFile(file).use { it.manifestXml }
+    return xml?.takeIf { it.length <= META_MANIFEST_MAX_BYTES }
+}
+
+private fun inspectMeta(file: File): JsonObject {
+    var hasExtensionFeature = false
+    var libVersion = ""
+    var libVersionCompatible = true
+    var nsfw = false
+    var iconBase64 = ""
+    var error: String? = null
+    try {
+        require(file.isFile) { "Extension file not found" }
+        val isApk = file.extension.equals("apk", ignoreCase = true)
+        val manifestXml = readManifestXml(file, isApk)
+        if (manifestXml != null) {
+            val parser = DocumentBuilderFactory.newInstance().apply {
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                isNamespaceAware = true
+            }.newDocumentBuilder()
+            val doc = manifestXml.byteInputStream(Charsets.UTF_8).use { parser.parse(it) }
+            val root = doc.documentElement
+            val versionName = root.androidAttr("versionName").trim()
+
+            var hasFeatureTag = false
+            val features = doc.getElementsByTagName("uses-feature")
+            for (i in 0 until features.length) {
+                val el = features.item(i) as? Element ?: continue
+                if (el.androidAttr("name") == EXTENSION_FEATURE) {
+                    hasFeatureTag = true
+                    break
+                }
+            }
+
+            val metaValues = HashMap<String, String>()
+            val metas = doc.getElementsByTagName("meta-data")
+            for (i in 0 until metas.length) {
+                val el = metas.item(i) as? Element ?: continue
+                val key = el.androidAttr("name")
+                if (key.isNotEmpty()) {
+                    metaValues[key] = el.androidAttr("value").trim()
+                }
+            }
+
+            val hasExtClass = !metaValues["tachiyomi.extension.class"].isNullOrBlank() ||
+                !metaValues["tachiyomi.extension.factory"].isNullOrBlank()
+            hasExtensionFeature = if (isApk) hasFeatureTag else (hasFeatureTag || hasExtClass)
+
+            val versionParts = versionName.split('.')
+            val derivedLib = if (versionParts.size >= 2) {
+                val majorSeg = versionParts[0].trim().toIntOrNull()
+                val minorSeg = versionParts[1].trim().toIntOrNull()
+                if (majorSeg != null && minorSeg != null) "$majorSeg.$minorSeg" else ""
+            } else {
+                ""
+            }
+            val metaLib = metaValues["tachiyomix.extensionLib"]?.takeUnless { it.isBlank() || it == "0" }
+            libVersion = metaLib ?: derivedLib
+            val libParts = libVersion.split('.')
+            val major = libParts.getOrNull(0)?.trim()?.toIntOrNull()
+            val minor = libParts.getOrNull(1)?.trim()?.toIntOrNull()
+            libVersionCompatible = if (major != null && minor != null && libParts.size >= 2) {
+                major == 1 && minor in 2..7
+            } else {
+                libVersion.isEmpty()
+            }
+
+            val nsfwVal = metaValues["tachiyomi.extension.nsfw"].orEmpty()
+            val cwVal = metaValues["tachiyomix.contentWarning"].orEmpty().uppercase()
+            nsfw = nsfwVal == "1" ||
+                nsfwVal.equals("true", ignoreCase = true) ||
+                cwVal == "2" ||
+                cwVal == "3" ||
+                cwVal.endsWith("NSFW") ||
+                cwVal.endsWith("MIXED")
+        } else {
+            error = "AndroidManifest.xml missing or exceeds size limit"
+            libVersionCompatible = false
+        }
+        iconBase64 = runCatching { extractIconBase64(file) }.getOrDefault("")
+    } catch (e: Throwable) {
+        if (e is VirtualMachineError || e is ThreadDeath) throw e
+        error = (e.message ?: e.toString()).take(300)
+    }
+    return buildJsonObject {
+        put("hasExtensionFeature", hasExtensionFeature)
+        put("libVersion", libVersion)
+        put("libVersionCompatible", libVersionCompatible)
+        put("nsfw", nsfw)
+        put("iconBase64", iconBase64)
+        if (error != null) put("error", error)
+    }
+}
+
+private class ChildFirstURLClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassLoader(urls, parent) {
+    init {
+        registerAsParallelCapable()
+    }
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        if (PARENT_FIRST_PREFIXES.any { name.startsWith(it) }) {
+            return super.loadClass(name, resolve)
+        }
+        synchronized(getClassLoadingLock(name)) {
+            var clazz = findLoadedClass(name)
+            if (clazz == null) {
+                clazz = try {
+                    findClass(name)
+                } catch (_: ClassNotFoundException) {
+                    null
+                }
+            }
+            if (clazz != null) {
+                if (resolve) resolveClass(clazz)
+                return clazz
+            }
+            return super.loadClass(name, resolve)
+        }
+    }
+
+    private companion object {
+        init {
+            runCatching { ClassLoader.registerAsParallelCapable() }
+        }
+
+        val PARENT_FIRST_PREFIXES = arrayOf(
+            "java.",
+            "javax.",
+            "sun.",
+            "com.sun.",
+            "jdk.",
+            "org.w3c.",
+            "org.xml.",
+            "org.ietf.",
+            "org.omg.",
+            "org.koin.",
+            "org.json.",
+            "kotlin.",
+            "kotlinx.",
+            "android.",
+            "androidx.",
+            "eu.kanade.tachiyomi.",
+            "okhttp3.",
+            "okio.",
+            "org.jsoup.",
+            "rx.",
+            "org.slf4j.",
+            "ch.qos.logback.",
+            "org.bouncycastle.",
+            "com.android.apksig.",
+            "xyz.nulldev.",
+            "suwayomi.",
+            "uy.kohesive.",
+            "yomihime.",
+            "app.cash.quickjs.",
+            "org.graalvm.",
+            "com.oracle.",
+        )
+    }
+}
+
+private class Session(private val app: App) : AutoCloseable {
+    private val loaders = mutableListOf<URLClassLoader>()
+    private val sources = mutableMapOf<String, HttpSource>()
+    override fun close() {
+        sources.clear()
+        loaders.reversed().forEach { runCatching { it.close() } }
+        loaders.clear()
+    }
+    private fun load(file: File, pkg: String?, code: String?): JsonArray {
+        val name = entry(file, pkg, code)
+        val loader = ChildFirstURLClassLoader(arrayOf(file.toURI().toURL()), javaClass.classLoader)
+        try {
+            val main = loader.loadClass(name).getDeclaredConstructor().newInstance()
+            val all = if (main is SourceFactory) main.createSources() else listOf(main)
+            val found = all.map { it as? HttpSource ?: error("Unsupported source " + it.javaClass.name) }
+            require(found.isNotEmpty() || name == "keiyoushi.runtime.host.RuntimeFactory")
+            val keyed = found.associateBy { it.id.toString() }
+            require(keyed.size == found.size && keyed.keys.none { it in sources }) { "Duplicate source ID" }
+            val result = buildJsonArray {
+                keyed.forEach { (id, s) -> addJsonObject {
+                    put("id", id); put("name", s.name); put("lang", s.lang)
+                } }
+            }
+            sources.putAll(keyed)
+            loaders.add(loader)
+            return result
+        } catch (e: Throwable) {
+            runCatching { loader.close() }
+            throw e
+        }
+    }
+
+    suspend fun handle(q: JsonObject): JsonElement {
+        fun field(k: String) = requireNotNull(q.getValue(k).jsonPrimitive.contentOrNull) { "Missing $k" }
+        val action = field("op")
+        if (action == "ping") return JsonPrimitive("ready")
+        if (action == "signature") {
+            val target = q["path"]?.jsonPrimitive?.contentOrNull
+                ?: q["apk"]?.jsonPrimitive?.contentOrNull
+                ?: field("jar")
+            return inspectSignature(File(target))
+        }
+        if (action == "proto_repo") return readProtoRepo(File(field("path")))
+        if (action == "meta") return inspectMeta(File(field("path")))
+        if (action == "backup") return readBackup(File(field("path")))
+        if (action == "export_backup") return JsonPrimitive(writeBackup(File(field("path")), q.getValue("data").jsonObject))
+        if (action == "convert") {
+            convert(File(field("apk")), File(field("jar")))
+            return JsonPrimitive(true)
+        }
+        if (action == "load") return load(File(field("jar")), q["pkg"]?.jsonPrimitive?.contentOrNull, q["code"]?.jsonPrimitive?.contentOrNull)
+        val source = sources.getValue(field("source"))
+        return when (action) {
+            "site" -> buildJsonObject {
+                put("url", source.baseUrl.toHttpUrl().toString())
+                put("ua", source.headers["User-Agent"].orEmpty())
+                put("latest", source.supportsLatest)
+            }
+            "session" -> JsonPrimitive(importSession(source, q))
+            "filters" -> filterOptions(source.getFilterList())
+            "settings" -> preferences(app, source, q["edit"]?.jsonObject)
+            "search" -> {
+                val page = field("page").toInt()
+                val term = field("query")
+                val changes = q["filters"]?.jsonObject
+                val books = when {
+                    q["latest"]?.jsonPrimitive?.booleanOrNull == true -> source.getLatestUpdates(page)
+                    term.isEmpty() && changes.isNullOrEmpty() -> source.getPopularManga(page)
+                    else -> {
+                        val filters = source.getFilterList()
+                        filterOptions(filters, changes)
+                        source.getSearchManga(page, term, filters)
+                    }
+                }
+                buildJsonObject {
+                    put("more", books.hasNextPage)
+                    putJsonArray("items") {
+                        books.mangas.forEach { book -> addJsonObject {
+                            put("title", book.title); put("url", book.url); put("cover", book.thumbnail_url.orEmpty())
+                        } }
+                    }
+                }
+            }
+            "details" -> {
+                val manga = SManga.create().apply { title = field("title"); url = field("url") }
+                val update = source.getMangaUpdate(manga, emptyList(), true, false)
+                val m = update.manga
+                val genres = m.genre
+                    ?.split(',')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    .orEmpty()
+                buildJsonObject {
+                    put("title", m.title)
+                    put("cover", m.thumbnail_url.orEmpty())
+                    put("author", m.author.orEmpty())
+                    put("artist", m.artist.orEmpty())
+                    put("description", m.description.orEmpty())
+                    putJsonArray("genres") {
+                        genres.forEach { add(it) }
+                    }
+                    put("status", m.status)
+                }
+            }
+            "chapters" -> {
+                val manga = SManga.create().apply { title = field("title"); url = field("url") }
+                val update = source.getMangaUpdate(manga, emptyList(), false, true)
+                buildJsonArray {
+                    update.chapters.asReversed().forEach { ch -> addJsonObject {
+                        put("name", ch.name); put("url", ch.url)
+                        if (ch.chapter_number.isFinite() && ch.chapter_number >= 0) put("number", ch.chapter_number)
+                        put("scanlator", ch.scanlator.orEmpty())
+                        put("uploaded", ch.date_upload)
+                    } }
+                }
+            }
+            "pages" -> {
+                val chapter = SChapter.create().apply { name = field("name"); url = field("url") }
+                val pages = source.getPageList(chapter)
+                buildJsonArray {
+                    pages.forEach { page -> addJsonObject {
+                        put("url", page.url); put("image", page.imageUrl.orEmpty())
+                    } }
+                }
+            }
+            "image" -> {
+                val page = Page(field("index").toInt(), field("url"), field("image").ifEmpty { null })
+                if (page.imageUrl == null) page.imageUrl = source.getImageUrl(page)
+                source.getImage(page).use { response ->
+                    check(response.isSuccessful) { "HTTP ${response.code}，请在图源中检查登录或站点验证" }
+                    val bytes = response.body.byteStream().readNBytes(48 * 1024 * 1024 + 1)
+                    require(bytes.size in 1..48 * 1024 * 1024)
+                    JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
+                }
+            }
+            else -> error("Unknown request")
+        }
+    }
+}
+
+fun main() {
+    val output = System.out
+    System.setOut(System.err)
+    if (Security.getProvider("BC") == null) {
+        Security.addProvider(BouncyCastleProvider())
+    }
+    if (CookieHandler.getDefault() !is CookieManager) {
+        CookieHandler.setDefault(CookieManager())
+    }
+    val app = App()
+    startKoin { modules(createAppModule(app), androidCompatModule(), configManagerModule()) }
+    AndroidCompatInitializer().init()
+    AndroidCompat().startApp(app)
+    val input = System.`in`.bufferedReader(Charsets.UTF_8)
+    val edge = Edge(input, output)
+    edge.start()
+    Session(app).use { session ->
+        input.forEachLine { rawLine ->
+            val line = rawLine.removePrefix("\uFEFF")
+            if (line.isBlank()) return@forEachLine
+            try {
+                val q = Json.parseToJsonElement(line).jsonObject
+                edge.begin(q["source"]?.jsonPrimitive?.contentOrNull)
+                val data = runBlocking { session.handle(q) }
+                edge.answer(buildJsonObject { put("data", data) })
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError || e is ThreadDeath) throw e
+                edge.answer(buildJsonObject { put("error", (e.cause ?: e).toString().take(500)) })
+            }
+        }
+    }
+    NetworkHelper.closeAllCaches()
+    exitProcess(0)
+}

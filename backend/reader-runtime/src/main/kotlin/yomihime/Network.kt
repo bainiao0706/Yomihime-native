@@ -1,0 +1,212 @@
+package eu.kanade.tachiyomi.network
+
+import android.app.Application
+import okhttp3.Cache
+import okhttp3.CompressionInterceptor
+import okhttp3.Dispatcher
+import okhttp3.Gzip
+import okhttp3.OkHttpClient
+import okhttp3.brotli.Brotli
+import okhttp3.zstd.Zstd
+import java.io.EOFException
+import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.CookieHandler
+import java.net.CookieManager
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.nio.file.Files
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
+
+private val proxyHostRegex =
+    Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\\.?$")
+private val proxyIpv6Regex = Regex("^[0-9a-fA-F:.]+$")
+
+private fun parseProxy(raw: String?): Proxy? {
+    val value = raw?.trim() ?: return null
+    if (value.isEmpty()) return null
+    val host: String
+    val portText: String
+    if (value.startsWith("[")) {
+        val close = value.indexOf("]:")
+        if (close <= 1) return null
+        host = value.substring(1, close)
+        if (!host.contains(':') || !proxyIpv6Regex.matches(host)) return null
+        portText = value.substring(close + 2)
+    } else {
+        val colon = value.indexOf(':')
+        if (colon <= 0 || colon != value.lastIndexOf(':')) return null
+        host = value.substring(0, colon)
+        if (!proxyHostRegex.matches(host)) return null
+        portText = value.substring(colon + 1)
+    }
+    if (portText.isEmpty() || !portText.all { it in '0'..'9' }) return null
+    val port = portText.toIntOrNull() ?: return null
+    if (port !in 1..65535) return null
+    return runCatching {
+        Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port))
+    }.getOrNull()
+}
+
+private const val DEFAULT_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+private const val CONSERVATIVE_HOST_INTERVAL_MS = 600L
+private const val RETRY_DELAY_MS = 250L
+private const val HTTP_CACHE_SIZE_BYTES = 5L * 1024L * 1024L
+
+private fun resolveHttpCacheDir(): File {
+    val rootDir = System.getProperty("suwayomi.tachidesk.config.server.rootDir")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    val suffix = "${ProcessHandle.current().pid()}-${UUID.randomUUID().toString().take(8)}"
+    if (rootDir != null) {
+        val dir = File(File(rootDir, "http-cache"), "worker-$suffix")
+        runCatching { dir.mkdirs() }
+        return dir
+    }
+    return Files.createTempDirectory("yomihime-http-cache-").toFile()
+}
+
+class NetworkHelper(app: Application) {
+    init {
+        if (CookieHandler.getDefault() !is CookieManager) {
+            CookieHandler.setDefault(CookieManager())
+        }
+        registerInstance(this)
+    }
+
+    private var cacheDir: File? = null
+    private var httpCache: Cache? = null
+
+    private val customUa: String = System.getProperty("yomihime.ua")
+        ?.filter { ch -> ch == '\t' || ch in ' '..'~' }
+        ?.trim()
+        .orEmpty()
+    private val uaForce: Boolean = System.getProperty("yomihime.uaForce") == "true"
+    private val hostScheduleLock = Any()
+    private val hostNextAllowedNanos = HashMap<String, Long>()
+    private val minHostIntervalNanos = TimeUnit.MILLISECONDS.toNanos(CONSERVATIVE_HOST_INTERVAL_MS)
+
+    private fun awaitHostSlot(host: String) {
+        if (System.getProperty("yomihime.conservative") != "true") return
+        val key = host.lowercase()
+        val waitNanos = synchronized(hostScheduleLock) {
+            val now = System.nanoTime()
+            if (hostNextAllowedNanos.size > 512) {
+                hostNextAllowedNanos.entries.removeIf { it.value - now <= 0L }
+            }
+            val nextAllowed = hostNextAllowedNanos[key]
+            val scheduled = if (nextAllowed == null || nextAllowed - now <= 0L) now else nextAllowed
+            hostNextAllowedNanos[key] = scheduled + minHostIntervalNanos
+            scheduled - now
+        }
+        if (waitNanos > 0L) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(waitNanos)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Interrupted while pacing request to $key").apply {
+                    initCause(ie)
+                }
+            }
+        }
+    }
+
+    fun defaultUserAgentProvider() = customUa.ifEmpty { DEFAULT_USER_AGENT }
+    val cookieJar = MemoryCookieJar()
+    val client = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .apply {
+            runCatching {
+                val dir = resolveHttpCacheDir()
+                cacheDir = dir
+                Cache(dir, HTTP_CACHE_SIZE_BYTES)
+            }.getOrNull()?.let {
+                httpCache = it
+                cache(it)
+            }
+            parseProxy(System.getProperty("yomihime.proxy"))?.let { proxy(it) }
+        }
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val adjusted = when {
+                customUa.isNotEmpty() && uaForce ->
+                    request.newBuilder().header("User-Agent", customUa).build()
+                request.header("User-Agent") == null ->
+                    request.newBuilder().header("User-Agent", customUa.ifEmpty { DEFAULT_USER_AGENT }).build()
+                else -> request
+            }
+            chain.proceed(adjusted)
+        }
+        .addInterceptor(CompressionInterceptor(Zstd, Brotli, Gzip))
+        .addInterceptor { chain ->
+            val request = chain.request()
+            awaitHostSlot(request.url.host)
+            chain.proceed(request)
+        }
+        .addInterceptor { chain ->
+            val request = chain.request()
+            try {
+                chain.proceed(request)
+            } catch (ex: IOException) {
+                val retryable = !chain.call().isCanceled() &&
+                    (ex is SSLHandshakeException || ex is EOFException) &&
+                    request.method == "GET"
+                if (!retryable) throw ex
+                try {
+                    Thread.sleep(RETRY_DELAY_MS)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw ex
+                }
+                if (chain.call().isCanceled()) throw ex
+                chain.proceed(request)
+            }
+        }
+        .build()
+    val cloudflareClient get() = client
+    internal val downloadDispatcher = Dispatcher()
+
+    fun clearCookies() {
+        cookieJar.clear()
+        runCatching { (CookieHandler.getDefault() as? CookieManager)?.cookieStore?.removeAll() }
+        runCatching { client.cache?.evictAll() }
+    }
+
+    fun closeCache() {
+        runCatching { httpCache?.close() }
+        httpCache = null
+        cacheDir?.let { dir ->
+            runCatching { dir.deleteRecursively() }
+        }
+        cacheDir = null
+    }
+
+    companion object {
+        private val instances = CopyOnWriteArrayList<NetworkHelper>()
+        private val shutdownHookRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        private fun registerInstance(helper: NetworkHelper) {
+            instances.add(helper)
+            if (shutdownHookRegistered.compareAndSet(false, true)) {
+                runCatching {
+                    Runtime.getRuntime().addShutdownHook(Thread({ closeAllCaches() }, "yomihime-http-cache-cleanup"))
+                }
+            }
+        }
+
+        fun closeAllCaches() {
+            for (helper in instances) {
+                helper.closeCache()
+            }
+            instances.clear()
+        }
+    }
+}

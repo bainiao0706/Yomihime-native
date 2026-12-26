@@ -17,13 +17,11 @@ class WelcomePage extends StatefulWidget {
 }
 
 class _WelcomePageState extends State<WelcomePage> {
-  static const List<String> _stepLabels = [
-    '欢迎',
-    '外观',
-    '连接',
-    '阅读',
-    '开始',
-  ];
+  bool get _isEmbedded => _service.isEmbeddedMode;
+
+  List<String> get _stepLabels => _isEmbedded
+      ? const ['欢迎', '外观', '引擎', '阅读', '开始']
+      : const ['欢迎', '外观', '连接', '阅读', '开始'];
 
   static const List<(String name, int value)> _accentLabels = [
     ('动态', 0),
@@ -178,7 +176,7 @@ class _WelcomePageState extends State<WelcomePage> {
   }
 
   Future<void> _startLocalBackend() async {
-    if (_startingServer) return;
+    if (_isEmbedded || _startingServer) return;
     setState(() {
       _startingServer = true;
       _connectionMessage = '正在启动本地 Suwayomi-Server…';
@@ -210,7 +208,7 @@ class _WelcomePageState extends State<WelcomePage> {
   }
 
   Future<void> _testConnection() async {
-    if (_testingConnection) return;
+    if (_isEmbedded || _testingConnection) return;
     setState(() {
       _testingConnection = true;
       _connectionMessage = null;
@@ -261,7 +259,7 @@ class _WelcomePageState extends State<WelcomePage> {
   }
 
   Future<void> _pickDownloadsDirectory() async {
-    if (!_service.status.connected || _updatingFolder) return;
+    if (_isEmbedded || !_service.status.connected || _updatingFolder) return;
     final client = _service.client;
     setState(() => _updatingFolder = true);
     try {
@@ -286,7 +284,7 @@ class _WelcomePageState extends State<WelcomePage> {
   }
 
   Future<void> _restoreBackup() async {
-    if (_restoringBackup) return;
+    if (_isEmbedded || _restoringBackup) return;
     if (!_service.status.connected) {
       setState(() {
         _backupMessage = '请先连接 Suwayomi 后端后再导入备份';
@@ -629,23 +627,41 @@ class _WelcomePageState extends State<WelcomePage> {
     final scheme = Theme.of(context).colorScheme;
     final isDark = themeIsDark(context);
 
-    const pillars = [
-      (
-        Icons.dns_outlined,
-        '本地托管',
-        '内置 Suwayomi 服务驱动，书架与记录由你掌控',
-      ),
-      (
-        Icons.auto_stories_outlined,
-        '原生阅读',
-        '日漫、条漫、双页排版与桌面快捷键开箱即用',
-      ),
-      (
-        Icons.extension_outlined,
-        '自由扩展',
-        '兼容扩展源与 .tachibk 备份无缝迁移',
-      ),
-    ];
+    final pillars = _isEmbedded
+        ? const [
+            (
+              Icons.memory_outlined,
+              '内置引擎',
+              'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口',
+            ),
+            (
+              Icons.auto_stories_outlined,
+              '原生阅读',
+              '日漫、条漫、双页排版与桌面快捷键开箱即用',
+            ),
+            (
+              Icons.extension_outlined,
+              '自由扩展',
+              '支持本地漫画、图源仓库与 .tachibk 旧书架备份迁入',
+            ),
+          ]
+        : const [
+            (
+              Icons.dns_outlined,
+              '本地托管',
+              '内置 Suwayomi 服务驱动，书架与记录由你掌控',
+            ),
+            (
+              Icons.auto_stories_outlined,
+              '原生阅读',
+              '日漫、条漫、双页排版与桌面快捷键开箱即用',
+            ),
+            (
+              Icons.extension_outlined,
+              '自由扩展',
+              '兼容扩展源与 .tachibk 备份无缝迁移',
+            ),
+          ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -864,6 +880,148 @@ class _WelcomePageState extends State<WelcomePage> {
   // ---------------------------------------------------------------------------
   Widget _buildConnectionStep(BuildContext context, {required bool compact}) {
     final scheme = Theme.of(context).colorScheme;
+    if (_isEmbedded) {
+      const readyColor = Color(0xFF22C55E);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildStepHeader(
+            context,
+            title: '内置引擎与数据',
+            subtitle: '内置版已集成书库与图源运行时，无需启动外部 Suwayomi 服务',
+          ),
+          const SizedBox(height: 20),
+          _SurfaceTile(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: readyColor.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.check_circle_rounded,
+                        color: readyColor,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                '内置后端已就绪',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: readyColor.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: const Text(
+                                  '免配置',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: readyColor,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口。',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.45,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          const _SectionLabel('快速入口'),
+          const SizedBox(height: 8),
+          _SurfaceTile(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.extension_outlined,
+                      size: 20,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '在线图源与插件：前往「浏览 → 安装 APK / JAR 或图源仓库」添加图源；本地漫画可直接在「书架」导入 CBZ / ZIP 或图片目录。',
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.45,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.restore_rounded,
+                      size: 20,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '旧书架迁入：前往「更多 → 导入旧书架备份」导入 .tachibk 备份文件。',
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.45,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
     final connected = _service.status.connected;
     final downloadsPath = _service.effectiveDownloadsPath;
     final busy = _startingServer || _testingConnection;
@@ -1188,89 +1346,149 @@ class _WelcomePageState extends State<WelcomePage> {
       children: [
         _buildStepHeader(
           context,
-          title: '备份与开始',
-          subtitle: '可选导入已有备份，或立即进入 Yomihime',
+          title: _isEmbedded ? '迁移与开始' : '备份与开始',
+          subtitle: _isEmbedded
+              ? '了解旧书架迁入与图源安装入口，立即进入 Yomihime'
+              : '可选导入已有备份，或立即进入 Yomihime',
         ),
         const SizedBox(height: 20),
-        _SurfaceTile(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      color: scheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
+        if (_isEmbedded)
+          _SurfaceTile(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: scheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        Icons.explore_outlined,
+                        color: scheme.onPrimaryContainer,
+                        size: 22,
+                      ),
                     ),
-                    child: Icon(
-                      Icons.upload_file_rounded,
-                      color: scheme.onPrimaryContainer,
-                      size: 22,
-                    ),
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '导入 .tachibk 备份',
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '书架迁入与图源安装',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '恢复书架分类、收藏与阅读进度',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: scheme.onSurfaceVariant,
+                          const SizedBox(height: 2),
+                          Text(
+                            '内置版数据由本地 SQLite 直接管理，无需连接外部服务',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              if (_backupMessage != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: _InlineBanner(
-                    text: _backupMessage!,
-                    isError: _backupMessageIsError,
-                  ),
+                  ],
                 ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  FilledButton.tonalIcon(
-                    onPressed:
-                        (_restoringBackup || !connected) ? null : _restoreBackup,
-                    icon: _restoringBackup
-                        ? const _TinySpinner()
-                        : const Icon(Icons.file_open_outlined, size: 18),
-                    label: Text(_restoringBackup ? '导入中…' : '选择备份文件'),
-                  ),
-                  if (!connected)
-                    TextButton.icon(
-                      onPressed: () => _goToStep(2),
-                      icon: const Icon(Icons.link_rounded, size: 16),
-                      label: const Text('前往连接后端'),
+                const SizedBox(height: 14),
+                const _InlineBanner(
+                  text:
+                      '如需迁入旧版备份，请前往「更多 → 导入旧书架备份」；如需安装在线插件或订阅仓库，请前往「浏览 → 安装 APK / JAR 或图源仓库」。',
+                  isError: false,
+                ),
+              ],
+            ),
+          )
+        else
+          _SurfaceTile(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: scheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        Icons.upload_file_rounded,
+                        color: scheme.onPrimaryContainer,
+                        size: 22,
+                      ),
                     ),
-                ],
-              ),
-            ],
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '导入 .tachibk 备份',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '恢复书架分类、收藏与阅读进度',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                if (_backupMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: _InlineBanner(
+                      text: _backupMessage!,
+                      isError: _backupMessageIsError,
+                    ),
+                  ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: (_restoringBackup || !connected)
+                          ? null
+                          : _restoreBackup,
+                      icon: _restoringBackup
+                          ? const _TinySpinner()
+                          : const Icon(Icons.file_open_outlined, size: 18),
+                      label: Text(_restoringBackup ? '导入中…' : '选择备份文件'),
+                    ),
+                    if (!connected)
+                      TextButton.icon(
+                        onPressed: () => _goToStep(2),
+                        icon: const Icon(Icons.link_rounded, size: 16),
+                        label: const Text('前往连接后端'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
-        ),
         const SizedBox(height: 18),
         const _SectionLabel('配置摘要'),
         const SizedBox(height: 8),
@@ -1285,11 +1503,18 @@ class _WelcomePageState extends State<WelcomePage> {
                 label: '外观',
                 value: '$themeSummary · $styleSummary',
               ),
-              _SummaryChip(
-                icon: Icons.cloud_outlined,
-                label: '后端',
-                value: connected ? '已连接' : '稍后连接',
-              ),
+              if (_isEmbedded)
+                const _SummaryChip(
+                  icon: Icons.memory_outlined,
+                  label: '引擎',
+                  value: '内置版（Dart + SQLite）',
+                )
+              else
+                _SummaryChip(
+                  icon: Icons.cloud_outlined,
+                  label: '后端',
+                  value: connected ? '已连接' : '稍后连接',
+                ),
               _SummaryChip(
                 icon: Icons.chrome_reader_mode_outlined,
                 label: '阅读',

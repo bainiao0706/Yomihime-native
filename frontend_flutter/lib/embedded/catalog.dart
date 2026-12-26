@@ -1,0 +1,1964 @@
+part of 'library.dart';
+
+Uri checkedEndpoint(String input) {
+  final uri = Uri.parse(input.trim());
+  if (uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasFragment ||
+      (uri.scheme != 'https' &&
+          !(uri.scheme == 'http' &&
+              ['localhost', '127.0.0.1', '::1'].contains(uri.host)))) {
+    throw const FormatException('请输入 HTTPS 地址，账号请单独填写');
+  }
+  return uri;
+}
+
+typedef Reply = ({
+  int status,
+  String? etag,
+  Uint8List bytes,
+  String? retryAfter,
+});
+Future<Reply> exchange(Uri url,
+    {String method = 'GET',
+    Map<String, String> headers = const {},
+    List<int>? body,
+    int limit = 16777216}) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  try {
+    Future<Reply> send() async {
+      final req = await client.openUrl(method, checkedEndpoint(url.toString()));
+      req.followRedirects = false;
+      headers.forEach((k, v) => req.headers.set(k, v));
+      if (body != null) {
+        req.contentLength = body.length;
+        req.add(body);
+      }
+      final res = await req.close();
+      final buf = BytesBuilder(copy: false);
+      await for (final part in res) {
+        if (buf.length + part.length > limit) {
+          throw const FormatException('响应超出容量限制');
+        }
+        buf.add(part);
+      }
+      return (
+        status: res.statusCode,
+        etag: res.headers.value('etag'),
+        bytes: buf.takeBytes(),
+        retryAfter: res.headers.value('retry-after'),
+      );
+    }
+
+    return await send().timeout(const Duration(seconds: 90));
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Normalizes a SHA-256 certificate fingerprint to lowercase 64-char hex,
+/// or returns `''` if malformed.
+String normalizeSignerFingerprint(String raw) {
+  final cleaned = raw.trim().toLowerCase().replaceAll(':', '');
+  return RegExp(r'^[0-9a-f]{64}$').hasMatch(cleaned) ? cleaned : '';
+}
+
+/// Result returned by `ExtensionHost.signature(...)` / worker `op: "signature"`.
+class PluginSignature {
+  const PluginSignature({
+    required this.signers,
+    required this.verified,
+    required this.scheme,
+    this.apkV2Present = false,
+    this.apkV3Present = false,
+    this.hasUnsignedEntry = false,
+    this.error,
+  });
+
+  factory PluginSignature.fromJson(JsonMap json) {
+    final rawSigners = json['signers'];
+    final signers = rawSigners is List
+        ? (rawSigners
+            .whereType<String>()
+            .map(normalizeSignerFingerprint)
+            .where((s) => s.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort())
+        : const <String>[];
+    return PluginSignature(
+      signers: List.unmodifiable(signers),
+      verified: json['signatureVerified'] == true,
+      scheme: (json['scheme'] as String?) ?? 'none',
+      apkV2Present: json['apkV2Present'] == true,
+      apkV3Present: json['apkV3Present'] == true,
+      hasUnsignedEntry: json['hasUnsignedEntry'] == true,
+      error: json['error'] as String?,
+    );
+  }
+
+  final List<String> signers;
+  final bool verified;
+  final String scheme;
+  final bool apkV2Present;
+  final bool apkV3Present;
+  final bool hasUnsignedEntry;
+  final String? error;
+}
+
+class PinCheckResult {
+  const PinCheckResult({required this.allowed, required this.reason});
+  final bool allowed;
+  final String reason;
+}
+
+const _verifiedSignatureSchemes = {
+  'v1',
+  'apk-v1',
+  'apk-v2',
+  'apk-v3',
+  'apk-v3.1',
+};
+
+/// Enforces fail-closed publisher pinning for unattended auto-updates.
+///
+/// Unattended auto-update is blocked when:
+/// - the candidate package is unsigned or signature verification failed,
+/// - the candidate scheme is not a cryptographically verified JAR v1 or
+///   APK v1/v2/v3/v3.1 scheme,
+/// - the candidate reports any unsigned entry,
+/// - the repository has no locally pinned trusted publisher fingerprint,
+/// - the candidate signer does not match the installed package's pinned signer,
+/// - or the candidate signer is not in the repository's pinned signer set.
+PinCheckResult checkAutoUpdateSignature({
+  required PluginSignature candidate,
+  Iterable<String> repoPinnedSigners = const [],
+  Iterable<String> installedPinnedSigners = const [],
+}) {
+  if (!candidate.verified || candidate.signers.isEmpty) {
+    if (candidate.apkV2Present || candidate.apkV3Present) {
+      return PinCheckResult(
+        allowed: false,
+        reason: candidate.error?.isNotEmpty == true
+            ? 'APK v2/v3 签名校验失败，已阻止自动更新：${candidate.error}'
+            : 'APK v2/v3 签名未通过校验，已阻止自动更新',
+      );
+    }
+    return PinCheckResult(
+      allowed: false,
+      reason: candidate.error?.isNotEmpty == true
+          ? '插件签名校验失败，已阻止自动更新：${candidate.error}'
+          : '插件未签名或签名不完整，已阻止自动更新',
+    );
+  }
+  if (candidate.hasUnsignedEntry) {
+    return const PinCheckResult(
+      allowed: false,
+      reason: '插件包含未签名条目，已阻止自动更新',
+    );
+  }
+  if (!_verifiedSignatureSchemes.contains(candidate.scheme)) {
+    return PinCheckResult(
+      allowed: false,
+      reason: '签名方案未通过校验或不受支持（${candidate.scheme}），已阻止自动更新',
+    );
+  }
+  final repoPins = repoPinnedSigners
+      .map(normalizeSignerFingerprint)
+      .where((s) => s.isNotEmpty)
+      .toSet();
+  if (repoPins.isEmpty) {
+    return const PinCheckResult(
+      allowed: false,
+      reason: '仓库尚未固定可信发布者签名，已阻止自动更新',
+    );
+  }
+  final candidateSet = candidate.signers
+      .map(normalizeSignerFingerprint)
+      .where((s) => s.isNotEmpty)
+      .toSet();
+  if (candidateSet.isEmpty) {
+    return const PinCheckResult(
+      allowed: false,
+      reason: '插件签名指纹格式无效，已阻止自动更新',
+    );
+  }
+  final installedPins = installedPinnedSigners
+      .map(normalizeSignerFingerprint)
+      .where((s) => s.isNotEmpty)
+      .toSet();
+  if (installedPins.isNotEmpty &&
+      installedPins.intersection(candidateSet).isEmpty) {
+    return const PinCheckResult(
+      allowed: false,
+      reason: '候选版本签名与已安装版本不一致，已阻止自动更新',
+    );
+  }
+  if (repoPins.intersection(candidateSet).isEmpty) {
+    return const PinCheckResult(
+      allowed: false,
+      reason: '候选版本签名不在仓库可信发布者列表中，已阻止自动更新',
+    );
+  }
+  return const PinCheckResult(allowed: true, reason: '签名校验通过且匹配已固定发布者');
+}
+
+List<String> _parsePinnedSigners(String raw) {
+  if (raw.isEmpty) return const [];
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return const [];
+    return decoded
+        .whereType<String>()
+        .map(normalizeSignerFingerprint)
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+  } catch (_) {
+    return const [];
+  }
+}
+
+List<String> _validatedPinnedSigners(Iterable<String> signers) {
+  final result = <String>{};
+  for (final raw in signers) {
+    final normalized = normalizeSignerFingerprint(raw);
+    if (normalized.isEmpty) {
+      throw FormatException('无效的 SHA-256 签名指纹：$raw');
+    }
+    result.add(normalized);
+  }
+  return result.toList()..sort();
+}
+
+extension Catalog on Library {
+  List<JsonMap> get repos => rows('SELECT * FROM repositories ORDER BY url');
+  String addRepo(String input) {
+    var url = checkedEndpoint(input);
+    if (url.hasQuery) throw const FormatException('仓库地址不能包含查询参数');
+    final lowerPath = url.path.toLowerCase();
+    if (!lowerPath.endsWith('.json') &&
+        !lowerPath.endsWith('.pb') &&
+        !lowerPath.endsWith('.bin') &&
+        !lowerPath.endsWith('.proto')) {
+      url = url.replace(
+          path: '${url.path.replaceFirst(RegExp(r"/+$"), "")}/index.min.json');
+    }
+    _transaction(() => db.execute(
+        'INSERT OR IGNORE INTO repositories(url) VALUES(?)', [url.toString()]));
+    return url.toString();
+  }
+
+  void removeRepo(String url) => _transaction(() {
+        db.execute('DELETE FROM repositories WHERE url=?', [url]);
+        db.execute('DELETE FROM options WHERE key=?', ['repo.signers.$url']);
+        final prefix = 'pkg.signers.$url::';
+        final escapedPrefix = prefix
+            .replaceAll(r'\', r'\\')
+            .replaceAll('%', r'\%')
+            .replaceAll('_', r'\_');
+        db.execute(
+          "DELETE FROM options WHERE key LIKE ? ESCAPE '\\'",
+          ['$escapedPrefix%'],
+        );
+      });
+  void autoUpdate(String url, bool enabled) => _transaction(() => db.execute(
+      'UPDATE repositories SET automatic=? WHERE url=?',
+      [enabled ? 1 : 0, url]));
+  List<String> repoPinnedSigners(String url) =>
+      _parsePinnedSigners(option('repo.signers.$url'));
+  void pinRepoSigners(String url, Iterable<String> signers) {
+    final normalized = _validatedPinnedSigners(signers);
+    setOption(
+        'repo.signers.$url', normalized.isEmpty ? '' : jsonEncode(normalized));
+  }
+
+  List<String> packagePinnedSigners(String repo, String pkg) =>
+      _parsePinnedSigners(option('pkg.signers.$repo::$pkg'));
+  void pinPackageSigners(String repo, String pkg, Iterable<String> signers) {
+    final normalized = _validatedPinnedSigners(signers);
+    setOption('pkg.signers.$repo::$pkg',
+        normalized.isEmpty ? '' : jsonEncode(normalized));
+  }
+
+  Future<PluginSignature> inspectSignature(File file) async =>
+      PluginSignature.fromJson(await host.signature(file.path));
+  JsonMap? package(JsonMap e) => rows(
+      'SELECT * FROM packages WHERE repo=? AND pkg=?',
+      [e['repo'], e['pkg']]).firstOrNull;
+  bool upgrade(JsonMap entry) {
+    final old = package(entry);
+    return old != null && old['code'] < entry['code'];
+  }
+
+  Future<Uint8List> _decodeMaybeGzip(Uint8List bytes,
+      {int limit = 16 * 1024 * 1024}) async {
+    if (bytes.length < 2 || bytes[0] != 0x1F || bytes[1] != 0x8B) {
+      return bytes;
+    }
+    final out = BytesBuilder(copy: false);
+    await for (final chunk
+        in Stream<List<int>>.value(bytes).transform(gzip.decoder)) {
+      if (out.length + chunk.length > limit) {
+        throw const FormatException('索引解压后超出容量限制');
+      }
+      out.add(chunk);
+    }
+    return out.takeBytes();
+  }
+
+  Uri? _resolveExtensionUrl(Uri base, dynamic raw, Set<String> extensions) {
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      final resolved = checkedEndpoint(base.resolve(trimmed).toString());
+      final lowerPath = resolved.path.toLowerCase();
+      if (!extensions.any(lowerPath.endsWith)) return null;
+      return resolved;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// Controls whether NSFW repository entries and flagged books are visible.
+  /// Defaults to `true` so existing callers and tests are not filtered unexpectedly.
+  bool get showNsfw => option('ui.showNsfw', '1') != '0';
+
+  void setShowNsfw(bool v) {
+    setOption('ui.showNsfw', v ? '1' : '0');
+    _changed();
+  }
+
+  Future<({int status, Uint8List bytes, String? contentType})> _fetchRepoReply(
+      Uri url,
+      {int limit = 16 * 1024 * 1024}) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    try {
+      Future<({int status, Uint8List bytes, String? contentType})> send() async {
+        final req = await client.openUrl('GET', checkedEndpoint(url.toString()));
+        req.followRedirects = false;
+        final res = await req.close();
+        final buf = BytesBuilder(copy: false);
+        await for (final part in res) {
+          if (buf.length + part.length > limit) {
+            throw const FormatException('响应超出容量限制');
+          }
+          buf.add(part);
+        }
+        return (
+          status: res.statusCode,
+          bytes: buf.takeBytes(),
+          contentType: res.headers.contentType?.mimeType.toLowerCase(),
+        );
+      }
+
+      return await send().timeout(const Duration(seconds: 90));
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<List<JsonMap>> _readProtoRepoFallback(
+      String repo, Uri baseUri, Uint8List bytes) async {
+    const maxBytes = 16 * 1024 * 1024;
+    if (bytes.isEmpty || bytes.length > maxBytes) {
+      throw const FormatException('索引超出容量限制或为空');
+    }
+    final temp = await home.createTemp('proto-repo-');
+    try {
+      final tmpFile = File(p.join(temp.path, 'index.pb'));
+      await tmpFile.writeAsBytes(bytes, flush: true);
+      final rawEntries = await host.readProtoRepo(tmpFile.path);
+      final entries = <JsonMap>[];
+      for (final x in rawEntries) {
+        final pkg = x['pkg'] ?? x['packageName'];
+        final rawCode = x['code'] ?? x['versionCode'];
+        final code = rawCode is int
+            ? rawCode
+            : (rawCode is num && rawCode.isFinite)
+                ? rawCode.toInt()
+                : null;
+        if (pkg is! String || pkg.isEmpty || code == null) continue;
+        final rawUrl = x['url'] ?? x['jarUrl'] ?? x['apkUrl'];
+        final url = _resolveExtensionUrl(baseUri, rawUrl, const {'.jar', '.apk'});
+        if (url == null) continue;
+        entries.add({
+          'repo': repo,
+          'pkg': pkg,
+          'code': code,
+          'url': url.toString(),
+          'name': x['name'] ?? pkg,
+          'lang': x['lang'] ?? '',
+          'version': x['version'] ?? x['versionName'] ?? code.toString(),
+          'sha256': x['sha256'],
+          'iconUrl': _parseRepoIconUrl(baseUri, x),
+          'nsfw': _parseRepoNsfw(x),
+        });
+      }
+      return entries;
+    } finally {
+      try {
+        await temp.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  Future<List<JsonMap>> catalog(String repo) async {
+    var uri = checkedEndpoint(repo);
+    Future<({dynamic data, List<JsonMap>? protoEntries})> fetch() async {
+      final reply = await _fetchRepoReply(uri);
+      if (reply.status != 200) throw StateError('获取索引失败 HTTP ${reply.status}');
+      if (_isProtoPath(uri)) {
+        final entries = await _readProtoRepoFallback(repo, uri, reply.bytes);
+        return (data: null, protoEntries: entries);
+      }
+      final bytes = await _decodeMaybeGzip(reply.bytes);
+      try {
+        return (data: jsonDecode(utf8.decode(bytes)), protoEntries: null);
+      } on FormatException {
+        final entries = await _readProtoRepoFallback(repo, uri, bytes);
+        return (data: null, protoEntries: entries);
+      }
+    }
+
+    var fetched = await fetch();
+    if (fetched.protoEntries != null) return fetched.protoEntries!;
+    dynamic data = fetched.data;
+    if (data is Map && data['extensionListUrl'] is String) {
+      uri = checkedEndpoint(uri.resolve(data['extensionListUrl']).toString());
+      fetched = await fetch();
+      if (fetched.protoEntries != null) return fetched.protoEntries!;
+      data = fetched.data;
+    } else if (data is Map &&
+        data['extensionList'] == null &&
+        data['extensions'] == null &&
+        uri.path.endsWith('/repo.json')) {
+      uri = checkedEndpoint(uri.resolve('index.min.json').toString());
+      fetched = await fetch();
+      if (fetched.protoEntries != null) return fetched.protoEntries!;
+      data = fetched.data;
+    }
+    if (data is Map) {
+      final extList = data['extensionList'];
+      data = extList is Map ? extList['extensions'] : data['extensions'];
+    }
+    if (data is! List) throw const FormatException('无法识别图源索引');
+    final entries = <JsonMap>[];
+    for (final x in data.whereType<JsonMap>()) {
+      final pkg = x['pkg'] ?? x['packageName'],
+          code = x['code'] ?? x['versionCode'];
+      if (pkg is! String || pkg.isEmpty || code is! int) {
+        continue;
+      }
+      final resources = x['resources'];
+      final rawJar = x['jarUrl'] ?? (resources is Map ? resources['jarUrl'] : null);
+      Uri? url = _resolveExtensionUrl(uri, rawJar, const {'.jar'});
+      if (url == null) {
+        final legacy = x['apk'];
+        final fallbackPath = (legacy is String && legacy.trim().isNotEmpty)
+            ? 'apk/${legacy.trim()}'
+            : (x['apkUrl'] ?? (resources is Map ? resources['apkUrl'] : null));
+        url = _resolveExtensionUrl(uri, fallbackPath, const {'.apk', '.jar'});
+      }
+      if (url == null) continue;
+      entries.add({
+        'repo': repo,
+        'pkg': pkg,
+        'code': code,
+        'url': url.toString(),
+        'name': x['name'] ?? pkg,
+        'lang': x['lang'] ??
+            (x['sources'] is List
+                ? (x['sources'] as List)
+                    .whereType<Map>()
+                    .map((s) => s['language'])
+                    .whereType<String>()
+                    .toSet()
+                    .join(', ')
+                : null) ??
+            '',
+        'version': x['version'] ?? x['versionName'] ?? code.toString(),
+        'sha256': x['sha256'],
+        'iconUrl': _parseRepoIconUrl(uri, x),
+        'nsfw': _parseRepoNsfw(x),
+      });
+    }
+    return entries;
+  }
+
+  Future<void> installEntry(JsonMap entry, {bool automatic = false}) async {
+    final url = checkedEndpoint(entry['url']);
+    final res = await exchange(url, limit: 64 * 1024 * 1024);
+    if (res.status != 200) throw StateError('插件下载失败 HTTP ${res.status}');
+    if (entry['sha256'] != null &&
+        sha256.convert(res.bytes).toString() !=
+            entry['sha256'].toString().trim().toLowerCase()) {
+      throw const FormatException('插件校验失败');
+    }
+    final temp = await home.createTemp('repo-');
+    try {
+      final pkg =
+          entry['pkg'].toString().replaceAll(RegExp('[^a-zA-Z0-9._-]'), '_');
+      final ext = p.extension(url.path).toLowerCase() == '.jar' ? '.jar' : '.apk';
+      final file = File(p.join(temp.path, '$pkg$ext'));
+      await file.writeAsBytes(res.bytes, flush: true);
+      if (automatic) {
+        final repo = entry['repo'] as String;
+        final packageName = entry['pkg'] as String;
+        final candidate = await inspectSignature(file);
+        final check = checkAutoUpdateSignature(
+          candidate: candidate,
+          repoPinnedSigners: repoPinnedSigners(repo),
+          installedPinnedSigners: packagePinnedSigners(repo, packageName),
+        );
+        if (!check.allowed) {
+          throw StateError(check.reason);
+        }
+      }
+      await install(file, entry: entry);
+    } finally {
+      await temp.delete(recursive: true);
+    }
+  }
+
+  Future<JsonMap> site(String id) async =>
+      await _call(id, {'op': 'site'}) as JsonMap;
+  Future<List<JsonMap>> options(String id, {bool settings = false}) async =>
+      (await _call(id, {'op': settings ? 'settings' : 'filters'}) as List)
+          .cast<JsonMap>();
+  Future<void> savePreference(String id, JsonMap pref, dynamic value) async {
+    await _call(id, {
+      'op': 'settings',
+      'edit': {'key': pref['key'], 'class': pref['class'], 'value': value}
+    });
+    await host.close();
+  }
+
+  Future<void> setSession(String id, JsonMap? data) =>
+      _pluginLock.synchronized(() async {
+        if (data != null) {
+          final count = await host.request(
+              rows('SELECT jar FROM sources WHERE id=?', [id]).single['jar'],
+              id,
+              {'op': 'session', ...data},
+              runtime: _runtime);
+          if (count == 0) throw StateError('登录信息已过期');
+        }
+        setSecret('session.$id', data == null ? '' : jsonEncode(data));
+        await host.close();
+      });
+
+  List<String> _readStringListOption(String key) {
+    final raw = option(key);
+    if (raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<String>().toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Set<String> get pinnedSources =>
+      _readStringListOption('sources.pinned').toSet();
+
+  void togglePinSource(String id) {
+    final next = pinnedSources.toSet();
+    if (!next.remove(id)) {
+      next.add(id);
+    }
+    final sorted = next.toList()..sort();
+    setOption('sources.pinned', sorted.isEmpty ? '' : jsonEncode(sorted));
+    _changed();
+  }
+
+  Set<String> get hiddenSources =>
+      _readStringListOption('sources.hidden').toSet();
+
+  void toggleHideSource(String id) {
+    final next = hiddenSources.toSet();
+    if (!next.remove(id)) {
+      next.add(id);
+    }
+    final sorted = next.toList()..sort();
+    setOption('sources.hidden', sorted.isEmpty ? '' : jsonEncode(sorted));
+    _changed();
+  }
+
+  String get defaultCategory => option('cat.default');
+
+  void setDefaultCategory(String name) {
+    setOption('cat.default', name.trim());
+    _changed();
+  }
+
+  List<String> get orderedCategories {
+    final existing = categories;
+    final existingSet = existing.toSet();
+    final persisted = _readStringListOption('cat.order');
+    final result = <String>[];
+    final seen = <String>{};
+    for (final name in persisted) {
+      if (existingSet.contains(name) && seen.add(name)) {
+        result.add(name);
+      }
+    }
+    for (final name in existing) {
+      if (seen.add(name)) {
+        result.add(name);
+      }
+    }
+    return result;
+  }
+
+  void reorderCategory(String name, int delta) {
+    if (delta == 0) return;
+    final list = orderedCategories;
+    final index = list.indexOf(name);
+    if (index < 0) return;
+    final target = (index + delta).clamp(0, list.length - 1);
+    if (target == index) return;
+    list.removeAt(index);
+    list.insert(target, name);
+    setOption('cat.order', jsonEncode(list));
+    _changed();
+  }
+
+  List<String> get categories =>
+      rows('SELECT name FROM categories ORDER BY name')
+          .map((r) => r['name'] as String)
+          .toList();
+  List<String> labels(int id) =>
+      rows('SELECT category FROM membership WHERE book=?', [id])
+          .map((r) => r['category'] as String)
+          .toList();
+  void createCategory(String name) => _transaction(() {
+        if (name.trim().isEmpty) throw const FormatException('分类名不能为空');
+        db.execute('INSERT OR IGNORE INTO categories VALUES(?)', [name.trim()]);
+      });
+  void renameCategory(String from, String to) => _transaction(() {
+        final nextName = to.trim();
+        if (nextName.isEmpty || categories.contains(nextName)) {
+          throw const FormatException('分类名为空或已存在');
+        }
+        db.execute(
+            'UPDATE categories SET name=? WHERE name=?', [nextName, from]);
+        if (option('cat.default') == from) {
+          setOption('cat.default', nextName);
+        }
+        final order = _readStringListOption('cat.order');
+        if (order.contains(from)) {
+          setOption(
+            'cat.order',
+            jsonEncode(order.map((e) => e == from ? nextName : e).toList()),
+          );
+        }
+      });
+  void removeCategory(String name) => _transaction(() {
+        db.execute('DELETE FROM categories WHERE name=?', [name]);
+        if (option('cat.default') == name) {
+          setOption('cat.default', '');
+        }
+        final order = _readStringListOption('cat.order');
+        if (order.contains(name)) {
+          setOption(
+            'cat.order',
+            jsonEncode(order.where((e) => e != name).toList()),
+          );
+        }
+      });
+  void assign(int id, String label, bool add) => _transaction(() => db.execute(
+      add
+          ? 'INSERT OR IGNORE INTO membership VALUES(?,?)'
+          : 'DELETE FROM membership WHERE book=? AND category=?',
+      [id, label]));
+  List<JsonMap> filtered(
+      {String? label,
+      String? source,
+      Set<String> flags = const {},
+      String order = '新增',
+      String term = ''}) {
+    final where = <String>['b.favorite=1'];
+    final params = <Object?>[];
+    if (label != null) {
+      where.add(label.isEmpty
+          ? 'NOT EXISTS(SELECT 1 FROM membership WHERE book=b.id)'
+          : 'EXISTS(SELECT 1 FROM membership WHERE book=b.id AND category=?)');
+      if (label.isNotEmpty) params.add(label);
+    }
+    if (source != null) {
+      where.add('b.source=?');
+      params.add(source);
+    }
+    if (downloadedOnly) {
+      where.add(
+          'EXISTS (SELECT 1 FROM chapters c WHERE c.book=b.id AND c.offline IS NOT NULL)');
+    }
+    for (final pair in {
+      '未读': 'finished=0',
+      '已下载': 'offline IS NOT NULL',
+      '有书签': 'bookmark=1',
+      '读过': 'visited>0'
+    }.entries) {
+      if (flags.contains(pair.key)) {
+        where.add(
+            'EXISTS(SELECT 1 FROM chapters WHERE book=b.id AND (active=1 OR offline IS NOT NULL) AND ${pair.value})');
+      }
+    }
+    final sort = {
+          '书名': 'b.title COLLATE NOCASE',
+          '阅读': '(SELECT MAX(visited) FROM chapters WHERE book=b.id) DESC',
+          '更新': '(SELECT MAX(added) FROM chapters WHERE book=b.id) DESC'
+        }[order] ??
+        'b.id DESC';
+    return rows(
+            "SELECT b.* FROM books b WHERE ${where.join(' AND ')} ORDER BY $sort,b.id DESC",
+            params)
+        .where((b) => b['title']
+            .toString()
+            .toLowerCase()
+            .contains(term.trim().toLowerCase()))
+        .toList();
+  }
+
+  List<JsonMap> parseCookieHeader(String rawHeader) {
+    var cleaned = rawHeader.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '').trim();
+    cleaned = cleaned.replaceFirst(
+      RegExp(r'^cookie\s*:', caseSensitive: false),
+      '',
+    );
+    final cookies = <JsonMap>[];
+    for (final part in cleaned.split(';')) {
+      final entry = part.trim();
+      if (entry.isEmpty) continue;
+      final eq = entry.indexOf('=');
+      if (eq <= 0) continue;
+      final name = entry.substring(0, eq).trim();
+      final value = entry.substring(eq + 1).trim();
+      if (name.isEmpty || value.isEmpty) continue;
+      cookies.add({'name': name, 'value': value, 'path': '/'});
+    }
+    return cookies;
+  }
+
+  Future<File> exportPluginJar(String jarPath, String targetDir,
+      {String? label}) async {
+    final source = File(jarPath);
+    if (!source.existsSync()) {
+      throw FileSystemException('插件文件不存在', jarPath);
+    }
+    final rawBase = (label != null && label.trim().isNotEmpty)
+        ? label.trim()
+        : p.basename(jarPath);
+    final withoutExt =
+        rawBase.replaceFirst(RegExp(r'\.jar$', caseSensitive: false), '');
+    final base = _sanitizeExportName(withoutExt, fallback: 'extension');
+    final outDir = Directory(targetDir)..createSync(recursive: true);
+    var target = File(p.join(outDir.path, '$base.jar'));
+    var index = 1;
+    while (target.existsSync()) {
+      target = File(p.join(outDir.path, '$base-$index.jar'));
+      index++;
+    }
+    final tmp = _uniqueTempFile(target.path);
+    try {
+      await source.copy(tmp.path);
+      await tmp.rename(target.path);
+      return target;
+    } catch (_) {
+      try {
+        if (tmp.existsSync()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<int> cleanupUnusedPluginJars() => _pluginLock.synchronized(() async {
+        await host.close();
+        final extDir = Directory(p.join(home.path, 'extensions'));
+        if (!extDir.existsSync()) return 0;
+        final active = plugins
+            .map((row) => _normalizedFsPath(row['jar'] as String))
+            .toSet();
+        var deleted = 0;
+        for (final entity in extDir.listSync(followLinks: false)) {
+          if (entity is! File) continue;
+          if (p.extension(entity.path).toLowerCase() != '.jar') continue;
+          if (active.contains(_normalizedFsPath(entity.path))) continue;
+          try {
+            await entity.delete();
+            deleted++;
+          } catch (_) {}
+        }
+        return deleted;
+      });
+
+  Future<({int checked, int updated, List<String> errors})> updateAllRepos({
+    String? repoUrl,
+    bool automatic = false,
+  }) async {
+    final targets = repoUrl != null
+        ? repos.where((r) => r['url'] == repoUrl).toList()
+        : automatic
+            ? repos.where((r) => r['automatic'] == 1).toList()
+            : repos;
+    var checked = 0;
+    var updated = 0;
+    final errors = <String>[];
+    for (final repo in targets) {
+      final url = repo['url'] as String;
+      checked++;
+      final List<JsonMap> entries;
+      try {
+        entries = await catalog(url);
+      } catch (e) {
+        errors.add('$url: $e');
+        continue;
+      }
+      for (final entry in entries) {
+        if (!upgrade(entry)) continue;
+        try {
+          await installEntry(entry, automatic: automatic);
+          updated++;
+        } catch (e) {
+          errors.add('${entry['pkg']}: $e');
+        }
+      }
+    }
+    return (checked: checked, updated: updated, errors: errors);
+  }
+
+  List<String> get searchSourceIds => _readStringListOption('search.sources');
+
+  void setSearchSourceConfig(List<String> ids) {
+    final deduped = <String>[];
+    final seen = <String>{};
+    for (final raw in ids) {
+      final cleaned = raw.trim();
+      if (cleaned.isEmpty) continue;
+      if (seen.add(cleaned)) {
+        deduped.add(cleaned);
+      }
+    }
+    setOption('search.sources', deduped.isEmpty ? '' : jsonEncode(deduped));
+    _changed();
+  }
+
+  ({String order, bool ascending})? categorySort(String cat) {
+    final meta = categoryMeta(cat);
+    final key = (meta['sortKey'] as String?)?.trim() ?? '';
+    if (key.isEmpty) return null;
+    return (order: key, ascending: meta['sortAsc'] == true);
+  }
+
+  void setCategorySort(String cat, String order, bool ascending) {
+    setCategoryMeta(cat, sortKey: order.trim(), sortAsc: ascending);
+  }
+
+  Map<int, Set<String>> _loadMembershipByBook() {
+    final map = <int, Set<String>>{};
+    for (final row in rows(
+      'SELECT book, category FROM membership ORDER BY book, category',
+    )) {
+      final bookId = row['book'];
+      final category = row['category'];
+      if (bookId is int && category is String) {
+        map.putIfAbsent(bookId, () => <String>{}).add(category);
+      }
+    }
+    return map;
+  }
+
+  Set<String> _hiddenCategories() => rows(
+        'SELECT category FROM category_meta WHERE is_hidden != 0',
+      ).map((r) => r['category'] as String).toSet();
+
+  bool _isBookHidden(
+    int bookId,
+    Set<String> hiddenCats,
+    Map<int, Set<String>> memberships,
+  ) {
+    if (hiddenCats.isEmpty) return false;
+    final cats = memberships[bookId];
+    return cats != null && cats.isNotEmpty && cats.every(hiddenCats.contains);
+  }
+
+  Map<int, JsonMap> _loadChapterStatsByBook() {
+    final map = <int, JsonMap>{};
+    for (final row in rows('''
+      SELECT book,
+             COUNT(*) AS chapterCount,
+             SUM(CASE WHEN finished=0 THEN 1 ELSE 0 END) AS unreadCount,
+             SUM(CASE WHEN offline IS NOT NULL THEN 1 ELSE 0 END) AS downloadedCount,
+             SUM(CASE WHEN bookmark=1 THEN 1 ELSE 0 END) AS bookmarkedCount,
+             SUM(CASE WHEN visited>0 THEN 1 ELSE 0 END) AS historyCount,
+             MAX(visited) AS lastVisited,
+             MAX(added) AS lastAdded
+      FROM chapters
+      WHERE active=1 OR offline IS NOT NULL
+      GROUP BY book
+    ''')) {
+      final bookId = row['book'];
+      if (bookId is int) {
+        map[bookId] = row;
+      }
+    }
+    return map;
+  }
+
+  bool _isBookNsfw(JsonMap book, Map<int, List<String>> genresByBook) {
+    final raw = book['nsfw'];
+    if (raw is bool) return raw;
+    if (raw is num) return raw != 0;
+    if (raw is String) {
+      final lower = raw.trim().toLowerCase();
+      if (lower == 'true' || lower == '1') return true;
+      if (lower == 'false' || lower == '0') return false;
+    }
+    final directGenres = book['genres'];
+    if (directGenres is List &&
+        directGenres.any((g) => g.toString().trim().toLowerCase() == 'nsfw')) {
+      return true;
+    }
+    final bookId = book['id'];
+    if (bookId is int) {
+      final genres = genresByBook[bookId];
+      if (genres != null &&
+          genres.any((g) => g.trim().toLowerCase() == 'nsfw')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Map<int, List<String>> _loadGenresByBook() {
+    final map = <int, List<String>>{};
+    for (final row in rows("SELECT book, genres FROM book_meta WHERE genres != '[]' AND genres != ''")) {
+      final bookId = row['book'];
+      final raw = row['genres'];
+      if (bookId is! int || raw is! String) continue;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          map[bookId] = decoded.whereType<String>().toList();
+        }
+      } catch (_) {}
+    }
+    return map;
+  }
+
+  List<JsonMap> filterAndSortBooks(
+    List<JsonMap> sourceBooks, {
+    Set<String> includeCategories = const {},
+    Set<String> excludeCategories = const {},
+    Set<String> flags = const {},
+    String order = 'added',
+    bool ascending = false,
+  }) {
+    if (sourceBooks.isEmpty) return const [];
+    final normalizedFlags = flags
+        .map((f) => _normalizeBookFlag(f))
+        .where((f) => f.isNotEmpty)
+        .toSet();
+    final normalizedOrder = _normalizeSortOrder(order);
+    final needsCategories =
+        includeCategories.isNotEmpty || excludeCategories.isNotEmpty;
+    final memberships =
+        needsCategories ? _loadMembershipByBook() : const <int, Set<String>>{};
+    final needsStats = normalizedFlags.any(const {
+          'unread',
+          'downloaded',
+          'bookmarked',
+          'completed',
+          'hasHistory',
+        }.contains) ||
+        const {
+          'visited',
+          'chapterCount',
+          'unreadCount',
+          'updated',
+        }.contains(normalizedOrder);
+    final statsByBook =
+        needsStats ? _loadChapterStatsByBook() : const <int, JsonMap>{};
+    final needsGenres = normalizedFlags.contains('nsfw') || !showNsfw;
+    final genresByBook =
+        needsGenres ? _loadGenresByBook() : const <int, List<String>>{};
+    final wantsNsfw = normalizedFlags.contains('nsfw');
+    final hideNsfw = !showNsfw && !wantsNsfw;
+
+    int statInt(JsonMap b, String mapKey, String statKey) {
+      final direct = b[mapKey];
+      if (direct is int) return direct;
+      if (direct is num && direct.isFinite) return direct.toInt();
+      final id = b['id'];
+      if (id is int) {
+        final val = statsByBook[id]?[statKey];
+        if (val is int) return val;
+        if (val is num && val.isFinite) return val.toInt();
+      }
+      return 0;
+    }
+
+    final result = <JsonMap>[];
+    for (final b in sourceBooks) {
+      final id = b['id'];
+      if (needsCategories) {
+        final cats = id is int ? (memberships[id] ?? const <String>{}) : const <String>{};
+        bool matchesCategorySet(Set<String> target) {
+          if (cats.isEmpty) return target.contains('');
+          return cats.any(target.contains);
+        }
+
+        if (includeCategories.isNotEmpty &&
+            !matchesCategorySet(includeCategories)) {
+          continue;
+        }
+        if (excludeCategories.isNotEmpty &&
+            matchesCategorySet(excludeCategories)) {
+          continue;
+        }
+      }
+
+      final isNsfw = needsGenres ? _isBookNsfw(b, genresByBook) : false;
+      if (hideNsfw && isNsfw) continue;
+
+      final chapterCount = statInt(b, 'chapterCount', 'chapterCount');
+      final unreadCount = statInt(b, 'unreadCount', 'unreadCount');
+      final downloadedCount = statInt(b, 'downloadedCount', 'downloadedCount');
+      final bookmarkedCount = statInt(b, 'bookmarkedCount', 'bookmarkedCount');
+      final lastVisited = statInt(b, 'visited', 'lastVisited');
+
+      var matched = true;
+      for (final flag in normalizedFlags) {
+        switch (flag) {
+          case 'unread':
+            if (unreadCount <= 0) matched = false;
+            break;
+          case 'downloaded':
+            if (downloadedCount <= 0 && b['downloaded'] != true) matched = false;
+            break;
+          case 'bookmarked':
+            if (bookmarkedCount <= 0 && b['bookmarked'] != true) matched = false;
+            break;
+          case 'completed':
+            if (chapterCount <= 0 || unreadCount != 0) matched = false;
+            break;
+          case 'hasHistory':
+            if (lastVisited <= 0 && b['hasHistory'] != true) matched = false;
+            break;
+          case 'nsfw':
+            if (!isNsfw) matched = false;
+            break;
+        }
+        if (!matched) break;
+      }
+      if (!matched) continue;
+      result.add(b);
+    }
+
+    if (normalizedOrder == 'random') {
+      result.shuffle(Random());
+      return result;
+    }
+
+    int compareNum(int a, int b) => ascending ? a.compareTo(b) : b.compareTo(a);
+    int tieBreakId(JsonMap a, JsonMap b) {
+      final aId = (a['id'] as int?) ?? 0;
+      final bId = (b['id'] as int?) ?? 0;
+      return compareNum(aId, bId);
+    }
+
+    result.sort((a, b) {
+      int cmp;
+      switch (normalizedOrder) {
+        case 'title':
+          final aTitle = ((a['title'] as String?) ?? '').toLowerCase();
+          final bTitle = ((b['title'] as String?) ?? '').toLowerCase();
+          cmp = ascending ? aTitle.compareTo(bTitle) : bTitle.compareTo(aTitle);
+          break;
+        case 'visited':
+          cmp = compareNum(
+            statInt(a, 'visited', 'lastVisited'),
+            statInt(b, 'visited', 'lastVisited'),
+          );
+          break;
+        case 'chapterCount':
+          cmp = compareNum(
+            statInt(a, 'chapterCount', 'chapterCount'),
+            statInt(b, 'chapterCount', 'chapterCount'),
+          );
+          break;
+        case 'unreadCount':
+          cmp = compareNum(
+            statInt(a, 'unreadCount', 'unreadCount'),
+            statInt(b, 'unreadCount', 'unreadCount'),
+          );
+          break;
+        case 'updated':
+          cmp = compareNum(
+            statInt(a, 'updated', 'lastAdded'),
+            statInt(b, 'updated', 'lastAdded'),
+          );
+          break;
+        case 'added':
+        default:
+          cmp = compareNum(
+            (a['added'] is int)
+                ? a['added'] as int
+                : ((a['id'] as int?) ?? 0),
+            (b['added'] is int)
+                ? b['added'] as int
+                : ((b['id'] as int?) ?? 0),
+          );
+          break;
+      }
+      return cmp != 0 ? cmp : tieBreakId(a, b);
+    });
+    return result;
+  }
+
+  List<MapEntry<String, List<JsonMap>>> groupBooks(
+    List<JsonMap> bookList,
+    String groupBy,
+  ) {
+    if (bookList.isEmpty) return const [];
+    final key = groupBy.trim().toLowerCase();
+    if (key.isEmpty || key == 'none' || key == '无') {
+      return [MapEntry('', List<JsonMap>.from(bookList))];
+    }
+    final groups = <String, List<JsonMap>>{};
+    if (key == 'category' || key == '分类') {
+      final memberships = _loadMembershipByBook();
+      for (final b in bookList) {
+        final id = b['id'];
+        final cats = id is int ? memberships[id] : null;
+        final label = (cats == null || cats.isEmpty) ? '未分类' : cats.first;
+        groups.putIfAbsent(label, () => <JsonMap>[]).add(b);
+      }
+      return groups.entries.toList();
+    }
+    if (key == 'source' || key == '来源') {
+      final names = <String, String>{
+        for (final s in sources)
+          if (s['id'] is String)
+            s['id'] as String: (s['name'] as String?) ?? (s['id'] as String),
+      };
+      for (final b in bookList) {
+        final src = (b['source'] as String?) ?? '';
+        final label = src == 'local' ? '本地' : (names[src] ?? src);
+        groups.putIfAbsent(label, () => <JsonMap>[]).add(b);
+      }
+      return groups.entries.toList();
+    }
+    if (key == 'status' || key == '状态') {
+      final stats = _loadChapterStatsByBook();
+      int asSafeInt(Object? v) =>
+          v is int ? v : (v is num && v.isFinite) ? v.toInt() : 0;
+      for (final b in bookList) {
+        final id = b['id'];
+        final st = id is int ? stats[id] : null;
+        final chapterCount = b['chapterCount'] != null
+            ? asSafeInt(b['chapterCount'])
+            : asSafeInt(st?['chapterCount']);
+        final unreadCount = b['unreadCount'] != null
+            ? asSafeInt(b['unreadCount'])
+            : asSafeInt(st?['unreadCount']);
+        final lastVisited = b['visited'] != null
+            ? asSafeInt(b['visited'])
+            : asSafeInt(st?['lastVisited']);
+        final String label;
+        if (chapterCount > 0 && unreadCount == 0) {
+          label = '已读完';
+        } else if (lastVisited > 0 || (chapterCount > 0 && unreadCount < chapterCount)) {
+          label = '阅读中';
+        } else {
+          label = '未开始';
+        }
+        groups.putIfAbsent(label, () => <JsonMap>[]).add(b);
+      }
+      final ordered = <MapEntry<String, List<JsonMap>>>[];
+      for (final statusLabel in const ['阅读中', '未开始', '已读完']) {
+        final list = groups[statusLabel];
+        if (list != null && list.isNotEmpty) {
+          ordered.add(MapEntry(statusLabel, list));
+        }
+      }
+      return ordered;
+    }
+    return [MapEntry('', List<JsonMap>.from(bookList))];
+  }
+
+  List<JsonMap> updateCalendar({int days = 14}) {
+    final safeDays = days < 1 ? 1 : days;
+    final now = _clockNow();
+    final cutoffDate = DateTime(now.year, now.month, now.day - (safeDays - 1));
+    final data = rows('''
+      SELECT c.id AS chapterId, c.book AS bookId, c.added,
+             b.id, b.source, b.url, b.title, b.cover, b.favorite
+      FROM chapters c
+      JOIN books b ON c.book = b.id
+      WHERE (b.favorite=1 OR b.source!='local')
+        AND (c.active=1 OR c.offline IS NOT NULL)
+        AND c.added > 0
+      ORDER BY c.added DESC, c.id DESC
+    ''');
+    final hiddenCats =
+        hiddenCategoriesUnlocked ? const <String>{} : _hiddenCategories();
+    final memberships = hiddenCats.isEmpty
+        ? const <int, Set<String>>{}
+        : _loadMembershipByBook();
+    final grouped = <String, ({JsonMap entry, int latestAdded})>{};
+    for (final row in data) {
+      final rawAdded = row['added'];
+      if (rawAdded is! int) continue;
+      final dt = _epochToDateTime(rawAdded);
+      if (dt == null) continue;
+      final day = DateTime(dt.year, dt.month, dt.day);
+      if (day.isBefore(cutoffDate)) continue;
+      final bookId = row['bookId'] as int;
+      if (hiddenCats.isNotEmpty &&
+          _isBookHidden(bookId, hiddenCats, memberships)) {
+        continue;
+      }
+      final addedMicros = dt.microsecondsSinceEpoch;
+      final dateStr = _dayKey(day);
+      final key = '$dateStr|$bookId';
+      final existing = grouped[key];
+      if (existing != null) {
+        existing.entry['chapters'] = (existing.entry['chapters'] as int) + 1;
+        if (addedMicros > existing.latestAdded) {
+          grouped[key] = (entry: existing.entry, latestAdded: addedMicros);
+        }
+      } else {
+        final bookMap = <String, dynamic>{
+          'id': bookId,
+          'source': row['source'],
+          'url': row['url'],
+          'title': row['title'],
+          'cover': row['cover'],
+          'favorite': row['favorite'],
+        };
+        grouped[key] = (
+          entry: <String, dynamic>{
+            'date': dateStr,
+            'bookId': bookId,
+            'title': row['title'] ?? '',
+            'cover': row['cover'] ?? '',
+            'source': row['source'] ?? '',
+            'chapters': 1,
+            'book': bookMap,
+          },
+          latestAdded: addedMicros,
+        );
+      }
+    }
+    final list = grouped.values.toList()
+      ..sort((a, b) {
+        final dateCmp = (b.entry['date'] as String)
+            .compareTo(a.entry['date'] as String);
+        if (dateCmp != 0) return dateCmp;
+        return b.latestAdded.compareTo(a.latestAdded);
+      });
+    return list.map((e) => e.entry).toList();
+  }
+
+  Future<List<JsonMap>> recommendations(JsonMap book, {int limit = 12}) async {
+    if (limit <= 0) return const [];
+    final targetId = book['id'] as int?;
+    final targetSource = ((book['source'] as String?) ?? '').trim();
+    final targetUrl = ((book['url'] as String?) ?? '').trim();
+    final targetTitle = (book['title'] as String?) ?? '';
+    final targetFeatures = _titleFeatures(targetTitle);
+    final memberships = _loadMembershipByBook();
+    final targetCats =
+        targetId != null ? (memberships[targetId] ?? const <String>{}) : const <String>{};
+    final targetMeta =
+        targetId != null ? bookMeta(targetId) : const <String, dynamic>{};
+    final rawTargetAuthor = book['author'] ?? targetMeta['author'];
+    final targetAuthor = (rawTargetAuthor is String ? rawTargetAuthor : '')
+        .trim()
+        .toLowerCase();
+    final rawTargetArtist = book['artist'] ?? targetMeta['artist'];
+    final targetArtist = (rawTargetArtist is String ? rawTargetArtist : '')
+        .trim()
+        .toLowerCase();
+    final hideNsfw = !showNsfw;
+    final genresByBook =
+        hideNsfw ? _loadGenresByBook() : const <int, List<String>>{};
+
+    final metaByBook = <int, JsonMap>{};
+    for (final row in rows(
+        "SELECT book, author, artist FROM book_meta WHERE author != '' OR artist != ''")) {
+      final bookId = row['book'];
+      if (bookId is int) metaByBook[bookId] = row;
+    }
+
+    final scored = <JsonMap>[];
+    for (final candidate in books) {
+      if (hideNsfw && _isBookNsfw(candidate, genresByBook)) continue;
+      final cId = candidate['id'] as int?;
+      final cSource = ((candidate['source'] as String?) ?? '').trim();
+      final cUrl = ((candidate['url'] as String?) ?? '').trim();
+      if (targetId != null && cId == targetId) continue;
+      if (targetId == null &&
+          targetSource.isNotEmpty &&
+          targetUrl.isNotEmpty &&
+          cSource == targetSource &&
+          cUrl == targetUrl) {
+        continue;
+      }
+
+      var score = 0.0;
+      final reasons = <String>[];
+
+      if (targetSource.isNotEmpty && cSource == targetSource) {
+        score += 2.0;
+        reasons.add('同图源');
+      }
+
+      if (targetCats.isNotEmpty && cId != null) {
+        final cCats = memberships[cId] ?? const <String>{};
+        final shared = targetCats.intersection(cCats).toList()..sort();
+        if (shared.isNotEmpty) {
+          score += shared.length * 3.0;
+          reasons.add('同分类：${shared.join('、')}');
+        }
+      }
+
+      final cTitle = (candidate['title'] as String?) ?? '';
+      final cFeatures = _titleFeatures(cTitle);
+      if (targetFeatures.isNotEmpty && cFeatures.isNotEmpty) {
+        final overlap = targetFeatures.intersection(cFeatures).length;
+        if (overlap > 0) {
+          final denom = targetFeatures.length < cFeatures.length
+              ? targetFeatures.length
+              : cFeatures.length;
+          final bonus = ((overlap / denom).clamp(0.0, 1.0)) * 5.0;
+          score += bonus;
+          reasons.add('标题相似');
+        }
+      }
+
+      if ((targetAuthor.isNotEmpty || targetArtist.isNotEmpty) && cId != null) {
+        final cMeta = metaByBook[cId];
+        final cAuthor =
+            ((cMeta?['author'] as String?) ?? '').trim().toLowerCase();
+        final cArtist =
+            ((cMeta?['artist'] as String?) ?? '').trim().toLowerCase();
+        if ((targetAuthor.isNotEmpty && targetAuthor == cAuthor) ||
+            (targetArtist.isNotEmpty && targetArtist == cArtist)) {
+          score += 2.0;
+          reasons.add('同作者/画师');
+        }
+      }
+
+      if (score <= 0) continue;
+      scored.add({
+        'id': cId,
+        'title': cTitle,
+        'cover': candidate['cover'] ?? '',
+        'source': cSource,
+        'reason': reasons.join(' · '),
+        'score': score,
+        'book': candidate,
+      });
+    }
+
+    scored.sort((a, b) {
+      final scoreCmp = (b['score'] as double).compareTo(a['score'] as double);
+      if (scoreCmp != 0) return scoreCmp;
+      return ((b['id'] as int?) ?? 0).compareTo((a['id'] as int?) ?? 0);
+    });
+    return scored.take(limit).toList();
+  }
+
+  Future<File> exportChapterCbz(JsonMap book, JsonMap ch,
+      {String? targetDir}) async {
+    final dir = _resolveOfflineDir(ch['offline'] as String?);
+    final count = dir == null ? null : _readValidOfflineCount(dir);
+    if (dir == null || count == null) {
+      throw StateError('章节尚未下载完成或离线文件已损坏');
+    }
+    final padWidth = count < 10000 ? 4 : count.toString().length;
+    final archive = Archive();
+    for (var i = 0; i < count; i++) {
+      final imgFile = File(p.join(dir, '$i.img'));
+      final bytes = await imgFile.readAsBytes();
+      final ext = _sniffImageExtension(bytes);
+      final name = '${(i + 1).toString().padLeft(padWidth, '0')}$ext';
+      archive.addFile(ArchiveFile(name, bytes.length, bytes));
+    }
+    if (embedComicInfo) {
+      final xmlBytes = utf8.encode(buildComicInfoXml(book, ch, count));
+      archive.addFile(ArchiveFile('ComicInfo.xml', xmlBytes.length, xmlBytes));
+    }
+    final encoded = ZipEncoder().encode(archive);
+    if (encoded == null) {
+      throw StateError('CBZ 打包失败');
+    }
+    final outDir = Directory(targetDir ?? p.join(home.path, 'exports'))
+      ..createSync(recursive: true);
+    final title = (book['title'] as String?)?.trim() ?? '';
+    final chapterName = (ch['name'] as String?)?.trim() ?? '';
+    final combined = title.isEmpty
+        ? chapterName
+        : chapterName.isEmpty
+            ? title
+            : '$title - $chapterName';
+    final fileName = '${_sanitizeExportName(combined, fallback: 'chapter')}.cbz';
+    final target = File(p.join(outDir.path, fileName));
+    final tmp = _uniqueTempFile(target.path);
+    try {
+      await tmp.writeAsBytes(encoded, flush: true);
+      await tmp.rename(target.path);
+      return target;
+    } catch (_) {
+      try {
+        if (tmp.existsSync()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<File> exportChapterPdf(
+    JsonMap book,
+    JsonMap ch, {
+    String? targetDir,
+  }) async {
+    final doc = pw.Document();
+    var addedPages = 0;
+
+    final rawOffline = ch['offline'];
+    final String? offlineDir;
+    final int? offlineCount;
+    if (rawOffline is String && rawOffline.isNotEmpty) {
+      offlineDir = _resolveOfflineDir(rawOffline);
+      offlineCount =
+          offlineDir == null ? null : _readValidOfflineCount(offlineDir);
+      if (offlineDir == null || offlineCount == null) {
+        throw StateError('离线章节文件缺失或损坏，请重新下载');
+      }
+    } else {
+      offlineDir = null;
+      offlineCount = null;
+    }
+
+    final int pageCount;
+    final List<JsonMap>? onlinePages;
+    if (offlineDir != null && offlineCount != null) {
+      pageCount = offlineCount;
+      onlinePages = null;
+    } else {
+      onlinePages = await pages(book, ch);
+      pageCount = onlinePages.length;
+    }
+
+    for (var i = 0; i < pageCount; i++) {
+      Uint8List bytes;
+      try {
+        if (onlinePages == null) {
+          bytes = await File(p.join(offlineDir!, '$i.img')).readAsBytes();
+        } else {
+          bytes = await image(book, ch, onlinePages[i], i, useCache: false);
+        }
+      } catch (_) {
+        continue;
+      }
+      if (bytes.isEmpty) continue;
+      final ext = _sniffImageExtension(bytes);
+      if (ext == '.img' || ext == '.avif') continue;
+      pw.MemoryImage memImage;
+      try {
+        memImage = pw.MemoryImage(bytes);
+        // Validate image header/bytes can be decoded before adding to document.
+        if (memImage.width == null || memImage.height == null) {
+          continue;
+        }
+      } catch (_) {
+        continue;
+      }
+      final w = memImage.width!;
+      final h = memImage.height!;
+      final format = (w > 0 && h > 0)
+          ? PdfPageFormat(w.toDouble(), h.toDouble(), marginAll: 0)
+          : PdfPageFormat.a4.copyWith(
+              marginLeft: 0,
+              marginTop: 0,
+              marginRight: 0,
+              marginBottom: 0,
+            );
+      try {
+        doc.addPage(
+          pw.Page(
+            pageFormat: format,
+            margin: pw.EdgeInsets.zero,
+            build: (_) => pw.Center(
+              child: pw.Image(memImage, fit: pw.BoxFit.contain),
+            ),
+          ),
+        );
+        addedPages++;
+      } catch (_) {
+        continue;
+      }
+    }
+
+    if (addedPages == 0) {
+      throw StateError('章节没有可导出的有效图片页面');
+    }
+
+    final pdfBytes = await doc.save();
+    final outDir = Directory(targetDir ?? p.join(home.path, 'exports'))
+      ..createSync(recursive: true);
+    final title = (book['title'] as String?)?.trim() ?? '';
+    final chapterName = (ch['name'] as String?)?.trim() ?? '';
+    final combined = (title.isNotEmpty && chapterName.isNotEmpty)
+        ? '$title-$chapterName'
+        : (title.isNotEmpty ? title : chapterName);
+    final fileStem =
+        _sanitizeExportName(combined, fallback: 'chapter', maxLength: 120);
+    final target = File(p.join(outDir.path, '$fileStem.pdf'));
+    final tmp = _uniqueTempFile(target.path);
+    try {
+      await tmp.writeAsBytes(pdfBytes, flush: true);
+      await tmp.rename(target.path);
+      return target;
+    } catch (_) {
+      try {
+        if (tmp.existsSync()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<File> exportLibraryCsv({String? targetDir}) async {
+    final outDir = Directory(targetDir ?? p.join(home.path, 'backups'))
+      ..createSync(recursive: true);
+    final buf = StringBuffer();
+    buf.write('书名,来源,网址,分类,总章数,已读章数,备注\r\n');
+    for (final b in books) {
+      final id = b['id'] as int;
+      final chs = chapters(id);
+      final total = chs.length;
+      final read = chs.where((c) => c['finished'] == 1).length;
+      final cats = labels(id).join(' | ');
+      final note = (bookMeta(id)['note'] as String?) ?? '';
+      buf
+        ..write([
+          b['title'],
+          b['source'],
+          b['url'],
+          cats,
+          total,
+          read,
+          note,
+        ].map(_csvField).join(','))
+        ..write('\r\n');
+    }
+    final bytes = BytesBuilder(copy: false)
+      ..add(const [0xEF, 0xBB, 0xBF])
+      ..add(utf8.encode(buf.toString()));
+    final target = File(p.join(outDir.path, 'library-list-$_now.csv'));
+    final tmp = _uniqueTempFile(target.path);
+    try {
+      await tmp.writeAsBytes(bytes.takeBytes(), flush: true);
+      await tmp.rename(target.path);
+      return target;
+    } catch (_) {
+      try {
+        if (tmp.existsSync()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  JsonMap readingStats() {
+    int count(String sql, [List<Object?> args = const []]) =>
+        (rows(sql, args).firstOrNull?['n'] as int?) ?? 0;
+
+    final totalBooks = count('SELECT COUNT(*) AS n FROM books WHERE favorite=1');
+    final localBooks = count(
+        "SELECT COUNT(*) AS n FROM books WHERE favorite=1 AND source='local'");
+    final onlineBooks = totalBooks - localBooks;
+    final totalChapters = count(
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL)');
+    final readChapters = count(
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL) AND c.finished=1');
+    final bookmarkedChapters = count(
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL) AND c.bookmark=1');
+    final offlineChapters =
+        count('SELECT COUNT(*) AS n FROM chapters WHERE offline IS NOT NULL');
+    final categoriesCount = count('SELECT COUNT(*) AS n FROM categories');
+    final sourcesCount = count('SELECT COUNT(*) AS n FROM sources');
+
+    final now = _clockNow();
+    final dailyReads = <String, int>{};
+    for (var i = 13; i >= 0; i--) {
+      final day = DateTime(now.year, now.month, now.day - i);
+      dailyReads[_dayKey(day)] = 0;
+    }
+    final cutoff = DateTime(now.year, now.month, now.day - 13)
+        .microsecondsSinceEpoch;
+    for (final row
+        in rows('SELECT visited FROM chapters WHERE visited >= ?', [cutoff])) {
+      final visited = (row['visited'] as int?) ?? 0;
+      final dt = _epochToDateTime(visited);
+      if (dt == null) continue;
+      final key = _dayKey(dt);
+      if (dailyReads.containsKey(key)) {
+        dailyReads[key] = dailyReads[key]! + 1;
+      }
+    }
+
+    return {
+      'totalBooks': totalBooks,
+      'localBooks': localBooks,
+      'onlineBooks': onlineBooks,
+      'totalChapters': totalChapters,
+      'readChapters': readChapters,
+      'bookmarkedChapters': bookmarkedChapters,
+      'offlineChapters': offlineChapters,
+      'categoriesCount': categoriesCount,
+      'sourcesCount': sourcesCount,
+      'dailyReads': dailyReads,
+    };
+  }
+
+  List<List<JsonMap>> findDuplicateBooks() {
+    final groups = <String, List<JsonMap>>{};
+    for (final b in books) {
+      final key = _normalizeTitle((b['title'] as String?) ?? '');
+      if (key.isEmpty) continue;
+      groups.putIfAbsent(key, () => <JsonMap>[]).add(b);
+    }
+    return groups.values.where((g) => g.length >= 2).toList();
+  }
+
+  JsonMap? pickRandomBook() {
+    var pool = downloadedOnly ? filtered() : books;
+    if (!hiddenCategoriesUnlocked && pool.isNotEmpty) {
+      final hiddenCats = _hiddenCategories();
+      if (hiddenCats.isNotEmpty) {
+        final memberships = _loadMembershipByBook();
+        pool = pool.where((b) {
+          final id = b['id'];
+          return id is! int || !_isBookHidden(id, hiddenCats, memberships);
+        }).toList();
+      }
+    }
+    if (pool.isEmpty) return null;
+    return pool[Random().nextInt(pool.length)];
+  }
+
+  Future<int> migrateBook(int oldBookId, JsonMap newBookInfo) async {
+    final oldBook =
+        rows('SELECT id FROM books WHERE id=?', [oldBookId]).firstOrNull;
+    if (oldBook == null) {
+      throw StateError('原漫画不存在：$oldBookId');
+    }
+    final newBookId = await add(newBookInfo, favorite: true);
+    if (newBookId == oldBookId) return newBookId;
+    return _transaction(() {
+      final oldCats =
+          rows('SELECT category FROM membership WHERE book=?', [oldBookId]);
+      for (final row in oldCats) {
+        db.execute(
+          'INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
+          [newBookId, row['category']],
+        );
+      }
+
+      final oldNote =
+          (rows('SELECT note FROM book_meta WHERE book=?', [oldBookId])
+                  .firstOrNull?['note'] as String?) ??
+              '';
+      final newNote =
+          (rows('SELECT note FROM book_meta WHERE book=?', [newBookId])
+                  .firstOrNull?['note'] as String?) ??
+              '';
+      if (oldNote.isNotEmpty && newNote.isEmpty) {
+        db.execute(
+          '''INSERT INTO book_meta(book,note) VALUES(?,?)
+             ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
+          [newBookId, oldNote],
+        );
+      }
+
+      final oldChapters = rows('''
+        SELECT c.id, c.name, c.page, c.visited, c.finished, c.bookmark, m.number
+        FROM chapters c
+        LEFT JOIN chapter_meta m ON m.chapter=c.id
+        WHERE c.book=?
+      ''', [oldBookId]);
+      final newChapters = rows('''
+        SELECT c.id, c.name, m.number
+        FROM chapters c
+        LEFT JOIN chapter_meta m ON m.chapter=c.id
+        WHERE c.book=? AND c.active=1
+      ''', [newBookId]);
+
+      final byNumber = <double, JsonMap>{};
+      final byTitle = <String, JsonMap>{};
+      for (final ch in newChapters) {
+        final rawNum = ch['number'];
+        if (rawNum is num && rawNum.isFinite && rawNum > 0) {
+          byNumber.putIfAbsent(rawNum.toDouble(), () => ch);
+        }
+        final normTitle = ((ch['name'] as String?) ?? '').trim().toLowerCase();
+        if (normTitle.isNotEmpty) {
+          byTitle.putIfAbsent(normTitle, () => ch);
+        }
+      }
+
+      for (final oldCh in oldChapters) {
+        JsonMap? target;
+        final rawNum = oldCh['number'];
+        if (rawNum is num && rawNum.isFinite && rawNum > 0) {
+          target = byNumber[rawNum.toDouble()];
+        }
+        if (target == null) {
+          final normTitle =
+              ((oldCh['name'] as String?) ?? '').trim().toLowerCase();
+          if (normTitle.isNotEmpty) {
+            target = byTitle[normTitle];
+          }
+        }
+        if (target == null) continue;
+        db.execute(
+          '''UPDATE chapters
+             SET finished=max(finished,?),
+                 bookmark=max(bookmark,?),
+                 page=max(page,?),
+                 visited=max(visited,?)
+             WHERE id=?''',
+          [
+            (oldCh['finished'] as int?) ?? 0,
+            (oldCh['bookmark'] as int?) ?? 0,
+            (oldCh['page'] as int?) ?? 1,
+            (oldCh['visited'] as int?) ?? 0,
+            target['id'] as int,
+          ],
+        );
+      }
+
+      db.execute('UPDATE books SET favorite=0 WHERE id=?', [oldBookId]);
+      return newBookId;
+    });
+  }
+}
+
+String _dayKey(DateTime dt) =>
+    '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+
+final _titlePunctuation = RegExp(
+  r'''[\s\-_:：;；,，.。!！?？~～·•/\\|()（）\[\]【】{}《》〈〉「」『』"'`“”‘’]+''',
+);
+
+String _normalizeTitle(String raw) =>
+    raw.trim().toLowerCase().replaceAll(_titlePunctuation, '');
+
+final _windowsReservedName = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+  caseSensitive: false,
+);
+
+String _sanitizeExportName(String raw,
+    {String fallback = 'export', int maxLength = 120}) {
+  var name = raw
+      .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F\x7F]'), '_')
+      .replaceAll(RegExp(r'^[.\s]+|[.\s]+$'), '');
+  if (name.runes.length > maxLength) {
+    name = String.fromCharCodes(name.runes.take(maxLength))
+        .replaceAll(RegExp(r'^[.\s]+|[.\s]+$'), '');
+  }
+  if (name.isEmpty) return fallback;
+  if (_windowsReservedName.hasMatch(name)) {
+    name = '_$name';
+  }
+  return name;
+}
+
+File _uniqueTempFile(String targetPath) => File(
+      '$targetPath.${DateTime.now().microsecondsSinceEpoch}.${Random().nextInt(1 << 32)}.tmp',
+    );
+
+String _normalizedFsPath(String path) {
+  final norm = p.normalize(p.absolute(path));
+  return Platform.isWindows ? norm.toLowerCase() : norm;
+}
+
+String _sniffImageExtension(Uint8List bytes) {
+  if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+    return '.jpg';
+  }
+  if (bytes.length >= 4 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47) {
+    return '.png';
+  }
+  if (bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50) {
+    return '.webp';
+  }
+  if (bytes.length >= 4 &&
+      bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x38) {
+    return '.gif';
+  }
+  if (isAvifBytes(bytes)) {
+    return '.avif';
+  }
+  if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+    return '.bmp';
+  }
+  return '.img';
+}
+
+String _csvField(Object? value) {
+  final text = value?.toString() ?? '';
+  if (text.contains(',') ||
+      text.contains('"') ||
+      text.contains('\r') ||
+      text.contains('\n')) {
+    return '"${text.replaceAll('"', '""')}"';
+  }
+  return text;
+}
+
+bool _isProtoPath(Uri uri) {
+  final path = uri.path.toLowerCase();
+  return path.endsWith('.pb') || path.endsWith('.bin') || path.endsWith('.proto');
+}
+
+String _parseRepoIconUrl(Uri base, JsonMap x) {
+  final resources = x['resources'];
+  final raw = x['iconUrl'] ?? (resources is Map ? resources['iconUrl'] : null);
+  if (raw is! String) return '';
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  try {
+    return checkedEndpoint(base.resolve(trimmed).toString()).toString();
+  } on FormatException {
+    return '';
+  }
+}
+
+bool _parseRepoNsfw(JsonMap x) {
+  final raw = x['nsfw'];
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  if (raw is String) {
+    final lower = raw.trim().toLowerCase();
+    if (lower == 'true' || lower == '1') return true;
+    if (lower == 'false' || lower == '0') return false;
+  }
+  final cw = x['contentWarning'];
+  if (cw is num && cw.isFinite) return cw.toInt() == 2 || cw.toInt() == 3;
+  if (cw is String) {
+    final upper = cw.trim().toUpperCase();
+    return upper.endsWith('NSFW') || upper.endsWith('MIXED');
+  }
+  return false;
+}
+
+String _normalizeBookFlag(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'unread':
+    case '未读':
+      return 'unread';
+    case 'downloaded':
+    case '已下载':
+      return 'downloaded';
+    case 'bookmarked':
+    case '已书签':
+    case '有书签':
+      return 'bookmarked';
+    case 'completed':
+    case '已读完':
+      return 'completed';
+    case 'hashistory':
+    case '有历史':
+    case '读过':
+      return 'hasHistory';
+    case 'nsfw':
+      return 'nsfw';
+    default:
+      return '';
+  }
+}
+
+String _normalizeSortOrder(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'title':
+    case '标题':
+    case '书名':
+      return 'title';
+    case 'visited':
+    case '最近阅读':
+    case '阅读':
+      return 'visited';
+    case 'chaptercount':
+    case '章节数':
+      return 'chapterCount';
+    case 'unreadcount':
+    case '未读数':
+      return 'unreadCount';
+    case 'updated':
+    case '更新时间':
+    case '更新':
+      return 'updated';
+    case 'random':
+    case '随机':
+      return 'random';
+    case 'added':
+    case '新增':
+    default:
+      return 'added';
+  }
+}
+
+DateTime? _epochToDateTime(int raw) {
+  if (raw <= 0 || raw > 8640000000000000000) return null;
+  if (raw >= 100000000000000) {
+    return DateTime.fromMicrosecondsSinceEpoch(raw);
+  }
+  if (raw >= 100000000000) {
+    return DateTime.fromMillisecondsSinceEpoch(raw);
+  }
+  if (raw >= 1000000000) {
+    return DateTime.fromMillisecondsSinceEpoch(raw * 1000);
+  }
+  return null;
+}
+
+Set<String> _titleFeatures(String title) {
+  final features = <String>{};
+  final lower = title.trim().toLowerCase();
+  if (lower.isEmpty) return features;
+  for (final token in lower.split(_titlePunctuation)) {
+    if (token.length >= 2) features.add(token);
+  }
+  final compact = _normalizeTitle(lower);
+  if (compact.length == 1) {
+    features.add(compact);
+  } else {
+    for (var i = 0; i < compact.length - 1; i++) {
+      features.add(compact.substring(i, i + 2));
+    }
+  }
+  return features;
+}

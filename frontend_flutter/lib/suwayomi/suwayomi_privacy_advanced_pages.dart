@@ -379,6 +379,7 @@ class _SuwayomiPrivacySettingsPageState
 
   @override
   Widget build(BuildContext context) {
+    final isEmbedded = _service.isEmbeddedMode;
     final children = [
       _SectionCard(
         title: '安全',
@@ -411,13 +412,14 @@ class _SuwayomiPrivacySettingsPageState
             ),
             const SizedBox(height: 4),
           ],
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('隐藏通知内容'),
-            subtitle: const Text('开启后 Windows 更新通知不显示具体漫画标题'),
-            value: _service.hideNotificationContent,
-            onChanged: _service.setHideNotificationContent,
-          ),
+          if (!isEmbedded)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('隐藏通知内容'),
+              subtitle: const Text('开启后 Windows 更新通知不显示具体漫画标题'),
+              value: _service.hideNotificationContent,
+              onChanged: _service.setHideNotificationContent,
+            ),
         ],
       ),
       const SizedBox(height: 12),
@@ -432,19 +434,20 @@ class _SuwayomiPrivacySettingsPageState
             value: _service.incognitoMode,
             onChanged: _service.setIncognitoMode,
           ),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.visibility_off_outlined),
-            title: const Text('立即重新锁定隐藏分类'),
-            subtitle: Text(
-              _service.showHiddenLocked ? '当前已临时解锁隐藏分类' : '隐藏分类当前处于锁定状态',
+          if (!isEmbedded)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.visibility_off_outlined),
+              title: const Text('立即重新锁定隐藏分类'),
+              subtitle: Text(
+                _service.showHiddenLocked ? '当前已临时解锁隐藏分类' : '隐藏分类当前处于锁定状态',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                _service.setShowHiddenLocked(false);
+                _notify('已重新锁定隐藏分类');
+              },
             ),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () {
-              _service.setShowHiddenLocked(false);
-              _notify('已重新锁定隐藏分类');
-            },
-          ),
         ],
       ),
       const SizedBox(height: 12),

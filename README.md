@@ -1,3 +1,5 @@
+> **Windows 内置版预览**　当前工作树基于 v1.0.3。请按 [内置版使用与构建说明](EMBEDDED.md) 运行。下文涉及独立服务器、端口、GraphQL 和远程设置的说明仅适用于旧版。
+
 <div align="center">
 
 <img src="docs/images/icon.png" width="128" alt="Yomihime icon">

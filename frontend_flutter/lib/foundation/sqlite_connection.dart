@@ -11,10 +11,10 @@ Database openSqliteDatabase(
   try {
     if (mode != OpenMode.readOnly) {
       db.execute('PRAGMA foreign_keys = ON;');
+      db.execute('PRAGMA busy_timeout = 5000;');
       db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA wal_autocheckpoint = 200;');
       db.execute('PRAGMA synchronous = NORMAL;');
-      db.execute('PRAGMA busy_timeout = 5000;');
     }
   } catch (_) {
     db.dispose();

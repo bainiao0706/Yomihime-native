@@ -1,0 +1,2324 @@
+part of 'library.dart';
+
+const kTrackerServices = <String>[
+  'anilist',
+  'bangumi',
+  'mal',
+  'kitsu',
+  'mangaupdates',
+  'shikimori',
+  'mangabaka',
+];
+
+String trackerLabel(String service) => switch (service) {
+      'anilist' => 'AniList',
+      'bangumi' => 'Bangumi',
+      'mal' => 'MyAnimeList',
+      'kitsu' => 'Kitsu',
+      'mangaupdates' => 'MangaUpdates',
+      'shikimori' => 'Shikimori',
+      'mangabaka' => 'MangaBaka',
+      _ => service,
+    };
+
+String _trackerOAuthUrl(String service) {
+  _validateTrackerService(service);
+  return switch (service) {
+    'anilist' => 'https://anilist.co/settings/developer',
+    'bangumi' => 'https://next.bgm.tv/demo/access-token',
+    'mal' => 'https://myanimelist.net/apiconfig',
+    'kitsu' => 'https://kitsu.app/settings/account',
+    'mangaupdates' => 'https://www.mangaupdates.com/members.html',
+    'shikimori' => 'https://shikimori.one/oauth/applications',
+    'mangabaka' => 'https://mangabaka.org/my/profile',
+    _ => throw ArgumentError.value(service, 'service', '不支持的追踪服务'),
+  };
+}
+
+String trackerOAuthUrl(String service) => _trackerOAuthUrl(service);
+
+const _koPolicies = {'ask', 'keep_local', 'use_remote'};
+const _koChecksumModes = {'filename', 'content'};
+const _trackerStatuses = {
+  'reading',
+  'completed',
+  'on_hold',
+  'dropped',
+  'plan_to_read',
+};
+final _isoDatePattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+double _asScore(dynamic v) {
+  if (v is num && v.isFinite) return v < 0 ? 0.0 : v.toDouble();
+  if (v is String) {
+    final parsed = double.tryParse(v.trim());
+    if (parsed != null && parsed.isFinite) {
+      return parsed < 0 ? 0.0 : parsed;
+    }
+  }
+  return 0.0;
+}
+
+String _normalizeStatus(dynamic raw) {
+  if (raw is String && _trackerStatuses.contains(raw)) return raw;
+  return 'reading';
+}
+
+String _normalizeDate(dynamic raw) {
+  if (raw is String) {
+    final s = raw.trim();
+    if (_isoDatePattern.hasMatch(s)) return s;
+    if (s.length >= 10 && _isoDatePattern.hasMatch(s.substring(0, 10))) {
+      return s.substring(0, 10);
+    }
+  }
+  return '';
+}
+
+String _formatFuzzyDate(dynamic raw) {
+  if (raw is! Map) return '';
+  final y = _asPositiveInt(raw['year']);
+  final m = _asPositiveInt(raw['month']);
+  final d = _asPositiveInt(raw['day']);
+  if (y == null || m == null || d == null) return '';
+  return '${y.toString().padLeft(4, '0')}-${m.toString().padLeft(2, '0')}-${d.toString().padLeft(2, '0')}';
+}
+
+JsonMap? _parseFuzzyDate(String date) {
+  if (!_isoDatePattern.hasMatch(date)) return null;
+  final parts = date.split('-');
+  return {
+    'year': int.parse(parts[0]),
+    'month': int.parse(parts[1]),
+    'day': int.parse(parts[2]),
+  };
+}
+
+String _toAniListStatus(String s) => switch (s) {
+      'completed' => 'COMPLETED',
+      'on_hold' => 'PAUSED',
+      'dropped' => 'DROPPED',
+      'plan_to_read' => 'PLANNING',
+      _ => 'CURRENT',
+    };
+
+String? _fromAniListStatus(dynamic raw) => switch (raw) {
+      'CURRENT' || 'REPEATING' => 'reading',
+      'COMPLETED' => 'completed',
+      'PAUSED' => 'on_hold',
+      'DROPPED' => 'dropped',
+      'PLANNING' => 'plan_to_read',
+      _ => null,
+    };
+
+int _toBangumiType(String s) => switch (s) {
+      'plan_to_read' => 1,
+      'completed' => 2,
+      'on_hold' => 4,
+      'dropped' => 5,
+      _ => 3,
+    };
+
+String? _fromBangumiType(dynamic raw) => switch (_asInt(raw)) {
+      1 => 'plan_to_read',
+      2 => 'completed',
+      3 => 'reading',
+      4 => 'on_hold',
+      5 => 'dropped',
+      _ => null,
+    };
+
+String? _fromMalStatus(dynamic raw) =>
+    (raw is String && _trackerStatuses.contains(raw)) ? raw : null;
+
+String _toKitsuStatus(String s) => switch (s) {
+      'completed' => 'completed',
+      'on_hold' => 'on_hold',
+      'dropped' => 'dropped',
+      'plan_to_read' => 'planned',
+      _ => 'current',
+    };
+
+String? _fromKitsuStatus(dynamic raw) => switch (raw) {
+      'current' => 'reading',
+      'completed' => 'completed',
+      'on_hold' => 'on_hold',
+      'dropped' => 'dropped',
+      'planned' => 'plan_to_read',
+      _ => null,
+    };
+
+int _toMangaUpdatesListId(String s) => switch (s) {
+      'plan_to_read' => 1,
+      'completed' => 2,
+      'dropped' => 3,
+      'on_hold' => 4,
+      _ => 0,
+    };
+
+String? _fromMangaUpdatesListId(dynamic raw) => switch (_asInt(raw)) {
+      0 => 'reading',
+      1 => 'plan_to_read',
+      2 => 'completed',
+      3 => 'dropped',
+      4 => 'on_hold',
+      _ => null,
+    };
+
+String _toShikimoriStatus(String s) => switch (s) {
+      'completed' => 'completed',
+      'on_hold' => 'on_hold',
+      'dropped' => 'dropped',
+      'plan_to_read' => 'planned',
+      _ => 'watching',
+    };
+
+String? _fromShikimoriStatus(dynamic raw) => switch (raw) {
+      'watching' || 'rewatching' => 'reading',
+      'completed' => 'completed',
+      'on_hold' => 'on_hold',
+      'dropped' => 'dropped',
+      'planned' => 'plan_to_read',
+      _ => null,
+    };
+
+String _toMangaBakaStatus(String s) => switch (s) {
+      'completed' => 'completed',
+      'on_hold' => 'paused',
+      'dropped' => 'dropped',
+      'plan_to_read' => 'plan_to_read',
+      _ => 'reading',
+    };
+
+String? _fromMangaBakaStatus(dynamic raw) {
+  if (raw is! String) return null;
+  return switch (raw.toLowerCase().trim()) {
+    'reading' || 'rereading' => 'reading',
+    'completed' => 'completed',
+    'paused' || 'on_hold' => 'on_hold',
+    'dropped' => 'dropped',
+    'plan_to_read' || 'planning' || 'considering' => 'plan_to_read',
+    _ => null,
+  };
+}
+
+void _validateTrackerService(String service) {
+  if (!kTrackerServices.contains(service)) {
+    throw ArgumentError.value(service, 'service', '不支持的追踪服务');
+  }
+}
+
+int? _asInt(dynamic v) {
+  if (v is int) return v;
+  if (v is num && v.isFinite) return v.toInt();
+  if (v is String) return int.tryParse(v.trim());
+  return null;
+}
+
+int? _asPositiveInt(dynamic v) {
+  final n = _asInt(v);
+  return (n != null && n > 0) ? n : null;
+}
+
+String _pickAniTitle(dynamic raw) {
+  if (raw is Map) {
+    final native = raw['native'];
+    if (native is String && native.trim().isNotEmpty) return native.trim();
+    final romaji = raw['romaji'];
+    if (romaji is String && romaji.trim().isNotEmpty) return romaji.trim();
+  }
+  return raw is String ? raw.trim() : '';
+}
+
+final _clocks = Expando<DateTime Function()>('libraryClock');
+
+typedef _OnlineState = ({
+  Set<String> categories,
+  Set<int> bookIds,
+  Set<int> chapterIds,
+  Set<(int, String)> memberships,
+  Map<int, ({int page, int total, int visited, int finished, int bookmark})>
+      chapters,
+  Map<int, ({num? number, int marked})> chapterMeta,
+});
+
+int _retryBackoffUs(int fails, int cycleUs) {
+  final shift = (fails - 1).clamp(0, 4);
+  final minutes = (5 * (1 << shift)).clamp(5, 60);
+  final backoff = Duration(minutes: minutes).inMicroseconds;
+  return backoff < cycleUs ? backoff : cycleUs;
+}
+
+extension LocalSync on Library {
+  DateTime _clockNow([DateTime Function()? override]) =>
+      (override ?? _clocks[this] ?? DateTime.now)();
+
+  void setClockForTesting(DateTime Function()? clock) {
+    _clocks[this] = clock;
+  }
+
+  _OnlineState _captureOnlineState() {
+    final categories = rows('SELECT name FROM categories')
+        .map((r) => r['name'] as String)
+        .toSet();
+    final onlineBooks =
+        rows("SELECT id FROM books WHERE source!='local'").map((r) => r['id'] as int).toSet();
+    final memberships = <(int, String)>{};
+    final chapters =
+        <int, ({int page, int total, int visited, int finished, int bookmark})>{};
+    final chapterMeta = <int, ({num? number, int marked})>{};
+    if (onlineBooks.isNotEmpty) {
+      for (final m in rows(
+          "SELECT m.book, m.category FROM membership m JOIN books b ON m.book=b.id WHERE b.source!='local'")) {
+        memberships.add((m['book'] as int, m['category'] as String));
+      }
+      for (final c in rows(
+          "SELECT c.id, c.page, c.total, c.visited, c.finished, c.bookmark FROM chapters c JOIN books b ON c.book=b.id WHERE b.source!='local'")) {
+        chapters[c['id'] as int] = (
+          page: c['page'] as int,
+          total: c['total'] as int,
+          visited: c['visited'] as int,
+          finished: c['finished'] as int,
+          bookmark: c['bookmark'] as int,
+        );
+      }
+      for (final m in rows(
+          "SELECT m.chapter, m.number, m.marked FROM chapter_meta m JOIN chapters c ON m.chapter=c.id JOIN books b ON c.book=b.id WHERE b.source!='local'")) {
+        chapterMeta[m['chapter'] as int] = (
+          number: m['number'] as num?,
+          marked: m['marked'] as int,
+        );
+      }
+    }
+    return (
+      categories: categories,
+      bookIds: onlineBooks,
+      chapterIds: chapters.keys.toSet(),
+      memberships: memberships,
+      chapters: chapters,
+      chapterMeta: chapterMeta,
+    );
+  }
+
+  void _restoreOnlineState(_OnlineState pre) {
+    _transaction(() {
+      final currentBooks = rows("SELECT id FROM books WHERE source!='local'")
+          .map((r) => r['id'] as int)
+          .toList();
+      final addedBooks =
+          currentBooks.where((id) => !pre.bookIds.contains(id)).toSet();
+
+      final currentChapters = rows(
+              "SELECT c.id, c.book FROM chapters c JOIN books b ON c.book=b.id WHERE b.source!='local'")
+          .toList();
+      for (final row in currentChapters) {
+        final cid = row['id'] as int;
+        if (!pre.chapterIds.contains(cid)) {
+          db.execute('DELETE FROM chapter_meta WHERE chapter=?', [cid]);
+          db.execute('DELETE FROM chapters WHERE id=?', [cid]);
+        }
+      }
+
+      for (final m in rows(
+          "SELECT m.book, m.category FROM membership m JOIN books b ON m.book=b.id WHERE b.source!='local'")) {
+        final key = (m['book'] as int, m['category'] as String);
+        if (!pre.memberships.contains(key)) {
+          db.execute('DELETE FROM membership WHERE book=? AND category=?',
+              [key.$1, key.$2]);
+        }
+      }
+
+      for (final bid in addedBooks) {
+        db.execute('DELETE FROM books WHERE id=?', [bid]);
+      }
+
+      for (final cat in rows('SELECT name FROM categories')
+          .map((r) => r['name'] as String)
+          .toList()) {
+        if (!pre.categories.contains(cat)) {
+          db.execute(
+              'DELETE FROM categories WHERE name=? AND NOT EXISTS(SELECT 1 FROM membership WHERE category=?)',
+              [cat, cat]);
+        }
+      }
+
+      for (final entry in pre.chapters.entries) {
+        final cid = entry.key;
+        final c = entry.value;
+        db.execute(
+            'UPDATE chapters SET page=?, total=?, visited=?, finished=?, bookmark=? WHERE id=?',
+            [c.page, c.total, c.visited, c.finished, c.bookmark, cid]);
+        final meta = pre.chapterMeta[cid];
+        if (meta != null) {
+          db.execute(
+              'INSERT OR REPLACE INTO chapter_meta(chapter, number, marked) VALUES(?,?,?)',
+              [cid, meta.number, meta.marked]);
+        } else {
+          db.execute('DELETE FROM chapter_meta WHERE chapter=?', [cid]);
+        }
+      }
+    });
+  }
+
+  void _mergeLabels(int book, List names) {
+    for (final s in names.cast<String>().toSet()) {
+      if (s.trim().isEmpty) continue;
+      db.execute('INSERT OR IGNORE INTO categories VALUES(?)', [s]);
+      db.execute('INSERT OR IGNORE INTO membership VALUES(?,?)', [book, s]);
+    }
+  }
+
+  // Online identifiers only. No local paths, executable files or credentials.
+  JsonMap snapshot({Set<(String, String)> preserve = const {}}) => {
+        'format': 'yomihime/1',
+        'books': [
+          for (final b in rows(
+                  "SELECT * FROM books WHERE source!='local' ORDER BY id DESC")
+              .where((b) =>
+                  b['favorite'] == 1 ||
+                  preserve
+                      .contains((b['source'] as String, b['url'] as String))))
+            {
+              'title': b['title'],
+              'source': b['source'],
+              'url': b['url'],
+              'cover': b['cover'],
+              'labels': labels(b['id']),
+              'chapters': rows(
+                  '''SELECT c.url,c.name,c.ordinal,c.added,c.page,c.total,c.visited,c.finished,c.bookmark,
+        coalesce(m.marked,0) marked,m.number FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
+        WHERE c.book=? ORDER BY c.ordinal''', [b['id']])
+            }
+        ]
+      };
+
+  int merge(JsonMap data) {
+    if (data['format'] != 'yomihime/1' || data['books'] is! List) {
+      throw const FormatException('未知的同步文件');
+    }
+    return _transaction(() {
+      int count = 0;
+      for (final b in (data['books'] as List).cast<JsonMap>()) {
+        final source = b['source'] as String, url = b['url'] as String;
+        if (int.tryParse(source) == null || url.isEmpty || source == '0') {
+          throw const FormatException('无效的在线漫画标识');
+        }
+        db.execute(
+            'INSERT OR IGNORE INTO books(source,url,title,cover) VALUES(?,?,?,?)',
+            [source, url, b['title'] as String, b['cover'] as String]);
+        final id =
+            rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
+                .single['id'] as int;
+        _mergeLabels(id, b['labels'] as List);
+        for (final c in (b['chapters'] as List).cast<JsonMap>()) {
+          if ((c['page'] as int) < 1 ||
+              (c['total'] as int) < 0 ||
+              (c['visited'] as int) < 0 ||
+              ![0, 1].contains(c['finished']) ||
+              ![0, 1].contains(c['bookmark'])) {
+            throw const FormatException('阅读记录无效');
+          }
+          db.execute(
+              '''INSERT INTO chapters(book,url,name,ordinal,added,page,total,visited,finished,bookmark)
+            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO UPDATE SET
+            page=excluded.page,total=excluded.total,visited=excluded.visited,finished=max(chapters.finished,excluded.finished)
+            WHERE excluded.visited>chapters.visited''',
+              [
+                id,
+                c['url'] as String,
+                c['name'] as String,
+                c['ordinal'] as int,
+                c['added'] as int,
+                c['page'],
+                c['total'],
+                c['visited'],
+                c['finished'],
+                c['bookmark']
+              ]);
+          final ch = rows('SELECT id FROM chapters WHERE book=? AND url=?',
+              [id, c['url']]).single['id'];
+          final mark = c['marked'] as int;
+          db.execute('''UPDATE chapters SET bookmark=? WHERE id=? AND
+             (? > coalesce((SELECT marked FROM chapter_meta WHERE chapter=?),0)
+             OR (?=0 AND ?=1 AND coalesce((SELECT marked FROM chapter_meta WHERE chapter=?),0)=0))''',
+              [c['bookmark'], ch, mark, ch, mark, c['bookmark'], ch]);
+          db.execute(
+              '''INSERT INTO chapter_meta(chapter,number,marked) VALUES(?,?,?) ON CONFLICT(chapter) DO UPDATE SET
+              marked=max(marked,excluded.marked),number=coalesce(number,excluded.number)''',
+              [ch, c['number'] as num?, mark]);
+        }
+        count++;
+      }
+      return count;
+    });
+  }
+
+  int pruneAutoBackups({int? keep}) {
+    final limit =
+        (keep ?? (int.tryParse(option('backup.keep', '10')) ?? 10)).clamp(1, 500);
+    final dir = Directory(p.join(home.path, 'backups'));
+    if (!dir.existsSync()) return 0;
+    final pattern = RegExp(r'^online-.*\.json$');
+    final entries = dir
+        .listSync(followLinks: false)
+        .whereType<File>()
+        .where((f) => pattern.hasMatch(p.basename(f.path)))
+        .toList()
+      ..sort((a, b) => p.basename(b.path).compareTo(p.basename(a.path)));
+    if (entries.length <= limit) return 0;
+    var deleted = 0;
+    for (final file in entries.skip(limit)) {
+      try {
+        file.deleteSync();
+        deleted++;
+      } catch (_) {}
+    }
+    return deleted;
+  }
+
+  Future<File> backup({DateTime Function()? now, bool prune = false}) async {
+    final dir =
+        await Directory(p.join(home.path, 'backups')).create(recursive: true);
+    final stamp = _clockNow(now).microsecondsSinceEpoch;
+    final file = File(p.join(dir.path, 'online-$stamp.json'));
+    final tmp = await File('${file.path}.tmp')
+        .writeAsString(jsonEncode(snapshot()), flush: true);
+    final result = await tmp.rename(file.path);
+    if (prune) pruneAutoBackups();
+    return result;
+  }
+
+  Future<int> syncDav({
+    DateTime Function()? now,
+    void Function(double progress, String stage)? onProgress,
+    bool forceOverwrite = false,
+  }) =>
+      _syncLock.synchronized(() async {
+        final clockNow = _clockNow(now);
+        final nowUs = clockNow.microsecondsSinceEpoch;
+        setOption('lastDavAttempt', clockNow.toString());
+        try {
+          final folder = checkedEndpoint(option('dav'));
+          if (folder.hasQuery) {
+            throw const FormatException('请填写现有 WebDAV 文件夹');
+          }
+          final uri = folder.replace(
+              path:
+                  '${folder.path.replaceFirst(RegExp(r"/+$"), "")}/yomihime-embedded.json');
+          final user = option('davUser');
+          final headers = <String, String>{
+            if (user.isNotEmpty)
+              'Authorization':
+                  'Basic ${base64Encode(utf8.encode("$user:${secret('dav')}"))}'
+          };
+          onProgress?.call(0.1, 'backing up');
+          await backup(now: () => clockNow);
+          onProgress?.call(0.3, 'downloading');
+          final Reply remote;
+          try {
+            remote =
+                await exchange(uri, headers: headers, limit: 48 * 1024 * 1024);
+          } on TimeoutException {
+            throw StateError('WebDAV 读取超时，请稍后重试');
+          }
+          int count = 0;
+          final preserve = <(String, String)>{};
+          _OnlineState? preMerge;
+          var clockSkew = false;
+          if (remote.status == 200) {
+            final tag = remote.etag?.trim();
+            if (tag == null ||
+                tag.isEmpty ||
+                tag.toUpperCase().startsWith('W/')) {
+              throw StateError('WebDAV 未返回强 ETag，已停止以保护远端文件');
+            }
+            headers['If-Match'] = tag;
+            onProgress?.call(0.6, 'merging');
+            if (!forceOverwrite) {
+              final JsonMap data;
+              try {
+                final decoded = jsonDecode(utf8.decode(remote.bytes));
+                if (decoded is! JsonMap) {
+                  throw const FormatException('未知的同步文件');
+                }
+                data = decoded;
+              } catch (_) {
+                throw const FormatException('远端同步文件格式无效');
+              }
+              final skewLimit =
+                  nowUs + const Duration(minutes: 5).inMicroseconds;
+              if (data['books'] is List) {
+                for (final b in (data['books'] as List).whereType<JsonMap>()) {
+                  for (final c in (b['chapters'] as List? ?? const [])
+                      .whereType<JsonMap>()) {
+                    final v = c['visited'];
+                    if (v is int && v > skewLimit) {
+                      clockSkew = true;
+                      break;
+                    }
+                  }
+                  if (clockSkew) break;
+                }
+              }
+              preMerge = _captureOnlineState();
+              count = merge(data);
+              for (final b in (data['books'] as List).cast<JsonMap>()) {
+                preserve.add((b['source'] as String, b['url'] as String));
+              }
+            }
+          } else if (remote.status == 404) {
+            headers['If-None-Match'] = '*';
+            onProgress?.call(0.6, 'merging');
+          } else if (remote.status == 401) {
+            throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
+          } else if (remote.status == 403 || remote.status == 405) {
+            throw StateError('WebDAV 服务器拒绝访问或为只读（HTTP ${remote.status}）');
+          } else {
+            throw StateError('读取同步文件失败 HTTP ${remote.status}');
+          }
+          onProgress?.call(0.85, 'uploading');
+          try {
+            final payload =
+                utf8.encode(jsonEncode(snapshot(preserve: preserve)));
+            if (payload.length > 48 * 1024 * 1024) {
+              throw StateError('同步文件超过 48 MiB');
+            }
+            final Reply put;
+            try {
+              put = await exchange(uri,
+                  method: 'PUT',
+                  headers: {...headers, 'Content-Type': 'application/json'},
+                  body: payload);
+            } on TimeoutException {
+              throw StateError('WebDAV 上传超时，已回滚本次合并');
+            }
+            if (put.status == 412) {
+              throw StateError('其他设备已更新远端文件（HTTP 412），已回滚本次合并，请重新同步');
+            }
+            if (put.status == 401) {
+              throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
+            }
+            if (put.status == 403 || put.status == 405) {
+              throw StateError(
+                  'WebDAV 服务器拒绝写入或为只读（HTTP ${put.status}），已回滚本次合并');
+            }
+            if (put.status < 200 || put.status >= 300) {
+              throw StateError('上传同步文件失败 HTTP ${put.status}');
+            }
+          } catch (_) {
+            if (preMerge != null) _restoreOnlineState(preMerge);
+            rethrow;
+          }
+          setOption('lastDav', clockNow.toString());
+          setOption('lastDavError', '');
+          setOption('lastDavSkew',
+              clockSkew ? '检测到远端时间戳超前本机超过 5 分钟，请检查设备时钟' : '');
+          onProgress?.call(1.0, 'done');
+          return count;
+        } catch (e) {
+          setOption('lastDavError', e.toString());
+          rethrow;
+        }
+      });
+
+  Future<JsonMap> _ani(String query, JsonMap variables) async {
+    final token = secret('ani');
+    if (token.isEmpty) throw StateError('请先在更多中配置 AniList 访问令牌');
+    final Reply r;
+    try {
+      r = await exchange(Uri.parse('https://graphql.anilist.co/'),
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer $token',
+            'Content-Type': 'application/json'
+          },
+          body: utf8
+              .encode(jsonEncode({'query': query, 'variables': variables})));
+    } on TimeoutException {
+      throw StateError('AniList 请求超时，进度未同步，请稍后重试');
+    }
+    if (r.status == 401) {
+      throw StateError('AniList 访问令牌无效或已过期（HTTP 401），请重新配置');
+    }
+    if (r.status == 429) {
+      final retry = r.retryAfter?.trim();
+      final wait = (retry != null && retry.isNotEmpty) ? '（建议等待 $retry 秒）' : '';
+      throw StateError('AniList 请求过于频繁（HTTP 429）$wait，请稍后再试');
+    }
+    if (r.status == 404) {
+      throw StateError('AniList 未找到对应漫画（HTTP 404），请检查漫画编号');
+    }
+    if (r.status != 200) throw StateError('AniList 请求失败 HTTP ${r.status}');
+    final dynamic data;
+    try {
+      data = jsonDecode(utf8.decode(r.bytes));
+    } catch (_) {
+      throw StateError('AniList 返回的数据格式无效');
+    }
+    if (data is! Map) throw StateError('AniList 返回的数据格式无效');
+    if (data['errors'] != null) {
+      throw StateError('AniList 未接受请求，请检查漫画编号和令牌');
+    }
+    final payload = data['data'];
+    if (payload is! JsonMap) throw StateError('AniList 返回的数据格式无效');
+    return payload;
+  }
+
+  Future<List<JsonMap>> findMedia(String name) async {
+    final data = await _ani(
+        r'query ($q:String){Page(page:1,perPage:15){media(search:$q,type:MANGA){id title{native romaji}}}}',
+        {'q': name});
+    final page = data['Page'];
+    if (page is! Map || page['media'] is! List) {
+      throw StateError('AniList 搜索结果格式无效');
+    }
+    return (page['media'] as List).cast<JsonMap>();
+  }
+
+  JsonMap? track(int id) =>
+      rows('SELECT * FROM tracks WHERE book=?', [id]).firstOrNull;
+  void bindTrack(int id, int? media) => _transaction(() {
+        if (media == null) {
+          db.execute('DELETE FROM tracks WHERE book=?', [id]);
+          db.execute('DELETE FROM options WHERE key=?', ['track.anilist.meta.$id']);
+        } else {
+          if (media <= 0) throw const FormatException('漫画编号必须为正数');
+          final existing = track(id);
+          if (existing != null && existing['media'] == media) return;
+          db.execute('INSERT OR REPLACE INTO tracks(book,media) VALUES(?,?)',
+              [id, media]);
+          db.execute('DELETE FROM options WHERE key=?', ['track.anilist.meta.$id']);
+        }
+      });
+  int completed(int id) => rows(
+      '''SELECT coalesce(max(CAST(number AS INTEGER)),0) n FROM chapters c
+    JOIN chapter_meta m ON c.id=m.chapter WHERE c.book=? AND finished=1 AND m.number IS NOT NULL AND m.number>=1''',
+      [id]).single['n'] as int;
+  Future<int> pushTrack(int id, {int? progress}) =>
+      _syncLock.synchronized(() async {
+        final binding = track(id);
+        if (binding == null) throw StateError('尚未绑定');
+        final media = binding['media'], target = progress ?? completed(id);
+        if (target < 1) throw StateError('未找到读完的章节编号，请手动指定进度');
+        final hasMeta = _hasStoredMeta(id, 'anilist');
+        final meta = serviceTrack(id, 'anilist')!;
+        final existing = await _ani(
+            r'query ($id:Int){Media(id:$id,type:MANGA){mediaListEntry{progress}}}',
+            {'id': media});
+        final mediaNode = existing['Media'];
+        if (mediaNode is! Map) {
+          throw StateError('AniList 未找到已绑定的漫画，请重新绑定');
+        }
+        final current = mediaNode['mediaListEntry']?['progress'] ?? 0;
+        if (current is! int) throw StateError('AniList 返回的进度无效');
+        var actual = current;
+        if (actual < target || hasMeta) {
+          final desired = actual < target ? target : actual;
+          if (track(id)?['media'] != media) throw StateError('追踪绑定已变更');
+          final JsonMap result;
+          if (!hasMeta) {
+            result = await _ani(
+                r'mutation ($id:Int,$p:Int){SaveMediaListEntry(mediaId:$id,progress:$p){progress}}',
+                {'id': media, 'p': desired});
+          } else {
+            final vars = <String, dynamic>{
+              'id': media,
+              'p': desired,
+              'status': _toAniListStatus(meta['status'] as String),
+              'score': meta['score'] as double,
+              'private': meta['private'] as bool,
+            };
+            final startFuzzy = _parseFuzzyDate(meta['startDate'] as String);
+            final finishFuzzy = _parseFuzzyDate(meta['finishDate'] as String);
+            if (startFuzzy != null) vars['startedAt'] = startFuzzy;
+            if (finishFuzzy != null) vars['completedAt'] = finishFuzzy;
+            final mutation = StringBuffer(
+                r'mutation ($id:Int,$p:Int,$status:MediaListStatus,$score:Float,$private:Boolean');
+            if (startFuzzy != null) {
+              mutation.write(r',$startedAt:FuzzyDateInput');
+            }
+            if (finishFuzzy != null) {
+              mutation.write(r',$completedAt:FuzzyDateInput');
+            }
+            mutation.write(
+                r'){SaveMediaListEntry(mediaId:$id,progress:$p,status:$status,score:$score,private:$private');
+            if (startFuzzy != null) mutation.write(r',startedAt:$startedAt');
+            if (finishFuzzy != null) {
+              mutation.write(r',completedAt:$completedAt');
+            }
+            mutation.write('){progress}}');
+            result = await _ani(mutation.toString(), vars);
+          }
+          final saved = result['SaveMediaListEntry']?['progress'];
+          if (saved is! int) throw StateError('AniList 返回的进度无效');
+          actual = saved >= actual ? saved : actual;
+        }
+        db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
+            [actual, id, media]);
+        _changed();
+        return actual;
+      });
+
+  Future<Reply> _trackerSend(
+    String service,
+    Uri uri, {
+    String method = 'GET',
+    Map<String, String> headers = const {},
+    List<int>? body,
+    bool allow404 = false,
+  }) async {
+    final label = trackerLabel(service);
+    final Reply r;
+    try {
+      r = await exchange(uri, method: method, headers: headers, body: body);
+    } on TimeoutException {
+      throw StateError('$label 请求超时，进度未同步，请稍后重试');
+    }
+    if (r.status == 401) {
+      throw StateError('$label 访问令牌无效或已过期（HTTP 401），请重新配置');
+    }
+    if (r.status == 403) {
+      throw StateError('$label 拒绝访问（HTTP 403），请检查令牌权限');
+    }
+    if (r.status == 429) {
+      final retry = r.retryAfter?.trim();
+      final wait = (retry != null && retry.isNotEmpty) ? '（建议等待 $retry 秒）' : '';
+      throw StateError('$label 请求过于频繁（HTTP 429）$wait，请稍后再试');
+    }
+    if (r.status == 404) {
+      if (allow404) return r;
+      throw StateError('$label 未找到对应漫画（HTTP 404），请检查漫画编号');
+    }
+    if (r.status < 200 || r.status >= 300) {
+      throw StateError('$label 请求失败 HTTP ${r.status}');
+    }
+    return r;
+  }
+
+  dynamic _decodeTrackerJson(Reply r, String service) {
+    final label = trackerLabel(service);
+    try {
+      return jsonDecode(utf8.decode(r.bytes));
+    } catch (_) {
+      throw StateError('$label 返回的数据格式无效');
+    }
+  }
+
+  Future<List<JsonMap>> searchTracker(String service, String query) async {
+    _validateTrackerService(service);
+    final q = query.trim();
+    if (q.isEmpty) return const [];
+    if (service == 'anilist') {
+      final items = await findMedia(q);
+      return [
+        for (final m in items)
+          if (_asPositiveInt(m['id']) != null)
+            {
+              'id': _asPositiveInt(m['id'])!,
+              'title': _pickAniTitle(m['title']),
+              'chapters': _asPositiveInt(m['chapters']),
+            }
+      ];
+    }
+    final token = secret('tracker.$service');
+    switch (service) {
+      case 'bangumi':
+        final r = await _trackerSend(
+          service,
+          Uri.parse('https://api.bgm.tv/v0/search/subjects'),
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'Yomihime',
+            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+          },
+          body: utf8.encode(jsonEncode({
+            'keyword': q,
+            'filter': {
+              'type': [1]
+            },
+          })),
+        );
+        final data = _decodeTrackerJson(r, service);
+        if (data is! Map || data['data'] is! List) {
+          throw StateError('Bangumi 搜索结果格式无效');
+        }
+        return [
+          for (final item in (data['data'] as List).whereType<Map>())
+            if (_asPositiveInt(item['id']) != null)
+              {
+                'id': _asPositiveInt(item['id'])!,
+                'title': ((item['name_cn'] as String?)?.trim().isNotEmpty == true
+                        ? (item['name_cn'] as String).trim()
+                        : (item['name'] as String?)?.trim() ?? ''),
+                'chapters': _asPositiveInt(
+                    item['total_episodes'] ?? item['chapters'] ?? item['eps']),
+              }
+        ];
+      case 'mal':
+        final clientId = secret('tracker.mal.client_id');
+        final r = await _trackerSend(
+          service,
+          Uri.https('api.myanimelist.net', '/v2/manga', {
+            'q': q,
+            'limit': '10',
+            'fields': 'num_chapters',
+          }),
+          headers: {
+            if (token.isNotEmpty)
+              'Authorization': 'Bearer $token'
+            else if (clientId.isNotEmpty)
+              'X-MAL-CLIENT-ID': clientId,
+          },
+        );
+        final data = _decodeTrackerJson(r, service);
+        if (data is! Map || data['data'] is! List) {
+          throw StateError('MyAnimeList 搜索结果格式无效');
+        }
+        return [
+          for (final item in (data['data'] as List).whereType<Map>())
+            if (item['node'] is Map &&
+                _asPositiveInt((item['node'] as Map)['id']) != null)
+              {
+                'id': _asPositiveInt((item['node'] as Map)['id'])!,
+                'title': ((item['node'] as Map)['title'] as String?)?.trim() ?? '',
+                'chapters':
+                    _asPositiveInt((item['node'] as Map)['num_chapters']),
+              }
+        ];
+      case 'kitsu':
+        final r = await _trackerSend(
+          service,
+          Uri.https('kitsu.io', '/api/edge/manga', {
+            'filter[text]': q,
+            'page[limit]': '10',
+          }),
+          headers: {
+            'Accept': 'application/vnd.api+json',
+            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+          },
+        );
+        final data = _decodeTrackerJson(r, service);
+        if (data is! Map || data['data'] is! List) {
+          throw StateError('Kitsu 搜索结果格式无效');
+        }
+        return [
+          for (final item in (data['data'] as List).whereType<Map>())
+            if (_asPositiveInt(item['id']) != null)
+              () {
+                final attrs = item['attributes'] is Map
+                    ? item['attributes'] as Map
+                    : const {};
+                final titles =
+                    attrs['titles'] is Map ? attrs['titles'] as Map : const {};
+                final rawTitle = attrs['canonicalTitle'] ??
+                    titles['en'] ??
+                    titles['en_jp'] ??
+                    titles['ja_jp'] ??
+                    '';
+                return <String, dynamic>{
+                  'id': _asPositiveInt(item['id'])!,
+                  'title': rawTitle is String ? rawTitle.trim() : '',
+                  'chapters': _asPositiveInt(attrs['chapterCount']),
+                };
+              }()
+        ];
+      case 'mangaupdates':
+        final r = await _trackerSend(
+          service,
+          Uri.parse('https://api.mangaupdates.com/v1/series/search'),
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+          },
+          body: utf8.encode(jsonEncode({'search': q})),
+        );
+        final data = _decodeTrackerJson(r, service);
+        if (data is! Map || data['results'] is! List) {
+          throw StateError('MangaUpdates 搜索结果格式无效');
+        }
+        return [
+          for (final item in (data['results'] as List).whereType<Map>())
+            if (item['record'] is Map &&
+                _asPositiveInt((item['record'] as Map)['series_id'] ??
+                        (item['record'] as Map)['id']) !=
+                    null)
+              () {
+                final rec = item['record'] as Map;
+                return <String, dynamic>{
+                  'id': _asPositiveInt(rec['series_id'] ?? rec['id'])!,
+                  'title': (rec['title'] as String?)?.trim() ?? '',
+                  'chapters': _asPositiveInt(rec['latest_chapter']),
+                };
+              }()
+        ];
+      case 'shikimori':
+        final r = await _trackerSend(
+          service,
+          Uri.https('shikimori.one', '/api/mangas', {
+            'search': q,
+            'limit': '10',
+          }),
+          headers: {
+            'User-Agent': 'Yomihime',
+            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+          },
+        );
+        final data = _decodeTrackerJson(r, service);
+        if (data is! List) {
+          throw StateError('Shikimori 搜索结果格式无效');
+        }
+        return [
+          for (final item in data.whereType<Map>())
+            if (_asPositiveInt(item['id']) != null)
+              {
+                'id': _asPositiveInt(item['id'])!,
+                'title': ((item['name'] as String?)?.trim().isNotEmpty == true
+                        ? (item['name'] as String).trim()
+                        : (item['russian'] as String?)?.trim() ?? ''),
+                'chapters': _asPositiveInt(item['chapters']),
+              }
+        ];
+      case 'mangabaka':
+        final r = await _trackerSend(
+          service,
+          Uri.https('api.mangabaka.org', '/v1/series/search', {'q': q}),
+          headers: {
+            'Accept': 'application/json',
+            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+          },
+        );
+        final data = _decodeTrackerJson(r, service);
+        final rawList = data is List
+            ? data
+            : (data is Map
+                ? (data['data'] ?? data['results'])
+                : null);
+        if (rawList is! List) {
+          throw StateError('MangaBaka 搜索结果格式无效');
+        }
+        return [
+          for (final item in rawList.whereType<Map>())
+            if (_asPositiveInt(item['id']) != null)
+              {
+                'id': _asPositiveInt(item['id'])!,
+                'title': ((item['title'] as String?)?.trim().isNotEmpty == true
+                    ? (item['title'] as String).trim()
+                    : (item['native_title'] as String?)?.trim().isNotEmpty ==
+                            true
+                        ? (item['native_title'] as String).trim()
+                        : (item['romanized_title'] as String?)?.trim() ?? ''),
+                'chapters': _asPositiveInt(
+                    item['total_chapters'] ?? item['chapters']),
+              }
+        ];
+      default:
+        throw ArgumentError.value(service, 'service', '不支持的追踪服务');
+    }
+  }
+
+  String trackerOAuthUrl(String service) => _trackerOAuthUrl(service);
+
+  JsonMap _readJsonOption(String key) {
+    final raw = option(key);
+    if (raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  bool _hasStoredMeta(int bookId, String service) {
+    final map = service == 'anilist'
+        ? _readJsonOption('track.anilist.meta.$bookId')
+        : _readJsonOption('track.$service.$bookId');
+    return map.containsKey('status') ||
+        map.containsKey('score') ||
+        map.containsKey('startDate') ||
+        map.containsKey('finishDate') ||
+        map.containsKey('private');
+  }
+
+  JsonMap? serviceTrack(int bookId, String service) {
+    _validateTrackerService(service);
+    if (service == 'anilist') {
+      final t = track(bookId);
+      if (t == null) return null;
+      final meta = _readJsonOption('track.anilist.meta.$bookId');
+      return {
+        'media': t['media'] as int,
+        'synced': t['synced'] as int,
+        'title': meta['title'] is String ? meta['title'] as String : '',
+        'status': _normalizeStatus(meta['status']),
+        'score': _asScore(meta['score']),
+        'startDate': _normalizeDate(meta['startDate']),
+        'finishDate': _normalizeDate(meta['finishDate']),
+        'private': meta['private'] == true,
+      };
+    }
+    final raw = option('track.$service.$bookId');
+    if (raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final media = _asPositiveInt(decoded['media']);
+      if (media == null) return null;
+      final synced = _asInt(decoded['synced']) ?? 0;
+      final title = decoded['title'] is String ? decoded['title'] as String : '';
+      return {
+        'media': media,
+        'synced': synced < 0 ? 0 : synced,
+        'title': title,
+        'status': _normalizeStatus(decoded['status']),
+        'score': _asScore(decoded['score']),
+        'startDate': _normalizeDate(decoded['startDate']),
+        'finishDate': _normalizeDate(decoded['finishDate']),
+        'private': decoded['private'] == true,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void bindServiceTrack(int bookId, String service, int mediaId,
+      {String title = ''}) {
+    _validateTrackerService(service);
+    if (service == 'anilist') {
+      final prev = track(bookId);
+      final sameMedia = prev != null && prev['media'] == mediaId;
+      bindTrack(bookId, mediaId);
+      if (title.isNotEmpty) {
+        final meta =
+            sameMedia ? _readJsonOption('track.anilist.meta.$bookId') : <String, dynamic>{};
+        meta['title'] = title;
+        setOption('track.anilist.meta.$bookId', jsonEncode(meta));
+      }
+      return;
+    }
+    if (mediaId <= 0) throw const FormatException('漫画编号必须为正数');
+    final existing = serviceTrack(bookId, service);
+    final sameMedia = existing != null && existing['media'] == mediaId;
+    final synced = sameMedia ? (existing['synced'] as int) : 0;
+    final resolvedTitle =
+        (title.isEmpty && sameMedia) ? (existing['title'] as String) : title;
+    final payload = <String, dynamic>{
+      'media': mediaId,
+      'synced': synced,
+      'title': resolvedTitle,
+    };
+    if (sameMedia && _hasStoredMeta(bookId, service)) {
+      payload['status'] = existing['status'];
+      payload['score'] = existing['score'];
+      payload['startDate'] = existing['startDate'];
+      payload['finishDate'] = existing['finishDate'];
+      payload['private'] = existing['private'];
+    }
+    setOption('track.$service.$bookId', jsonEncode(payload));
+    _changed();
+  }
+
+  void unbindServiceTrack(int bookId, String service) {
+    _validateTrackerService(service);
+    if (service == 'anilist') {
+      bindTrack(bookId, null);
+      return;
+    }
+    db.execute('DELETE FROM options WHERE key=?', ['track.$service.$bookId']);
+    _changed();
+  }
+
+  void updateServiceTrackMeta(
+    int bookId,
+    String service, {
+    String? status,
+    double? score,
+    String? startDate,
+    String? finishDate,
+    bool? private,
+  }) {
+    _validateTrackerService(service);
+    final current = serviceTrack(bookId, service);
+    if (current == null) throw StateError('尚未绑定');
+    if (status != null && !_trackerStatuses.contains(status)) {
+      throw ArgumentError.value(status, 'status', '不支持的追踪状态');
+    }
+    if (score != null && (!score.isFinite || score < 0)) {
+      throw ArgumentError.value(score, 'score', '评分必须为非负数');
+    }
+    final nextStart = startDate?.trim();
+    if (nextStart != null &&
+        nextStart.isNotEmpty &&
+        !_isoDatePattern.hasMatch(nextStart)) {
+      throw const FormatException('开始日期格式必须为 YYYY-MM-DD');
+    }
+    final nextFinish = finishDate?.trim();
+    if (nextFinish != null &&
+        nextFinish.isNotEmpty &&
+        !_isoDatePattern.hasMatch(nextFinish)) {
+      throw const FormatException('完成日期格式必须为 YYYY-MM-DD');
+    }
+    final resolvedStatus = status ?? current['status'] as String;
+    final resolvedScore = score ?? current['score'] as double;
+    final resolvedStart = nextStart ?? current['startDate'] as String;
+    final resolvedFinish = nextFinish ?? current['finishDate'] as String;
+    final resolvedPrivate = private ?? current['private'] as bool;
+    if (service == 'anilist') {
+      final meta = _readJsonOption('track.anilist.meta.$bookId');
+      meta['status'] = resolvedStatus;
+      meta['score'] = resolvedScore;
+      meta['startDate'] = resolvedStart;
+      meta['finishDate'] = resolvedFinish;
+      meta['private'] = resolvedPrivate;
+      setOption('track.anilist.meta.$bookId', jsonEncode(meta));
+    } else {
+      setOption(
+        'track.$service.$bookId',
+        jsonEncode({
+          'media': current['media'] as int,
+          'synced': current['synced'] as int,
+          'title': current['title'] as String,
+          'status': resolvedStatus,
+          'score': resolvedScore,
+          'startDate': resolvedStart,
+          'finishDate': resolvedFinish,
+          'private': resolvedPrivate,
+        }),
+      );
+    }
+    _changed();
+  }
+
+  Future<JsonMap?> pullServiceTrack(int bookId, String service) =>
+      _syncLock.synchronized(() async {
+        _validateTrackerService(service);
+        final binding = serviceTrack(bookId, service);
+        if (binding == null) return null;
+        final mediaId = binding['media'] as int;
+        int? remoteProgress;
+        String? remoteStatus;
+        double? remoteScore;
+        String? remoteStartDate;
+        String? remoteFinishDate;
+        bool? remotePrivate;
+        String? remoteTitle;
+
+        if (service == 'anilist') {
+          final existing = await _ani(
+            r'query ($id:Int){Media(id:$id,type:MANGA){title{native romaji} mediaListEntry{progress status score(format:POINT_10_DECIMAL) private startedAt{year month day} completedAt{year month day}}}}',
+            {'id': mediaId},
+          );
+          final mediaNode = existing['Media'];
+          if (mediaNode is! Map) {
+            throw StateError('AniList 未找到已绑定的漫画，请重新绑定');
+          }
+          final t = _pickAniTitle(mediaNode['title']);
+          if (t.isNotEmpty) remoteTitle = t;
+          final entry = mediaNode['mediaListEntry'];
+          if (entry is Map) {
+            remoteProgress = _asInt(entry['progress']);
+            remoteStatus = _fromAniListStatus(entry['status']);
+            if (entry['score'] != null) remoteScore = _asScore(entry['score']);
+            if (entry['private'] is bool) {
+              remotePrivate = entry['private'] as bool;
+            }
+            final sd = _formatFuzzyDate(entry['startedAt']);
+            if (sd.isNotEmpty) remoteStartDate = sd;
+            final fd = _formatFuzzyDate(entry['completedAt']);
+            if (fd.isNotEmpty) remoteFinishDate = fd;
+          }
+        } else {
+          final token = secret('tracker.$service');
+          if (token.isEmpty) {
+            throw StateError('请先配置 ${trackerLabel(service)} 访问令牌');
+          }
+          switch (service) {
+            case 'bangumi':
+              final getRes = await _trackerSend(
+                service,
+                Uri.https('api.bgm.tv', '/v0/users/-/collections/$mediaId'),
+                headers: {
+                  'Authorization': 'Bearer $token',
+                  'User-Agent': 'Yomihime',
+                  'Accept': 'application/json',
+                },
+                allow404: true,
+              );
+              if (getRes.status == 200) {
+                final data = _decodeTrackerJson(getRes, service);
+                if (data is Map) {
+                  remoteProgress = _asInt(data['ep_status']);
+                  remoteStatus = _fromBangumiType(data['type']);
+                  if (data['rate'] != null) remoteScore = _asScore(data['rate']);
+                  if (data['private'] is bool) {
+                    remotePrivate = data['private'] as bool;
+                  }
+                }
+              }
+            case 'mal':
+              final getRes = await _trackerSend(
+                service,
+                Uri.https('api.myanimelist.net', '/v2/manga/$mediaId', {
+                  'fields': 'my_list_status',
+                }),
+                headers: {'Authorization': 'Bearer $token'},
+              );
+              final data = _decodeTrackerJson(getRes, service);
+              if (data is! Map) {
+                throw StateError('MyAnimeList 返回的数据格式无效');
+              }
+              final st = data['my_list_status'];
+              if (st is Map) {
+                remoteProgress = _asInt(st['num_chapters_read']);
+                remoteStatus = _fromMalStatus(st['status']);
+                if (st['score'] != null) remoteScore = _asScore(st['score']);
+                final sd = _normalizeDate(st['start_date']);
+                if (sd.isNotEmpty) remoteStartDate = sd;
+                final fd = _normalizeDate(st['finish_date']);
+                if (fd.isNotEmpty) remoteFinishDate = fd;
+              }
+            case 'kitsu':
+              final headers = {
+                'Authorization': 'Bearer $token',
+                'Accept': 'application/vnd.api+json',
+              };
+              final meRes = await _trackerSend(
+                service,
+                Uri.https('kitsu.io', '/api/edge/users', {
+                  'filter[self]': 'true',
+                }),
+                headers: headers,
+              );
+              final meData = _decodeTrackerJson(meRes, service);
+              final meList = meData is Map ? meData['data'] : null;
+              if (meList is! List || meList.isEmpty || meList.first is! Map) {
+                throw StateError('Kitsu 无法识别当前账号');
+              }
+              final rawUserId = (meList.first as Map)['id'];
+              final userId = rawUserId == null ? '' : '$rawUserId'.trim();
+              if (userId.isEmpty) {
+                throw StateError('Kitsu 无法识别当前账号');
+              }
+              final entryRes = await _trackerSend(
+                service,
+                Uri.https('kitsu.io', '/api/edge/library-entries', {
+                  'filter[userId]': userId,
+                  'filter[mangaId]': '$mediaId',
+                }),
+                headers: headers,
+              );
+              final entryData = _decodeTrackerJson(entryRes, service);
+              final entryList = entryData is Map ? entryData['data'] : null;
+              if (entryList is List &&
+                  entryList.isNotEmpty &&
+                  entryList.first is Map) {
+                final attrs = (entryList.first as Map)['attributes'];
+                if (attrs is Map) {
+                  remoteProgress = _asInt(attrs['progress']);
+                  remoteStatus = _fromKitsuStatus(attrs['status']);
+                  final r20 = _asInt(attrs['ratingTwenty']);
+                  if (r20 != null && r20 > 0) remoteScore = r20 / 2.0;
+                  if (attrs['private'] is bool) {
+                    remotePrivate = attrs['private'] as bool;
+                  }
+                  final sd = _normalizeDate(attrs['startedAt']);
+                  if (sd.isNotEmpty) remoteStartDate = sd;
+                  final fd = _normalizeDate(attrs['finishedAt']);
+                  if (fd.isNotEmpty) remoteFinishDate = fd;
+                }
+              }
+            case 'mangaupdates':
+              final getRes = await _trackerSend(
+                service,
+                Uri.https('api.mangaupdates.com', '/v1/lists/series/$mediaId'),
+                headers: {
+                  'Authorization': 'Bearer $token',
+                  'Accept': 'application/json',
+                },
+                allow404: true,
+              );
+              if (getRes.status == 200) {
+                final data = _decodeTrackerJson(getRes, service);
+                if (data is Map) {
+                  remoteStatus = _fromMangaUpdatesListId(data['list_id']);
+                  if (data['status'] is Map) {
+                    remoteProgress = _asInt((data['status'] as Map)['chapter']);
+                  }
+                }
+              }
+            case 'shikimori':
+              final headers = {
+                'Authorization': 'Bearer $token',
+                'User-Agent': 'Yomihime',
+              };
+              final meRes = await _trackerSend(
+                service,
+                Uri.https('shikimori.one', '/api/users/whoami'),
+                headers: headers,
+              );
+              final meData = _decodeTrackerJson(meRes, service);
+              final userId = meData is Map ? _asPositiveInt(meData['id']) : null;
+              if (userId == null) {
+                throw StateError('Shikimori 无法识别当前账号');
+              }
+              final rateRes = await _trackerSend(
+                service,
+                Uri.https('shikimori.one', '/api/v2/user_rates', {
+                  'user_id': '$userId',
+                  'target_id': '$mediaId',
+                  'target_type': 'Manga',
+                }),
+                headers: headers,
+              );
+              final rateData = _decodeTrackerJson(rateRes, service);
+              if (rateData is List &&
+                  rateData.isNotEmpty &&
+                  rateData.first is Map) {
+                final first = rateData.first as Map;
+                remoteProgress = _asInt(first['chapters']);
+                remoteStatus = _fromShikimoriStatus(first['status']);
+                if (first['score'] != null) {
+                  remoteScore = _asScore(first['score']);
+                }
+              }
+            case 'mangabaka':
+              final headers = {
+                'Authorization': 'Bearer $token',
+                'Accept': 'application/json',
+              };
+              var res = await _trackerSend(
+                service,
+                Uri.https('api.mangabaka.org', '/v1/my/library/$mediaId'),
+                headers: headers,
+                allow404: true,
+              );
+              if (res.status == 404) {
+                res = await _trackerSend(
+                  service,
+                  Uri.https('api.mangabaka.org', '/v1/series/$mediaId'),
+                  headers: headers,
+                  allow404: true,
+                );
+              }
+              if (res.status == 200) {
+                final data = _decodeTrackerJson(res, service);
+                final root = (data is Map && data['data'] is Map)
+                    ? data['data'] as Map
+                    : (data is Map ? data : null);
+                if (root != null) {
+                  final entry = (root['library'] is Map)
+                      ? root['library'] as Map
+                      : (root['library_entry'] is Map)
+                          ? root['library_entry'] as Map
+                          : root;
+                  remoteProgress = _asInt(entry['progress_chapter'] ??
+                      entry['chapters_read'] ??
+                      entry['progress']);
+                  remoteStatus =
+                      _fromMangaBakaStatus(entry['state'] ?? entry['status']);
+                  final rawScore = entry['rating'] ?? entry['score'];
+                  if (rawScore != null) remoteScore = _asScore(rawScore);
+                  final rawPrivate = entry['is_private'] ?? entry['private'];
+                  if (rawPrivate is bool) remotePrivate = rawPrivate;
+                  final sd = _normalizeDate(
+                      entry['start_date'] ?? entry['started_at']);
+                  if (sd.isNotEmpty) remoteStartDate = sd;
+                  final fd = _normalizeDate(
+                      entry['finish_date'] ?? entry['finished_at']);
+                  if (fd.isNotEmpty) remoteFinishDate = fd;
+                  final t = (root['title'] as String?)?.trim();
+                  if (t != null && t.isNotEmpty) remoteTitle = t;
+                }
+              }
+            default:
+              throw ArgumentError.value(service, 'service', '不支持的追踪服务');
+          }
+        }
+
+        final latest = serviceTrack(bookId, service);
+        if (latest == null || latest['media'] != mediaId) {
+          throw StateError('追踪绑定已变更');
+        }
+        final latestSynced = latest['synced'] as int;
+        final mergedSynced = (remoteProgress != null &&
+                remoteProgress > latestSynced)
+            ? remoteProgress
+            : latestSynced;
+        final mergedTitle = (remoteTitle != null &&
+                remoteTitle.isNotEmpty &&
+                (latest['title'] as String).isEmpty)
+            ? remoteTitle
+            : latest['title'] as String;
+        final persistMeta = _hasStoredMeta(bookId, service) ||
+            remoteStatus != null ||
+            remoteScore != null ||
+            remoteStartDate != null ||
+            remoteFinishDate != null ||
+            remotePrivate != null;
+
+        if (service == 'anilist') {
+          db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
+              [mergedSynced, bookId, mediaId]);
+          if (persistMeta) {
+            setOption(
+              'track.anilist.meta.$bookId',
+              jsonEncode({
+                'title': mergedTitle,
+                'status': remoteStatus ?? latest['status'] as String,
+                'score': remoteScore ?? latest['score'] as double,
+                'startDate': remoteStartDate ?? latest['startDate'] as String,
+                'finishDate': remoteFinishDate ?? latest['finishDate'] as String,
+                'private': remotePrivate ?? latest['private'] as bool,
+              }),
+            );
+          } else if (mergedTitle.isNotEmpty) {
+            final meta = _readJsonOption('track.anilist.meta.$bookId');
+            meta['title'] = mergedTitle;
+            setOption('track.anilist.meta.$bookId', jsonEncode(meta));
+          }
+        } else {
+          final payload = <String, dynamic>{
+            'media': mediaId,
+            'synced': mergedSynced,
+            'title': mergedTitle,
+          };
+          if (persistMeta) {
+            payload['status'] = remoteStatus ?? latest['status'] as String;
+            payload['score'] = remoteScore ?? latest['score'] as double;
+            payload['startDate'] =
+                remoteStartDate ?? latest['startDate'] as String;
+            payload['finishDate'] =
+                remoteFinishDate ?? latest['finishDate'] as String;
+            payload['private'] = remotePrivate ?? latest['private'] as bool;
+          }
+          setOption('track.$service.$bookId', jsonEncode(payload));
+        }
+        _changed();
+        return serviceTrack(bookId, service);
+      });
+
+  Future<int> pushServiceTrack(int bookId, String service,
+      {int? progress}) async {
+    _validateTrackerService(service);
+    if (service == 'anilist') {
+      return pushTrack(bookId, progress: progress);
+    }
+    return _syncLock.synchronized(() async {
+        final binding = serviceTrack(bookId, service);
+        if (binding == null) throw StateError('尚未绑定');
+        final mediaId = binding['media'] as int;
+        final target = progress ?? completed(bookId);
+        if (target < 1) throw StateError('未找到读完的章节编号，请手动指定进度');
+        final token = secret('tracker.$service');
+        if (token.isEmpty) {
+          throw StateError('请先配置 ${trackerLabel(service)} 访问令牌');
+        }
+        final hasMeta = _hasStoredMeta(bookId, service);
+        final statusStr = binding['status'] as String;
+        final scoreVal = binding['score'] as double;
+        final startDate = binding['startDate'] as String;
+        final finishDate = binding['finishDate'] as String;
+        final isPrivate = binding['private'] as bool;
+        final int actual;
+        switch (service) {
+          case 'bangumi':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'User-Agent': 'Yomihime',
+              'Content-Type': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.bgm.tv', '/v0/users/-/collections/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            var exists = false;
+            var current = 0;
+            if (getRes.status == 200) {
+              exists = true;
+              final data = _decodeTrackerJson(getRes, service);
+              if (data is Map) {
+                current = _asInt(data['ep_status']) ?? 0;
+              }
+            }
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              final Map<String, dynamic> bodyMap;
+              if (!hasMeta) {
+                bodyMap = exists
+                    ? {'ep_status': desired}
+                    : {'type': 3, 'ep_status': desired};
+              } else {
+                bodyMap = {
+                  'type': _toBangumiType(statusStr),
+                  'ep_status': desired,
+                  'private': isPrivate,
+                };
+                final rate = scoreVal.round().clamp(0, 10);
+                if (rate > 0) bodyMap['rate'] = rate;
+              }
+              final writeRes = await _trackerSend(
+                service,
+                Uri.https('api.bgm.tv', '/v0/users/-/collections/$mediaId'),
+                method: exists ? 'PATCH' : 'POST',
+                headers: headers,
+                body: utf8.encode(jsonEncode(bodyMap)),
+              );
+              if (writeRes.bytes.isNotEmpty) {
+                final saved = _decodeTrackerJson(writeRes, service);
+                final savedEp =
+                    saved is Map ? _asInt(saved['ep_status']) : null;
+                actual =
+                    (savedEp != null && savedEp >= desired) ? savedEp : desired;
+              } else {
+                actual = desired;
+              }
+            }
+          case 'mal':
+            final authHeaders = {'Authorization': 'Bearer $token'};
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.myanimelist.net', '/v2/manga/$mediaId', {
+                'fields': 'my_list_status',
+              }),
+              headers: authHeaders,
+            );
+            final data = _decodeTrackerJson(getRes, service);
+            if (data is! Map) {
+              throw StateError('MyAnimeList 返回的数据格式无效');
+            }
+            final status = data['my_list_status'];
+            final current =
+                status is Map ? (_asInt(status['num_chapters_read']) ?? 0) : 0;
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              final String bodyStr;
+              if (!hasMeta) {
+                bodyStr = 'num_chapters_read=$desired';
+              } else {
+                final params = <String, String>{
+                  'num_chapters_read': '$desired',
+                  'status': statusStr,
+                };
+                final malScore = scoreVal.round().clamp(0, 10);
+                if (malScore > 0) params['score'] = '$malScore';
+                if (startDate.isNotEmpty) params['start_date'] = startDate;
+                if (finishDate.isNotEmpty) params['finish_date'] = finishDate;
+                bodyStr = Uri(queryParameters: params).query;
+              }
+              final writeRes = await _trackerSend(
+                service,
+                Uri.https(
+                    'api.myanimelist.net', '/v2/manga/$mediaId/my_list_status'),
+                method: 'PATCH',
+                headers: {
+                  ...authHeaders,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: utf8.encode(bodyStr),
+              );
+              final saved = _decodeTrackerJson(writeRes, service);
+              final savedRead =
+                  saved is Map ? _asInt(saved['num_chapters_read']) : null;
+              actual = (savedRead != null && savedRead >= desired)
+                  ? savedRead
+                  : desired;
+            }
+          case 'kitsu':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/vnd.api+json',
+              'Content-Type': 'application/vnd.api+json',
+            };
+            final meRes = await _trackerSend(
+              service,
+              Uri.https('kitsu.io', '/api/edge/users', {
+                'filter[self]': 'true',
+              }),
+              headers: headers,
+            );
+            final meData = _decodeTrackerJson(meRes, service);
+            final meList = meData is Map ? meData['data'] : null;
+            if (meList is! List || meList.isEmpty || meList.first is! Map) {
+              throw StateError('Kitsu 无法识别当前账号');
+            }
+            final rawUserId = (meList.first as Map)['id'];
+            final userId = rawUserId == null ? '' : '$rawUserId'.trim();
+            if (userId.isEmpty) {
+              throw StateError('Kitsu 无法识别当前账号');
+            }
+            final entryRes = await _trackerSend(
+              service,
+              Uri.https('kitsu.io', '/api/edge/library-entries', {
+                'filter[userId]': userId,
+                'filter[mangaId]': '$mediaId',
+              }),
+              headers: headers,
+            );
+            final entryData = _decodeTrackerJson(entryRes, service);
+            final entryList = entryData is Map ? entryData['data'] : null;
+            String? entryId;
+            var current = 0;
+            if (entryList is List &&
+                entryList.isNotEmpty &&
+                entryList.first is Map) {
+              final first = entryList.first as Map;
+              final rawEntryId = first['id'];
+              final parsedEntryId =
+                  rawEntryId == null ? '' : '$rawEntryId'.trim();
+              if (parsedEntryId.isEmpty) {
+                throw StateError('Kitsu 返回的数据格式无效');
+              }
+              entryId = parsedEntryId;
+              final attrs = first['attributes'];
+              if (attrs is Map) {
+                current = _asInt(attrs['progress']) ?? 0;
+              }
+            }
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              final attrs = <String, dynamic>{'progress': desired};
+              if (entryId == null || hasMeta) {
+                attrs['status'] = _toKitsuStatus(statusStr);
+              }
+              if (hasMeta) {
+                if (scoreVal > 0) {
+                  attrs['ratingTwenty'] = (scoreVal * 2).round().clamp(2, 20);
+                }
+                attrs['private'] = isPrivate;
+                if (startDate.isNotEmpty) attrs['startedAt'] = startDate;
+                if (finishDate.isNotEmpty) attrs['finishedAt'] = finishDate;
+              }
+              final writeRes = await _trackerSend(
+                service,
+                entryId != null
+                    ? Uri.https(
+                        'kitsu.io', '/api/edge/library-entries/$entryId')
+                    : Uri.https('kitsu.io', '/api/edge/library-entries'),
+                method: entryId != null ? 'PATCH' : 'POST',
+                headers: headers,
+                body: utf8.encode(jsonEncode(entryId != null
+                    ? {
+                        'data': {
+                          'id': entryId,
+                          'type': 'libraryEntries',
+                          'attributes': attrs,
+                        }
+                      }
+                    : {
+                        'data': {
+                          'type': 'libraryEntries',
+                          'attributes': attrs,
+                          'relationships': {
+                            'manga': {
+                              'data': {'type': 'manga', 'id': '$mediaId'}
+                            },
+                            'user': {
+                              'data': {'type': 'users', 'id': userId}
+                            },
+                          },
+                        }
+                      })),
+              );
+              final saved = _decodeTrackerJson(writeRes, service);
+              final savedProgress = saved is Map &&
+                      saved['data'] is Map &&
+                      (saved['data'] as Map)['attributes'] is Map
+                  ? _asInt(((saved['data'] as Map)['attributes'] as Map)['progress'])
+                  : null;
+              actual = (savedProgress != null && savedProgress >= desired)
+                  ? savedProgress
+                  : desired;
+            }
+          case 'mangaupdates':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.mangaupdates.com', '/v1/lists/series/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            var exists = false;
+            var current = 0;
+            if (getRes.status == 200) {
+              exists = true;
+              final data = _decodeTrackerJson(getRes, service);
+              if (data is Map && data['status'] is Map) {
+                current = _asInt((data['status'] as Map)['chapter']) ?? 0;
+              }
+            }
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              await _trackerSend(
+                service,
+                Uri.parse(exists
+                    ? 'https://api.mangaupdates.com/v1/lists/series/update'
+                    : 'https://api.mangaupdates.com/v1/lists/series'),
+                method: 'POST',
+                headers: headers,
+                body: utf8.encode(jsonEncode([
+                  {
+                    'series': {'id': mediaId},
+                    'list_id': hasMeta ? _toMangaUpdatesListId(statusStr) : 0,
+                    'status': {'chapter': desired},
+                  }
+                ])),
+              );
+              actual = desired;
+            }
+          case 'shikimori':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'User-Agent': 'Yomihime',
+              'Content-Type': 'application/json',
+            };
+            final meRes = await _trackerSend(
+              service,
+              Uri.https('shikimori.one', '/api/users/whoami'),
+              headers: headers,
+            );
+            final meData = _decodeTrackerJson(meRes, service);
+            final userId = meData is Map ? _asPositiveInt(meData['id']) : null;
+            if (userId == null) {
+              throw StateError('Shikimori 无法识别当前账号');
+            }
+            final rateRes = await _trackerSend(
+              service,
+              Uri.https('shikimori.one', '/api/v2/user_rates', {
+                'user_id': '$userId',
+                'target_id': '$mediaId',
+                'target_type': 'Manga',
+              }),
+              headers: headers,
+            );
+            final rateData = _decodeTrackerJson(rateRes, service);
+            int? rateId;
+            var current = 0;
+            if (rateData is List &&
+                rateData.isNotEmpty &&
+                rateData.first is Map) {
+              final first = rateData.first as Map;
+              rateId = _asPositiveInt(first['id']);
+              current = _asInt(first['chapters']) ?? 0;
+            }
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              final rateMap = <String, dynamic>{
+                if (rateId == null) ...{
+                  'user_id': userId,
+                  'target_id': mediaId,
+                  'target_type': 'Manga',
+                  'status': _toShikimoriStatus(statusStr),
+                },
+                'chapters': desired,
+              };
+              if (hasMeta) {
+                rateMap['status'] = _toShikimoriStatus(statusStr);
+                final shikiScore = scoreVal.round().clamp(0, 10);
+                if (shikiScore > 0) rateMap['score'] = shikiScore;
+              }
+              final writeRes = await _trackerSend(
+                service,
+                rateId != null
+                    ? Uri.https('shikimori.one', '/api/v2/user_rates/$rateId')
+                    : Uri.https('shikimori.one', '/api/v2/user_rates'),
+                method: rateId != null ? 'PATCH' : 'POST',
+                headers: headers,
+                body: utf8.encode(jsonEncode({'user_rate': rateMap})),
+              );
+              final saved = _decodeTrackerJson(writeRes, service);
+              final savedCh =
+                  saved is Map ? _asInt(saved['chapters']) : null;
+              actual =
+                  (savedCh != null && savedCh >= desired) ? savedCh : desired;
+            }
+          case 'mangabaka':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.mangabaka.org', '/v1/my/library/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            final exists = getRes.status == 200;
+            var current = 0;
+            if (exists) {
+              final data = _decodeTrackerJson(getRes, service);
+              final root = (data is Map && data['data'] is Map)
+                  ? data['data'] as Map
+                  : (data is Map ? data : null);
+              if (root != null) {
+                final entry = (root['library'] is Map)
+                    ? root['library'] as Map
+                    : (root['library_entry'] is Map)
+                        ? root['library_entry'] as Map
+                        : root;
+                current = _asInt(entry['progress_chapter'] ??
+                        entry['chapters_read'] ??
+                        entry['progress']) ??
+                    0;
+              }
+            }
+            if (current >= target && !hasMeta) {
+              actual = current;
+            } else {
+              final desired = current < target ? target : current;
+              if (serviceTrack(bookId, service)?['media'] != mediaId) {
+                throw StateError('追踪绑定已变更');
+              }
+              final bodyMap = <String, dynamic>{
+                'progress_chapter': desired,
+              };
+              if (hasMeta) {
+                bodyMap['state'] = _toMangaBakaStatus(statusStr);
+                if (scoreVal > 0) bodyMap['rating'] = scoreVal;
+                bodyMap['is_private'] = isPrivate;
+                if (startDate.isNotEmpty) bodyMap['start_date'] = startDate;
+                if (finishDate.isNotEmpty) bodyMap['finish_date'] = finishDate;
+              }
+              final writeRes = await _trackerSend(
+                service,
+                Uri.https('api.mangabaka.org', '/v1/my/library/$mediaId'),
+                method: exists ? 'PATCH' : 'POST',
+                headers: headers,
+                body: utf8.encode(jsonEncode(bodyMap)),
+              );
+              if (writeRes.bytes.isNotEmpty) {
+                final saved = _decodeTrackerJson(writeRes, service);
+                final root = (saved is Map && saved['data'] is Map)
+                    ? saved['data'] as Map
+                    : (saved is Map ? saved : null);
+                final entry = root == null
+                    ? null
+                    : (root['library'] is Map)
+                        ? root['library'] as Map
+                        : (root['library_entry'] is Map)
+                            ? root['library_entry'] as Map
+                            : root;
+                final savedProgress = entry != null
+                    ? _asInt(entry['progress_chapter'] ??
+                        entry['chapters_read'] ??
+                        entry['progress'])
+                    : null;
+                actual = (savedProgress != null && savedProgress >= desired)
+                    ? savedProgress
+                    : desired;
+              } else {
+                actual = desired;
+              }
+            }
+          default:
+            throw ArgumentError.value(service, 'service', '不支持的追踪服务');
+        }
+        final latest = serviceTrack(bookId, service);
+        if (latest == null || latest['media'] != mediaId) {
+          throw StateError('追踪绑定已变更');
+        }
+        final savedPayload = <String, dynamic>{
+          'media': mediaId,
+          'synced': actual,
+          'title': latest['title'] as String? ?? '',
+        };
+        if (_hasStoredMeta(bookId, service)) {
+          savedPayload['status'] = latest['status'];
+          savedPayload['score'] = latest['score'];
+          savedPayload['startDate'] = latest['startDate'];
+          savedPayload['finishDate'] = latest['finishDate'];
+          savedPayload['private'] = latest['private'];
+        }
+        setOption('track.$service.$bookId', jsonEncode(savedPayload));
+        _changed();
+        return actual;
+      });
+  }
+
+  Future<String> testDavConnection({bool createMissingDir = true}) async {
+    final folder = checkedEndpoint(option('dav'));
+    if (folder.hasQuery) {
+      throw const FormatException('请填写现有 WebDAV 文件夹');
+    }
+    final basePath = folder.path.replaceFirst(RegExp(r'/+$'), '');
+    final uri = folder.replace(path: basePath.isEmpty ? '/' : '$basePath/');
+    final user = option('davUser');
+    final headers = <String, String>{
+      if (user.isNotEmpty)
+        'Authorization':
+            'Basic ${base64Encode(utf8.encode("$user:${secret('dav')}"))}',
+    };
+    final Reply r;
+    try {
+      r = await exchange(
+        uri,
+        method: 'PROPFIND',
+        headers: {...headers, 'Depth': '0'},
+        limit: 4 * 1024 * 1024,
+      );
+    } on TimeoutException {
+      throw StateError('WebDAV 连接超时，请稍后重试');
+    }
+    if (r.status == 200 || r.status == 207) {
+      return 'WebDAV 连接正常（HTTP ${r.status}）';
+    }
+    if (r.status == 401 || r.status == 403) {
+      throw StateError('WebDAV 身份验证或权限失败（HTTP ${r.status}），请检查用户名和密码');
+    }
+    if (r.status == 404 && createMissingDir) {
+      final Reply mk;
+      try {
+        mk = await exchange(
+          uri,
+          method: 'MKCOL',
+          headers: headers,
+          limit: 1024 * 1024,
+        );
+      } on TimeoutException {
+        throw StateError('WebDAV 创建目录超时，请稍后重试');
+      }
+      if (mk.status == 401 || mk.status == 403) {
+        throw StateError('WebDAV 创建目录失败：身份验证或权限不足（HTTP ${mk.status}）');
+      }
+      if (mk.status == 200 ||
+          mk.status == 201 ||
+          mk.status == 204 ||
+          mk.status == 405) {
+        return '已创建 WebDAV 目录并验证连接';
+      }
+      throw StateError('WebDAV 创建目录失败（HTTP ${mk.status}）');
+    }
+    if (r.status == 404) {
+      throw StateError('WebDAV 目录不存在（HTTP 404）');
+    }
+    throw StateError('WebDAV 连接测试失败（HTTP ${r.status}）');
+  }
+
+  String get koPolicy {
+    final raw = option('ko.policy', 'ask');
+    return _koPolicies.contains(raw) ? raw : 'ask';
+  }
+
+  void setKoPolicy(String policy) {
+    if (!_koPolicies.contains(policy)) {
+      throw ArgumentError.value(policy, 'policy', '不支持的 KOReader 冲突策略');
+    }
+    setOption('ko.policy', policy);
+  }
+
+  String get koChecksumMode {
+    final raw = option('ko.checksum', 'filename');
+    return _koChecksumModes.contains(raw) ? raw : 'filename';
+  }
+
+  void setKoChecksumMode(String mode) {
+    if (!_koChecksumModes.contains(mode)) {
+      throw ArgumentError.value(mode, 'mode', '不支持的 KOReader 校验模式');
+    }
+    setOption('ko.checksum', mode);
+  }
+
+  int get koTolerance =>
+      (int.tryParse(option('ko.tolerance', '0')) ?? 0).clamp(0, 50);
+
+  void setKoTolerance(int pages) {
+    setOption('ko.tolerance', '${pages.clamp(0, 50)}');
+  }
+
+  Future<String> koSync(JsonMap chapter, {required bool push}) =>
+      _syncLock.synchronized(() async {
+        final path = chapter['url'] as String;
+        if (book(chapter['book'])['source'] != 'local' ||
+            !_archives.contains(p.extension(path).toLowerCase())) {
+          throw StateError('仅支持本地 CBZ / ZIP 的文件名模式');
+        }
+        final mode = koChecksumMode;
+        final baseName = p.basename(path);
+        if (mode == 'filename') {
+          final collisions = rows(
+            '''SELECT c.id, c.url FROM chapters c JOIN books b ON c.book=b.id
+             WHERE b.source='local' AND c.id!=?''',
+            [chapter['id']],
+          ).where((r) => p.basename(r['url'] as String) == baseName).toList();
+          if (collisions.isNotEmpty) {
+            throw StateError('检测到同名压缩包文件（$baseName），已停止 KOReader 同步以避免进度冲突');
+          }
+        }
+        final rawBase = option('ko').trim();
+        final user = option('koUser');
+        final authKey = secret('ko');
+        if (rawBase.isEmpty || user.isEmpty || authKey.isEmpty) {
+          throw StateError('请先在更多中设置 KOReader 同步');
+        }
+        final base = rawBase.replaceFirst(RegExp('/+\$'), '');
+        final String name;
+        if (mode == 'content') {
+          final file = File(path);
+          if (!file.existsSync()) {
+            throw StateError('本地压缩包文件不存在');
+          }
+          name = (await md5.bind(file.openRead()).first).toString();
+        } else {
+          name = md5.convert(utf8.encode(baseName)).toString();
+        }
+        final url = checkedEndpoint('$base/syncs/progress');
+        final headers = {
+          'x-auth-user': user,
+          'x-auth-key': authKey,
+          'accept': 'application/vnd.koreader.v1+json',
+          'content-type': 'application/json'
+        };
+        final total = (await pages(book(chapter['book']), chapter)).length;
+        final page = chapter['page'] as int;
+        if (page < 1 || page > total) throw StateError('该章节页数已改变');
+        final Reply res;
+        try {
+          res = await exchange(push ? url : url.resolve('progress/$name'),
+              method: push ? 'PUT' : 'GET',
+              headers: headers,
+              body: push
+                  ? utf8.encode(jsonEncode({
+                      'document': name,
+                      'progress': '$page',
+                      'percentage': page / total,
+                      'device': 'Yomihime',
+                      'device_id': option('device')
+                    }))
+                  : null);
+        } on TimeoutException {
+          throw StateError('KOReader 请求超时，请稍后重试');
+        }
+        if (res.status == 401 || res.status == 403) {
+          throw StateError('KOReader 身份验证失败（HTTP ${res.status}），请检查用户名和密码');
+        }
+        if (!push && res.status == 404) {
+          throw StateError('KOReader 远端暂无此章节的进度记录');
+        }
+        if (res.status < 200 || res.status >= 300) {
+          throw StateError('KOReader 请求失败 HTTP ${res.status}');
+        }
+        if (push) return '已上传第 $page 页';
+        final dynamic remote;
+        try {
+          remote = jsonDecode(utf8.decode(res.bytes));
+        } catch (_) {
+          throw StateError('KOReader 返回的数据格式无效');
+        }
+        if (remote is! Map) throw StateError('KOReader 返回的数据格式无效');
+        final next = int.tryParse('${remote['progress']}');
+        if (next == null || next < 1 || next > total) {
+          throw StateError('远端页码无效');
+        }
+        final fresh =
+            rows('SELECT page FROM chapters WHERE id=?', [chapter['id']])
+                .single['page'] as int;
+        if (next <= fresh) return '本机进度更靠前或一致';
+        if ((next - fresh) <= koTolerance) {
+          return '进度差异在容差范围内，已跳过';
+        }
+        progress(chapter['id'], next, total, finished: next == total);
+        _changed();
+        return '已同步到第 $next 页';
+      });
+
+  void configure(String type, String endpoint, String user, String password) {
+    if (endpoint.isNotEmpty && checkedEndpoint(endpoint).hasQuery) {
+      throw const FormatException('请填写无查询参数的服务地址');
+    }
+    _transaction(() {
+      if (type == 'ko' && option('device').isEmpty) {
+        setOption(
+            'device',
+            sha256
+                .convert(utf8.encode('$_now-${home.path}'))
+                .toString()
+                .substring(0, 24));
+      }
+      if (endpoint != option(type) ||
+          option('${type}User') != user ||
+          password.isNotEmpty ||
+          endpoint.isEmpty) {
+        setSecret(
+            type,
+            password.isEmpty
+                ? ''
+                : type == 'ko'
+                    ? md5.convert(utf8.encode(password)).toString()
+                    : password);
+      }
+      setOption(type, endpoint);
+      setOption('${type}User', user);
+    });
+  }
+
+  void schedule() {
+    if (_timer != null) return;
+    _timer = Timer.periodic(
+        const Duration(minutes: 1), (_) => unawaited(runTasks()));
+    unawaited(runTasks());
+  }
+
+  Future<void> runTasks({bool force = false, DateTime Function()? now}) async {
+    if (_running || _disposed) return;
+    _running = true;
+    final errors = <String>[];
+    var ran = false;
+    try {
+      for (final task in ['refresh', 'plugins', 'backup', 'dav', 'track']) {
+        final hours = int.tryParse(option('interval.$task')) ?? 0;
+        if (hours <= 0 || _disposed) continue;
+        final nowTime = _clockNow(now);
+        final nowUs = nowTime.microsecondsSinceEpoch;
+        final cycleUs = Duration(hours: hours).inMicroseconds;
+        final lastSuccess = int.tryParse(option('run.$task')) ?? 0;
+        final lastAttempt = int.tryParse(option('attempt.$task')) ?? 0;
+        final fails = int.tryParse(option('fail.$task')) ?? 0;
+        final clockSkewBack = const Duration(minutes: 5).inMicroseconds;
+        final elapsedSinceSuccess = nowUs - lastSuccess;
+        final dueBySuccess = lastSuccess == 0 ||
+            elapsedSinceSuccess >= cycleUs ||
+            elapsedSinceSuccess < -clockSkewBack;
+        if (!force) {
+          if (!dueBySuccess) continue;
+          if (fails > 0 && lastAttempt > 0) {
+            final elapsedSinceAttempt = nowUs - lastAttempt;
+            final backoffUs = _retryBackoffUs(fails, cycleUs);
+            if (elapsedSinceAttempt >= -clockSkewBack &&
+                elapsedSinceAttempt < backoffUs) {
+              continue;
+            }
+          }
+        }
+        ran = true;
+        setOption('attempt.$task', '$nowUs');
+        var taskFailed = false;
+        try {
+          switch (task) {
+            case 'refresh':
+              for (final b in books) {
+                if (_disposed) return;
+                try {
+                  await add(b);
+                } catch (_) {
+                  taskFailed = true;
+                  errors.add('更新 ${b["title"]} 失败');
+                }
+              }
+            case 'plugins':
+              for (final r in repos.where((e) => e['automatic'] == 1)) {
+                if (_disposed) return;
+                try {
+                  for (final e in (await catalog(r['url'])).where(upgrade)) {
+                    if (_disposed ||
+                        !repos.any((row) =>
+                            row['url'] == r['url'] && row['automatic'] == 1)) {
+                      break;
+                    }
+                    try {
+                      await installEntry(e, automatic: true);
+                    } catch (err) {
+                      taskFailed = true;
+                      errors.add('${e["name"]} 更新失败：$err');
+                    }
+                  }
+                } catch (_) {
+                  taskFailed = true;
+                  errors.add('检查仓库更新失败');
+                }
+              }
+            case 'backup':
+              await backup(now: () => nowTime);
+              pruneAutoBackups();
+            case 'dav':
+              await syncDav(now: () => nowTime);
+            case 'track':
+              for (final svc in kTrackerServices) {
+                if (_disposed) return;
+                if (svc == 'anilist') {
+                  for (final t in rows('SELECT * FROM tracks')) {
+                    if (_disposed) return;
+                    if (completed(t['book']) > t['synced']) {
+                      try {
+                        await pushTrack(t['book']);
+                      } catch (_) {
+                        taskFailed = true;
+                        errors.add('追踪同步失败');
+                      }
+                    }
+                  }
+                } else {
+                  final prefix = 'track.$svc.';
+                  for (final row in rows(
+                      'SELECT key FROM options WHERE key LIKE ?',
+                      ['$prefix%'])) {
+                    if (_disposed) return;
+                    final key = row['key'] as String;
+                    final bookId = int.tryParse(key.substring(prefix.length));
+                    if (bookId == null) continue;
+                    final binding = serviceTrack(bookId, svc);
+                    if (binding == null) continue;
+                    if (completed(bookId) > (binding['synced'] as int)) {
+                      try {
+                        await pushServiceTrack(bookId, svc);
+                      } catch (_) {
+                        taskFailed = true;
+                        errors.add('${trackerLabel(svc)} 追踪同步失败');
+                      }
+                    }
+                  }
+                }
+              }
+          }
+        } catch (_) {
+          taskFailed = true;
+          errors.add('$task 执行失败');
+        }
+        if (taskFailed) {
+          setOption('fail.$task', '${fails + 1}');
+        } else {
+          setOption('run.$task', '$nowUs');
+          setOption('fail.$task', '0');
+        }
+      }
+    } finally {
+      _running = false;
+      if (!_disposed && ran) {
+        setOption('taskStatus',
+            '${_clockNow(now).toString().split(".").first} · ${errors.isEmpty ? "已完成" : errors.join("，")}');
+        _changed();
+      }
+    }
+  }
+}

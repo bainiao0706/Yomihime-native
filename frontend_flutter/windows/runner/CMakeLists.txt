@@ -38,3 +38,8 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+add_library(yomihime_wic SHARED wic_decoder.cpp)
+target_link_libraries(yomihime_wic PRIVATE windowscodecs ole32)
+set_target_properties(yomihime_wic PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/wic-import")
+add_dependencies(${BINARY_NAME} yomihime_wic)

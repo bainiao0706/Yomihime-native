@@ -57,3 +57,4 @@ frontend_flutter/ios/Flutter/Generated.xcconfig
 about_config.json
 input_controls.json
 Suwayomi-Server-*.jar
+/extensions/bilimanga_yomihime/dist/

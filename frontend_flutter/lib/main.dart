@@ -46,6 +46,8 @@ void main(List<String> args) {
     await ImageEnhanceShader.instance.preload();
     await LiquidGlassWidgets.initialize();
     await init();
+    // Resolve app lock and privacy settings before rendering any books.
+    await SuwayomiService.instance.init(preferencesOnly: true);
     FlutterError.onError = (details) {
       LogManager.addLog(LogLevel.error, "Unhandled Exception",
           "${details.exception}\n${details.stack}");

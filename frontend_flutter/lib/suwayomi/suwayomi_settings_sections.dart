@@ -437,6 +437,7 @@ class _SuwayomiAppearanceExtraSectionState
     extends _SettingsSectionState<SuwayomiAppearanceExtraSection> {
   @override
   Widget build(BuildContext context) {
+    final isEmbedded = service.isEmbeddedMode;
     return section([
       _SettingsCard(
         title: '外观与桌面美学',
@@ -457,18 +458,20 @@ class _SuwayomiAppearanceExtraSectionState
               MyApp.updater?.call();
             },
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('详情页全景封面'),
-            value: service.panoramaCover,
-            onChanged: service.setPanoramaCover,
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('紧凑桌面卡片密度'),
-            value: service.compactCardDensity,
-            onChanged: service.setCompactCardDensity,
-          ),
+          if (!isEmbedded) ...[
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('详情页全景封面'),
+              value: service.panoramaCover,
+              onChanged: service.setPanoramaCover,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('紧凑桌面卡片密度'),
+              value: service.compactCardDensity,
+              onChanged: service.setCompactCardDensity,
+            ),
+          ],
         ],
       ),
       const SizedBox(height: 12),
@@ -490,7 +493,11 @@ class _SuwayomiAppearanceExtraSectionState
               const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
           leading: const _SettingsIconBadge(icon: Icons.rocket_launch_outlined),
           title: const Text('重新查看首次引导'),
-          subtitle: const Text('重新打开外观、连接与阅读偏好引导向导'),
+          subtitle: Text(
+            isEmbedded
+                ? '重新打开外观、引擎与阅读偏好引导向导'
+                : '重新打开外观、连接与阅读偏好引导向导',
+          ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(context, rootNavigator: true).push(
             MaterialPageRoute<void>(builder: (_) => const WelcomePage()),

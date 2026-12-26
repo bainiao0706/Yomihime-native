@@ -1048,15 +1048,9 @@ class _SettingsPageState extends State<SettingsPage> {
   static const int _downloadUpdateIndex = 14;
   static const List<int> _visibleCategoryIndices = [
     5,
-    15,
     2,
-    14,
-    16,
-    17,
     18,
-    19,
     20,
-    13,
     3,
     4,
     8,
@@ -1483,7 +1477,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         const SizedBox(height: 8),
-        Text("基于 Flutter 桌面阅读器外壳与 Suwayomi-Server 通用扩展后端构建。".tl),
+        Text("内置漫画库与桌面阅读器".tl),
       ],
     );
   }

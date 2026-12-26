@@ -6,7 +6,6 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/app.dart';
-import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -160,10 +159,7 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
   }
 
   Future<void> _copyVersionInfo() async {
-    final service = SuwayomiService.instance;
-    final backend = service.status.connected
-        ? 'Suwayomi ${service.status.version.isNotEmpty ? service.status.version : "已连接"}'
-        : 'Suwayomi 未连接';
+    const backend = '内置 SQLite 漫画库';
     final text = [
       'Yomihime v$kYomihimeVersion',
       '系统：${Platform.operatingSystem} (${Platform.operatingSystemVersion})',
@@ -454,11 +450,7 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
   List<Widget> _buildSections() {
     final colors = Theme.of(context).colorScheme;
     final isAmoled = colors.surface == Colors.black;
-    final service = SuwayomiService.instance;
-    final versionSubtitle = service.status.connected &&
-            service.status.version.isNotEmpty
-        ? 'v$kYomihimeVersion · Windows x64 · Suwayomi ${service.status.version}'
-        : 'v$kYomihimeVersion · Windows x64';
+    const versionSubtitle = 'v$kYomihimeVersion · Windows x64 · 内置漫画库';
 
     return [
       Center(
@@ -522,7 +514,7 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
         ListTile(
           leading: const Icon(Icons.info_outline_rounded),
           title: const Text('版本'),
-          subtitle: Text(versionSubtitle),
+          subtitle: const Text(versionSubtitle),
           trailing: const Icon(Icons.copy_rounded, size: 18),
           onTap: _copyVersionInfo,
         ),

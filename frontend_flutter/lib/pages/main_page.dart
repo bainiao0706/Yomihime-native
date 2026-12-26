@@ -4,7 +4,7 @@ import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/pages/settings/settings_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_nav_order_dialog.dart';
-import 'package:pica_comic/suwayomi/suwayomi_page.dart';
+import 'package:pica_comic/embedded/bookshelf.dart';
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/utils/translations.dart';
 
@@ -102,7 +102,6 @@ class MainPageState extends State<MainPage> {
     _navOrder = _normalizedOrder(SuwayomiService.instance.navTabOrder);
     _isLocked = _computeLocked();
     SuwayomiService.instance.addListener(_onServiceChanged);
-    SuwayomiService.instance.init();
     super.initState();
   }
 
@@ -142,7 +141,19 @@ class MainPageState extends State<MainPage> {
         ],
         pageBuilder: (index) {
           final safeIndex = index.clamp(0, _navOrder.length - 1);
-          return SuwayomiPage(initialTabIndex: _navOrder[safeIndex]);
+          return Bookshelf(
+            tab: _navOrder[safeIndex],
+            onSelectTab: (tabId) {
+              final idx = _navOrder.indexOf(tabId);
+              if (idx < 0 || !mounted) return;
+              setState(() => _currentIndex = idx);
+              final paneState = _naviPaneKey.currentState;
+              if (paneState != null) {
+                paneState.currentPage = idx;
+                paneState.mainViewUpdateHandler?.call();
+              }
+            },
+          );
         },
         onPageChanged: (index) {
           if (!mounted || _currentIndex == index) return;
