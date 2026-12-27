@@ -1,7 +1,6 @@
 import 'package:pica_comic/suwayomi/suwayomi_models.dart' show SuwayomiChapter;
 import 'package:pica_comic/suwayomi/suwayomi_calendar_page.dart'
     show estimateMangaUpdate, MangaUpdateEstimate;
-import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show ImageFilter;
@@ -102,7 +101,7 @@ Future<Uint8List?> _loadClassicCoverBytes(
   JsonMap book,
   String key,
 ) {
-  final cached = _getClassicCachedCover(key);
+  final cached = _getClassicCachedCover(key) ?? lib.cachedCoverBytes(book);
   if (cached != null) return Future<Uint8List?>.value(cached);
   final generation = _coverGeneration;
   return _classicCoverInFlight.putIfAbsent(
@@ -113,10 +112,7 @@ Future<Uint8List?> _loadClassicCoverBytes(
               final coverUrl = (book['cover'] as String?) ?? '';
               final source = (book['source'] as String?) ?? '';
               if (coverUrl.isNotEmpty) {
-                final raw = await lib.cover(book);
-                if (raw.isNotEmpty) {
-                  decoded = base64Decode(raw);
-                }
+                decoded = await lib.coverBytes(book);
               } else if (source == 'local' && book['id'] is int) {
                 final chapters = lib.chapters(book['id'] as int);
                 if (chapters.isNotEmpty) {

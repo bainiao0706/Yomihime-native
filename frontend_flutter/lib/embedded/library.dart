@@ -201,6 +201,9 @@ class Library extends ChangeNotifier {
       this.onDownloaded}) {
     home.createSync(recursive: true);
     db = openSqliteDatabase(p.join(home.path, 'library.sqlite3'));
+    try {
+      db.execute('PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;');
+    } catch (_) {}
     this.host = host ??
         ExtensionHost(
           home,
@@ -287,6 +290,8 @@ class Library extends ChangeNotifier {
   final _syncLock = Lock();
   Timer? _timer;
   bool _running = false;
+  final _pendingCovers = <String, List<_CoverBatchReq>>{};
+  final _scheduledCoverBatches = <String>{};
   String option(String key, [String fallback = '']) =>
       rows('SELECT value FROM options WHERE key=?', [key])
           .firstOrNull?['value'] ??
@@ -1387,6 +1392,18 @@ class Library extends ChangeNotifier {
       LEFT JOIN packages pk ON pk.jar = p.jar
       ORDER BY p.runtime DESC, p.label
     ''');
+    final metaByJar = <String, JsonMap>{};
+    for (final row in rows(
+        "SELECT key, value FROM options WHERE key LIKE 'plugin.meta.%'")) {
+      final key = (row['key'] as String?) ?? '';
+      final raw = (row['value'] as String?) ?? '';
+      if (!key.startsWith('plugin.meta.') || raw.isEmpty) continue;
+      final jar = key.substring('plugin.meta.'.length);
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is JsonMap) metaByJar[jar] = decoded;
+      } catch (_) {}
+    }
     final sourceLangsByJar = <String, Set<String>>{};
     for (final s in rows('SELECT jar, lang FROM sources')) {
       final jar = (s['jar'] as String?) ?? '';
@@ -1397,7 +1414,7 @@ class Library extends ChangeNotifier {
     }
     return rawPlugins.map((row) {
       final jar = (row['jar'] as String?) ?? '';
-      final meta = pluginMeta(jar);
+      final meta = metaByJar[jar] ?? const <String, dynamic>{};
       final metaName = _cleanExtensionName((meta['name'] ?? '').toString());
       final label = (row['label'] as String?) ?? '';
       final name = metaName.isNotEmpty
@@ -2357,30 +2374,73 @@ class Library extends ChangeNotifier {
                   });
       });
 
-  Future<String> cover(JsonMap book) async {
+  Future<void> warmUp() async {
+    if (_disposed || plugins.isEmpty) return;
+    final java = File(p.join(host.bundle, 'jre', 'bin', 'java.exe'));
+    if (!java.existsSync()) return;
+    try {
+      await host.ping();
+    } catch (_) {}
+  }
+
+  String _coverCacheKey(JsonMap book) {
     final String url = (book['cover'] as String?) ?? '';
-    if (url.isEmpty) throw StateError('无封面');
     final String source = (book['source'] as String?) ?? '';
-    final key =
-        sha256.convert(utf8.encode(jsonEncode([source, url]))).toString();
-    final memHit = _getCachedCover(key);
-    if (memHit != null) return base64Encode(memHit);
-    final diskFile = File(p.join(_coverCacheDir, '$key.img'));
-    if (diskFile.existsSync()) {
+    return sha256.convert(utf8.encode(jsonEncode([source, url]))).toString();
+  }
+
+  Uint8List? cachedCoverBytes(JsonMap book) {
+    final String url = (book['cover'] as String?) ?? '';
+    if (url.isEmpty) return null;
+    return _getCachedCover(_coverCacheKey(book));
+  }
+
+  void _writeCoverCacheSync(String dirPath, String fileName, Uint8List bytes) {
+    File? tmpFile;
+    try {
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final targetPath = p.join(dirPath, fileName);
+      tmpFile = File(
+        '$targetPath.${DateTime.now().microsecondsSinceEpoch}.${Random().nextInt(1 << 32)}.tmp',
+      );
+      tmpFile.writeAsBytesSync(bytes, flush: true);
       try {
-        final diskBytes = await diskFile.readAsBytes();
-        if (diskBytes.isNotEmpty) {
-          _putCachedCover(key, diskBytes);
-          return base64Encode(diskBytes);
-        }
+        tmpFile.renameSync(targetPath);
+      } catch (_) {
+        try {
+          if (tmpFile.existsSync()) tmpFile.deleteSync();
+        } catch (_) {}
+      }
+    } catch (_) {
+      try {
+        if (tmpFile != null && tmpFile.existsSync()) tmpFile.deleteSync();
       } catch (_) {}
     }
-    final bytes = await _inFlight.putIfAbsent('cover:$key', () async {
+  }
+
+  Future<void> _flushCoverBatch(String source) async {
+    _scheduledCoverBatches.remove(source);
+    final batch = _pendingCovers.remove(source);
+    if (batch == null || batch.isEmpty) return;
+    if (_disposed) {
+      for (final req in batch) {
+        if (!req.completer.isCompleted) {
+          req.completer.completeError(StateError('Library disposed'));
+        }
+      }
+      return;
+    }
+
+    Future<void> fetchSingle(_CoverBatchReq req) async {
       try {
-        final raw = await _call(
-                source, {'op': 'image', 'url': url, 'image': url, 'index': 0})
-            as String;
-        if (raw.isEmpty) throw StateError('无封面');
+        if (_disposed) throw StateError('Library disposed');
+        final raw = await _call(source,
+            {'op': 'image', 'url': req.url, 'image': req.url, 'index': 0});
+        if (_disposed) throw StateError('Library disposed');
+        if (raw is! String || raw.isEmpty) throw StateError('无封面');
         final Uint8List decoded;
         try {
           decoded = base64Decode(raw);
@@ -2388,15 +2448,134 @@ class Library extends ChangeNotifier {
           throw const FormatException('封面数据无效');
         }
         if (decoded.isEmpty) throw StateError('无封面');
-        _putCachedCover(key, decoded);
-        await _writeCacheFileAtomically(_coverCacheDir, '$key.img', decoded);
-        return decoded;
-      } finally {
-        _inFlight.remove('cover:$key');
+        _putCachedCover(req.key, decoded);
+        if (!_disposed) {
+          _writeCoverCacheSync(_coverCacheDir, '${req.key}.img', decoded);
+        }
+        if (!req.completer.isCompleted) req.completer.complete(decoded);
+      } catch (e, st) {
+        if (!req.completer.isCompleted) req.completer.completeError(e, st);
       }
-    });
-    return base64Encode(bytes);
+    }
+
+    if (batch.length == 1) {
+      await fetchSingle(batch.single);
+      return;
+    }
+
+    try {
+      final raw = await _call(source, {
+        'op': 'images',
+        'items': [
+          for (final req in batch) {'url': req.url, 'image': req.url, 'index': 0}
+        ],
+      });
+      if (_disposed) {
+        for (final req in batch) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(StateError('Library disposed'));
+          }
+        }
+        return;
+      }
+      if (raw is! List || raw.length != batch.length) {
+        throw StateError('批量封面响应无效');
+      }
+      for (var i = 0; i < batch.length; i++) {
+        final req = batch[i];
+        final entry = raw[i];
+        if (entry is! Map) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(StateError('封面响应无效'));
+          }
+          continue;
+        }
+        final err = entry['error'];
+        final data = entry['data'];
+        if (err != null) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(StateError(err.toString()));
+          }
+          continue;
+        }
+        if (data is! String || data.isEmpty) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(StateError('无封面'));
+          }
+          continue;
+        }
+        try {
+          final decoded = base64Decode(data);
+          if (decoded.isEmpty) throw StateError('无封面');
+          _putCachedCover(req.key, decoded);
+          if (!_disposed) {
+            _writeCoverCacheSync(_coverCacheDir, '${req.key}.img', decoded);
+          }
+          if (!req.completer.isCompleted) req.completer.complete(decoded);
+        } catch (e, st) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(
+              e is FormatException ? const FormatException('封面数据无效') : e,
+              st,
+            );
+          }
+        }
+      }
+    } catch (_) {
+      if (_disposed) {
+        for (final req in batch) {
+          if (!req.completer.isCompleted) {
+            req.completer.completeError(StateError('Library disposed'));
+          }
+        }
+        return;
+      }
+      for (final req in batch) {
+        await fetchSingle(req);
+      }
+    }
   }
+
+  Future<Uint8List> coverBytes(JsonMap book) async {
+    if (_disposed) throw StateError('Library disposed');
+    final String url = (book['cover'] as String?) ?? '';
+    if (url.isEmpty) throw StateError('无封面');
+    final String source = (book['source'] as String?) ?? '';
+    final key = _coverCacheKey(book);
+    final memHit = _getCachedCover(key);
+    if (memHit != null) return memHit;
+    final diskFile = File(p.join(_coverCacheDir, '$key.img'));
+    if (diskFile.existsSync()) {
+      try {
+        final diskBytes = await diskFile.readAsBytes();
+        if (diskBytes.isNotEmpty) {
+          _putCachedCover(key, diskBytes);
+          return diskBytes;
+        }
+      } catch (_) {}
+    }
+    return _inFlight.putIfAbsent('cover:$key', () {
+      final completer = Completer<Uint8List>();
+      final queue = _pendingCovers.putIfAbsent(source, () => <_CoverBatchReq>[]);
+      queue.add(_CoverBatchReq(key: key, url: url, completer: completer));
+      if (queue.length >= 8) {
+        _scheduledCoverBatches.remove(source);
+        unawaited(_flushCoverBatch(source));
+      } else if (_scheduledCoverBatches.add(source)) {
+        scheduleMicrotask(() {
+          if (_scheduledCoverBatches.remove(source)) {
+            unawaited(_flushCoverBatch(source));
+          }
+        });
+      }
+      return completer.future.whenComplete(() {
+        _inFlight.remove('cover:$key');
+      });
+    });
+  }
+
+  Future<String> cover(JsonMap book) async =>
+      base64Encode(await coverBytes(book));
 
   Future<String> refreshCover(JsonMap book) async {
     final String url = (book['cover'] as String?) ?? '';
@@ -3292,8 +3471,28 @@ class Library extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _timer?.cancel();
+    _scheduledCoverBatches.clear();
+    for (final queue in _pendingCovers.values) {
+      for (final req in queue) {
+        if (!req.completer.isCompleted) {
+          req.completer.completeError(StateError('Library disposed'));
+        }
+      }
+    }
+    _pendingCovers.clear();
     unawaited(host.close());
     db.dispose();
     super.dispose();
   }
+}
+
+class _CoverBatchReq {
+  _CoverBatchReq({
+    required this.key,
+    required this.url,
+    required this.completer,
+  });
+  final String key;
+  final String url;
+  final Completer<Uint8List> completer;
 }

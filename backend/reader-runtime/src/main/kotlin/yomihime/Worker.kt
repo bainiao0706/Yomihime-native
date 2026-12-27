@@ -10,7 +10,13 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.model.*
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.*
 import net.dongliu.apk.parser.ApkFile
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -1007,15 +1013,28 @@ internal fun inspectMeta(file: File): JsonObject {
     }
 }
 
-private class Session(private val app: App) : AutoCloseable {
-    private val loaders = mutableListOf<URLClassLoader>()
+internal class Session(private val app: App) : AutoCloseable {
+    private val loadersByJar = LinkedHashMap<String, Pair<URLClassLoader, Set<String>>>()
     private val sources = mutableMapOf<String, HttpSource>()
     override fun close() {
         sources.clear()
-        loaders.reversed().forEach { runCatching { it.close() } }
-        loaders.clear()
+        loadersByJar.values.toList().asReversed().forEach { (loader, _) ->
+            runCatching { loader.close() }
+        }
+        loadersByJar.clear()
     }
     private fun load(file: File, pkg: String?, code: String?): JsonArray {
+        val key = file.absolutePath
+        loadersByJar[key]?.let { (_, ids) ->
+            return buildJsonArray {
+                ids.forEach { id ->
+                    val s = sources[id] ?: return@forEach
+                    addJsonObject {
+                        put("id", id); put("name", s.name); put("lang", s.lang)
+                    }
+                }
+            }
+        }
         val name = entry(file, pkg, code)
         val loader = ChildFirstURLClassLoader(arrayOf(file.toURI().toURL()), javaClass.classLoader)
         try {
@@ -1031,12 +1050,21 @@ private class Session(private val app: App) : AutoCloseable {
                 } }
             }
             sources.putAll(keyed)
-            loaders.add(loader)
+            loadersByJar[key] = loader to keyed.keys
             return result
         } catch (e: Throwable) {
             runCatching { loader.close() }
             throw e
         }
+    }
+    private fun reload(file: File): JsonArray {
+        val key = file.absolutePath
+        val existing = loadersByJar.remove(key)
+        if (existing != null) {
+            existing.second.forEach { sources.remove(it) }
+            runCatching { existing.first.close() }
+        }
+        return load(file, null, null)
     }
 
     suspend fun handle(q: JsonObject): JsonElement {
@@ -1058,6 +1086,7 @@ private class Session(private val app: App) : AutoCloseable {
             return JsonPrimitive(true)
         }
         if (action == "load") return load(File(field("jar")), q["pkg"]?.jsonPrimitive?.contentOrNull, q["code"]?.jsonPrimitive?.contentOrNull)
+        if (action == "reload") return reload(File(field("jar")))
         val source = sources.getValue(field("source"))
         return when (action) {
             "site" -> buildJsonObject {
@@ -1141,6 +1170,36 @@ private class Session(private val app: App) : AutoCloseable {
                     require(bytes.size in 1..48 * 1024 * 1024)
                     JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
                 }
+            }
+            "images" -> {
+                val rawItems = q["items"]?.jsonArray ?: JsonArray(emptyList())
+                val sem = Semaphore(6)
+                val results = coroutineScope {
+                    rawItems.take(16).map { el ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit {
+                                runCatching {
+                                    val obj = el.jsonObject
+                                    val idx = obj["index"]?.jsonPrimitive?.intOrNull ?: 0
+                                    val pUrl = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                    val pImg = obj["image"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                    val page = Page(idx, pUrl, pImg.ifEmpty { null })
+                                    if (page.imageUrl == null) page.imageUrl = source.getImageUrl(page)
+                                    source.getImage(page).use { response ->
+                                        check(response.isSuccessful) { "HTTP ${response.code}" }
+                                        val bytes = response.body.byteStream().readNBytes(48 * 1024 * 1024 + 1)
+                                        require(bytes.size in 1..48 * 1024 * 1024)
+                                        Base64.getEncoder().encodeToString(bytes)
+                                    }
+                                }.fold(
+                                    onSuccess = { b64 -> buildJsonObject { put("data", b64) } },
+                                    onFailure = { e -> buildJsonObject { put("error", (e.cause ?: e).toString().take(300)) } },
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
+                JsonArray(results)
             }
             else -> error("Unknown request")
         }

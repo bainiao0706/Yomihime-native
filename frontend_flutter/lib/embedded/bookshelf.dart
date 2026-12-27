@@ -68,6 +68,9 @@ Library _createLibrary() {
   if (SuwayomiService.instance.clearChapterCacheOnStart) {
     unawaited(library.clearChapterImageCache().catchError((_) => 0));
   }
+  if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+    unawaited(library.warmUp());
+  }
   return library;
 }
 
@@ -3727,39 +3730,50 @@ class _Cover extends StatefulWidget {
 }
 
 class _CoverState extends State<_Cover> {
-  late final Future<Uint8List> bytes = _read();
+  late final Uint8List? _syncBytes =
+      widget.book['source'] != 'local'
+          ? widget.library.cachedCoverBytes(widget.book)
+          : null;
+  late final Future<Uint8List>? _bytes = _syncBytes == null ? _read() : null;
   Future<Uint8List> _read() async {
     final b = widget.book;
     if (b['source'] != 'local') {
-      return base64Decode(await widget.library.cover(b));
+      return widget.library.coverBytes(b);
     }
     final ch = widget.library.chapters(b['id'] as int).first;
     final list = await widget.library.pages(b, ch);
     return widget.library.image(b, ch, list.first, 0);
   }
 
+  Widget _buildImage(Uint8List data) {
+    const fallback = Center(child: Icon(Icons.menu_book_outlined, size: 38));
+    if (isAvifBytes(data)) {
+      final key = 'cover:${widget.key}:${identityHashCode(data)}';
+      return Image(
+          image: StreamImageProvider(
+              () => Stream.value(
+                  DownloadProgress(data.length, data.length, key, '', data)),
+              key),
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback);
+    }
+    return Image.memory(data,
+        fit: BoxFit.cover,
+        cacheWidth: 360,
+        errorBuilder: (_, __, ___) => fallback);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final sync = _syncBytes;
+    if (sync != null) return _buildImage(sync);
     const fallback = Center(child: Icon(Icons.menu_book_outlined, size: 38));
     return FutureBuilder<Uint8List>(
-        future: bytes,
+        future: _bytes,
         builder: (_, s) {
           final data = s.data;
           if (data == null) return fallback;
-          if (isAvifBytes(data)) {
-            final key = 'cover:${widget.key}:${identityHashCode(data)}';
-            return Image(
-                image: StreamImageProvider(
-                    () => Stream.value(DownloadProgress(
-                        data.length, data.length, key, '', data)),
-                    key),
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => fallback);
-          }
-          return Image.memory(data,
-              fit: BoxFit.cover,
-              cacheWidth: 360,
-              errorBuilder: (_, __, ___) => fallback);
+          return _buildImage(data);
         });
   }
 }

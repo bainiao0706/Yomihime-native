@@ -184,6 +184,7 @@ class ExtensionHost {
           [
             '-Dfile.encoding=UTF-8',
             '-Dstdout.encoding=UTF-8',
+            '-XX:TieredStopAtLevel=1',
             '-Xmx512m',
             '-Dsuwayomi.tachidesk.config.server.rootDir=${home.path}',
             if (desired != null) '-Dyomihime.proxy=$desired',
@@ -616,6 +617,23 @@ class ExtensionHost {
       process.kill(ProcessSignal.sigkill);
     } catch (_) {}
   }
+
+  Future<void> reloadJar(String jar) => _lock.synchronized(() async {
+        if (_worker == null || _workerExited) {
+          _loaded.remove(jar);
+          return;
+        }
+        try {
+          final result = await _send({'op': 'reload', 'jar': jar}) as List;
+          _loaded[jar] = result.cast<JsonMap>();
+          for (final s in _loaded[jar]!) {
+            final sid = s['id']?.toString();
+            if (sid != null) _sessions.remove(sid);
+          }
+        } catch (_) {
+          await _stop();
+        }
+      });
 
   Future<void> close() => _lock.synchronized(_stop);
 }

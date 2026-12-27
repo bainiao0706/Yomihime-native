@@ -348,11 +348,73 @@ extension _SourceControls on _Shelf {
     };
   }
 
+  static String? _formatPreferenceSummary(
+    JsonMap item,
+    dynamic value,
+    List<String> labels,
+    List<dynamic> values, {
+    bool sensitive = false,
+  }) {
+    final raw = (item['summary'] ?? '').toString().trim();
+    if (raw.isEmpty) return null;
+    if (!raw.contains('%s') && !raw.contains('%%')) return raw;
+    String display = '';
+    switch (item['type']) {
+      case 'choice':
+        final idx = values.indexOf(value);
+        display = (idx >= 0 && idx < labels.length)
+            ? labels[idx]
+            : (value?.toString() ?? '');
+      case 'text':
+        final rawVal = value?.toString() ?? '';
+        display = sensitive && rawVal.isNotEmpty ? '••••' : rawVal;
+      case 'multi':
+        final selected = value is List ? value : const <dynamic>[];
+        final names = <String>[];
+        for (var i = 0; i < labels.length && i < values.length; i++) {
+          if (selected.contains(values[i])) names.add(labels[i]);
+        }
+        display = names.join(', ');
+      default:
+        display = value?.toString() ?? '';
+    }
+    const sentinel = '\u0000PCT\u0000';
+    final formatted = raw
+        .replaceAll('%%', sentinel)
+        .replaceAll('%s', display)
+        .replaceAll(sentinel, '%')
+        .trim();
+    return formatted.isEmpty ? null : formatted;
+  }
+
+  Widget _preferenceSummaryText(String summary) => Padding(
+        padding: const EdgeInsets.only(top: 6, left: 2, right: 2),
+        child: Text(
+          summary,
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                height: 1.35,
+              ),
+        ),
+      );
+
   Widget optionControl(
       JsonMap item, dynamic value, void Function(dynamic) change) {
     final String name = (item['name'] ?? '').toString();
-    final String rawSummary = (item['summary'] ?? '').toString().trim();
-    final String? summary = rawSummary.isEmpty ? null : rawSummary;
+    final labels = (item['labels'] as List? ?? []).map((e) => '$e').toList();
+    final values =
+        item['values'] as List? ?? List.generate(labels.length, (i) => i);
+    final sensitive = item['type'] == 'text' &&
+        RegExp('密码|密碼|令牌|cookie|token|password|secret',
+                caseSensitive: false)
+            .hasMatch(name);
+    final String? summary = _formatPreferenceSummary(
+      item,
+      value,
+      labels,
+      values,
+      sensitive: sensitive,
+    );
 
     if (_isReadOnlyPreference(item)) {
       final valueText = value?.toString().trim() ?? '';
@@ -364,48 +426,77 @@ extension _SourceControls on _Shelf {
         contentPadding: EdgeInsets.zero,
         leading: const Icon(Icons.info_outline),
         title: Text(name.isEmpty ? '信息' : name),
-        subtitle: details.isEmpty ? null : Text(details.join('\n')),
+        subtitle: details.isEmpty
+            ? null
+            : Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  details.join('\n'),
+                  style: const TextStyle(height: 1.35),
+                ),
+              ),
       );
     }
 
-    final labels = (item['labels'] as List? ?? []).map((e) => '$e').toList();
-    final values =
-        item['values'] as List? ?? List.generate(labels.length, (i) => i);
     switch (item['type']) {
       case 'text':
-        final sensitive = RegExp('密码|密碼|令牌|cookie|token|password|secret',
-                caseSensitive: false)
-            .hasMatch(name);
-        return TextFormField(
-            key: ValueKey(item['key']),
-            initialValue: value?.toString() ?? '',
-            obscureText: sensitive,
-            decoration: InputDecoration(
-                labelText: name, helperText: summary, helperMaxLines: 3),
-            onChanged: change);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              key: ValueKey(item['key']),
+              initialValue: value?.toString() ?? '',
+              obscureText: sensitive,
+              decoration: InputDecoration(
+                labelText: name,
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: change,
+            ),
+            if (summary != null) _preferenceSummaryText(summary),
+          ],
+        );
       case 'bool':
         return SwitchListTile(
-            title: Text(name),
-            subtitle: summary == null ? null : Text(summary),
-            value: value == true,
-            onChanged: change);
+          contentPadding: EdgeInsets.zero,
+          title: Text(name),
+          subtitle: summary == null
+              ? null
+              : Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(summary, style: const TextStyle(height: 1.35)),
+                ),
+          value: value == true,
+          onChanged: change,
+        );
       case 'choice':
         final n = values.indexOf(value);
-        return DropdownButtonFormField<int>(
-            key: ValueKey((item['key'], value)),
-            isExpanded: true,
-            initialValue: n >= 0 && n < labels.length ? n : null,
-            decoration: InputDecoration(
-                labelText: name, helperText: summary, helperMaxLines: 3),
-            items: [
-              for (var i = 0; i < labels.length && i < values.length; i++)
-                DropdownMenuItem(
-                    value: i,
-                    child: Text(labels[i], overflow: TextOverflow.ellipsis))
-            ],
-            onChanged: (i) {
-              if (i != null) change(values[i]);
-            });
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<int>(
+              key: ValueKey((item['key'], value)),
+              isExpanded: true,
+              initialValue: n >= 0 && n < labels.length ? n : null,
+              decoration: InputDecoration(
+                labelText: name,
+                border: const OutlineInputBorder(),
+              ),
+              items: [
+                for (var i = 0; i < labels.length && i < values.length; i++)
+                  DropdownMenuItem(
+                      value: i,
+                      child: Text(labels[i], overflow: TextOverflow.ellipsis))
+              ],
+              onChanged: (i) {
+                if (i != null) change(values[i]);
+              },
+            ),
+            if (summary != null) _preferenceSummaryText(summary),
+          ],
+        );
       case 'multi':
         final current = value is List ? List.of(value) : const <dynamic>[];
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -414,7 +505,10 @@ extension _SourceControls on _Shelf {
             Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text(summary,
-                    style: Theme.of(context).textTheme.bodySmall)),
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(height: 1.35))),
           for (var i = 0; i < labels.length && i < values.length; i++)
             CheckboxListTile(
                 title: Text(labels[i]),
@@ -433,7 +527,10 @@ extension _SourceControls on _Shelf {
             Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text(summary,
-                    style: Theme.of(context).textTheme.bodySmall)),
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(height: 1.35))),
         ]);
     }
   }
@@ -502,7 +599,10 @@ extension _SourceControls on _Shelf {
           continue;
         }
       }
-      widgets.add(buildSingle(item));
+      widgets.add(Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: buildSingle(item),
+      ));
       i++;
     }
     return widgets;
@@ -558,32 +658,39 @@ extension _SourceControls on _Shelf {
         (s) => [
               if (fields.isEmpty) const Text('此图源没有可配置项'),
               for (final item in fields)
-                if (_isReadOnlyPreference(item))
-                  optionControl(item, item['value'], (_) {})
-                else
-                  AbsorbPointer(
-                      absorbing: item['enabled'] != true,
-                      child: Column(children: [
-                        optionControl(item, draft[item['key']] ?? item['value'],
-                            (v) {
-                          draft[item['key']] = v;
-                          s.update();
-                        }),
-                        if (draft.containsKey(item['key']))
-                          Align(
-                              alignment: Alignment.centerRight,
-                              child: TextButton(
-                                  onPressed: () => s.work(() async {
-                                        await lib.savePreference(
-                                            id, item, draft[item['key']]);
-                                        criteria = {};
-                                        draft.remove(item['key']);
-                                        fields = await lib.options(id,
-                                            settings: true);
-                                        return '已保存并重新加载图源';
-                                      }),
-                                  child: const Text('保存此项')))
-                      ]))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: _isReadOnlyPreference(item)
+                      ? optionControl(item, item['value'], (_) {})
+                      : AbsorbPointer(
+                          absorbing: item['enabled'] != true,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              optionControl(
+                                  item, draft[item['key']] ?? item['value'],
+                                  (v) {
+                                draft[item['key']] = v;
+                                s.update();
+                              }),
+                              if (draft.containsKey(item['key']))
+                                Align(
+                                    alignment: Alignment.centerRight,
+                                    child: TextButton(
+                                        onPressed: () => s.work(() async {
+                                              await lib.savePreference(
+                                                  id, item, draft[item['key']]);
+                                              criteria = {};
+                                              draft.remove(item['key']);
+                                              fields = await lib.options(id,
+                                                  settings: true);
+                                              return '已保存并重新加载图源';
+                                            }),
+                                        child: const Text('保存此项')))
+                            ],
+                          ),
+                        ),
+                )
             ]);
   }
 

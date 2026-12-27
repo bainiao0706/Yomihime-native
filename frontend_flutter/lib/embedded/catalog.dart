@@ -612,7 +612,13 @@ extension Catalog on Library {
       'op': 'settings',
       'edit': {'key': pref['key'], 'class': pref['class'], 'value': value}
     });
-    await host.close();
+    final jar = rows('SELECT jar FROM sources WHERE id=?', [id])
+        .firstOrNull?['jar'] as String?;
+    if (jar != null && jar.isNotEmpty) {
+      await host.reloadJar(jar);
+    } else {
+      await host.close();
+    }
   }
 
   Future<void> setSession(String id, JsonMap? data) =>
