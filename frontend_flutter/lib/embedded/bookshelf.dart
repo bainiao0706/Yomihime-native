@@ -66,7 +66,7 @@ Library _createLibrary() {
     },
   )..schedule();
   if (SuwayomiService.instance.clearChapterCacheOnStart) {
-    unawaited(library.clearImageCache().catchError((_) => 0));
+    unawaited(library.clearChapterImageCache().catchError((_) => 0));
   }
   return library;
 }
@@ -192,6 +192,10 @@ class _Shelf extends State<Bookshelf> {
   late final VoidCallback _bridgeCookieManager;
   late final VoidCallback _bridgeDataStorage;
   late final VoidCallback _bridgeClearImageCache;
+  late final VoidCallback _bridgeClearChapterImageCache;
+  late final VoidCallback _bridgeClearCoverCache;
+  late final VoidCallback _bridgeExportLibraryCsv;
+  late final VoidCallback _bridgeExportLibraryJson;
   late final VoidCallback _bridgeCleanupUnusedJars;
   late final VoidCallback _bridgeClearAllSessions;
   int get tab => widget.tab;
@@ -230,6 +234,10 @@ class _Shelf extends State<Bookshelf> {
     _bridgeCookieManager = () => unawaited(cookieManagerPanel());
     _bridgeDataStorage = () => unawaited(_openDownloadedMangasPage());
     _bridgeClearImageCache = () => unawaited(_clearImageAndCoverCache());
+    _bridgeClearChapterImageCache = () => unawaited(_clearChapterCacheOnly());
+    _bridgeClearCoverCache = () => unawaited(_clearCoverCacheOnly());
+    _bridgeExportLibraryCsv = () => unawaited(_exportLibraryList('csv'));
+    _bridgeExportLibraryJson = () => unawaited(_exportLibraryList('json'));
     _bridgeCleanupUnusedJars = () => unawaited(run(() async {
           final count = await lib.cleanupUnusedPluginJars();
           notice(count > 0 ? '已清理 $count 个残留插件文件' : '没有残留插件文件');
@@ -245,6 +253,11 @@ class _Shelf extends State<Bookshelf> {
     EmbeddedSettingsBridge.openCookieManager = _bridgeCookieManager;
     EmbeddedSettingsBridge.openDataStorage = _bridgeDataStorage;
     EmbeddedSettingsBridge.clearImageCache = _bridgeClearImageCache;
+    EmbeddedSettingsBridge.clearChapterImageCache =
+        _bridgeClearChapterImageCache;
+    EmbeddedSettingsBridge.clearCoverCache = _bridgeClearCoverCache;
+    EmbeddedSettingsBridge.exportLibraryCsv = _bridgeExportLibraryCsv;
+    EmbeddedSettingsBridge.exportLibraryJson = _bridgeExportLibraryJson;
     EmbeddedSettingsBridge.cleanupUnusedJars = _bridgeCleanupUnusedJars;
     EmbeddedSettingsBridge.clearAllSessions = _bridgeClearAllSessions;
   }
@@ -286,6 +299,22 @@ class _Shelf extends State<Bookshelf> {
     if (identical(
         EmbeddedSettingsBridge.clearImageCache, _bridgeClearImageCache)) {
       EmbeddedSettingsBridge.clearImageCache = null;
+    }
+    if (identical(EmbeddedSettingsBridge.clearChapterImageCache,
+        _bridgeClearChapterImageCache)) {
+      EmbeddedSettingsBridge.clearChapterImageCache = null;
+    }
+    if (identical(
+        EmbeddedSettingsBridge.clearCoverCache, _bridgeClearCoverCache)) {
+      EmbeddedSettingsBridge.clearCoverCache = null;
+    }
+    if (identical(
+        EmbeddedSettingsBridge.exportLibraryCsv, _bridgeExportLibraryCsv)) {
+      EmbeddedSettingsBridge.exportLibraryCsv = null;
+    }
+    if (identical(
+        EmbeddedSettingsBridge.exportLibraryJson, _bridgeExportLibraryJson)) {
+      EmbeddedSettingsBridge.exportLibraryJson = null;
     }
     if (identical(
         EmbeddedSettingsBridge.cleanupUnusedJars, _bridgeCleanupUnusedJars)) {
@@ -505,6 +534,12 @@ class _Shelf extends State<Bookshelf> {
           onOpenDav: () => services('WebDAV'),
           onOpenLegacyDavMigration: () => services('旧版同步迁移'),
           onOpenBackupRestore: () => services('备份与还原'),
+          onExportCsv: () async {
+            await _exportLibraryList('csv');
+          },
+          onExportJson: () async {
+            await _exportLibraryList('json');
+          },
           onOpenKoSync: () => services('KOReader'),
           onOpenTrackers: () => services('追踪器'),
           onOpenScheduledTasks: () => services('定时任务'),
@@ -715,11 +750,62 @@ class _Shelf extends State<Bookshelf> {
           notice('图源会话已清除');
         }
       });
+  Future<void> _clearChapterCacheOnly() => run(() async {
+        final count = await lib.clearChapterImageCache();
+        notice(count > 0 ? '已清理 $count 个章节图片缓存文件（封面与下载已保留）' : '章节图片缓存已是空的');
+      });
+  Future<void> _clearCoverCacheOnly() => run(() async {
+        final count = await lib.clearCoverCache();
+        await clearClassicCoverThumbCache();
+        notice(count > 0 ? '已清理 $count 个封面缓存文件（章节缓存与下载已保留）' : '封面缓存已是空的');
+      });
   Future<void> _clearImageAndCoverCache() => run(() async {
         final count = await lib.clearImageCache();
         await clearClassicCoverThumbCache();
         notice(count > 0 ? '已清理 $count 个缓存文件' : '缓存已是空的');
       });
+  Future<String?> _exportLibraryList(
+    String format, {
+    bool classicFormat = true,
+  }) async {
+    final normalized = format.trim().toLowerCase();
+    final wasUnlocked = lib.hiddenCategoriesUnlocked;
+    if (wasUnlocked && _hasHiddenCategories) {
+      final confirmed = await confirm(
+        '导出包含隐藏作品的书架？',
+        '隐藏分类已解锁，${normalized.toUpperCase()} 文件可能包含隐藏作品的标题和分类。请妥善保管导出文件。',
+      );
+      if (!mounted || !confirmed) return null;
+    }
+    if (wasUnlocked && !lib.hiddenCategoriesUnlocked) {
+      notice('导出已取消：隐藏分类已重新锁定');
+      return null;
+    }
+    final now = DateTime.now();
+    String pad(int n) => n.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}';
+    final path = await FilePicker.platform.saveFile(
+      dialogTitle: '导出书架列表（${normalized.toUpperCase()}）',
+      fileName: 'yomihime_library_$stamp.$normalized',
+      type: FileType.custom,
+      allowedExtensions: [normalized],
+    );
+    if (!mounted || path == null || path.isEmpty) return null;
+    bool stillAuthorized() => !wasUnlocked || lib.hiddenCategoriesUnlocked;
+    final file = normalized == 'json'
+        ? await lib.exportLibraryJson(
+            targetFile: path,
+            stillAuthorized: stillAuthorized,
+          )
+        : await lib.exportLibraryCsv(
+            targetFile: path,
+            classicFormat: classicFormat,
+            stillAuthorized: stillAuthorized,
+          );
+    notice('已导出书架列表：${file.path}');
+    return file.path;
+  }
   Future<void> _clearAllSessionsAction() => run(() async {
         if (!await confirm(
           '清除全部图源会话？',
@@ -2481,7 +2567,11 @@ class _Shelf extends State<Bookshelf> {
                                     '新增 ${result.added} 本，跳过 ${result.skipped} 本');
                               }),
                     ),
-                    link(Icons.cleaning_services_outlined, '清理图片缓存',
+                    link(Icons.cleaning_services_outlined, '清除章节图片缓存',
+                        _clearChapterCacheOnly),
+                    link(Icons.image_not_supported_outlined, '清除封面与缩略图缓存',
+                        _clearCoverCacheOnly),
+                    link(Icons.delete_sweep_outlined, '一键清理图片与封面缓存',
                         _clearImageAndCoverCache),
                   ]),
                 ])));

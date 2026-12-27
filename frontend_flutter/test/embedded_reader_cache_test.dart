@@ -107,6 +107,50 @@ void main() {
       expect(notified, greaterThanOrEqualTo(1));
     });
 
+    test('A06 clearChapterImageCache keeps covers/offline and skips locked files',
+        () async {
+      final imgCache = Directory(p.join(root.path, 'cache', 'images'))
+        ..createSync(recursive: true);
+      final coverCache = Directory(p.join(root.path, 'cache', 'covers'))
+        ..createSync(recursive: true);
+      final offlineDir = Directory(p.join(root.path, 'offline', 'chapter-10'))
+        ..createSync(recursive: true);
+
+      File(p.join(imgCache.path, 'page1.img')).writeAsBytesSync(png1x1);
+      final coverFile = File(p.join(coverCache.path, 'cover1.img'))
+        ..writeAsBytesSync(png1x1);
+      final offlinePage = File(p.join(offlineDir.path, '0.img'))
+        ..writeAsBytesSync(png1x1);
+
+      final deleted = await lib.clearChapterImageCache();
+      expect(deleted, equals(1));
+      expect(imgCache.existsSync(), isFalse);
+      expect(coverFile.existsSync(), isTrue);
+      expect(offlinePage.existsSync(), isTrue);
+    });
+
+    test('A07 clearCoverCache keeps chapter page caches and offline downloads',
+        () async {
+      final imgCache = Directory(p.join(root.path, 'cache', 'images'))
+        ..createSync(recursive: true);
+      final coverCache = Directory(p.join(root.path, 'cache', 'covers'))
+        ..createSync(recursive: true);
+      final offlineDir = Directory(p.join(root.path, 'offline', 'chapter-11'))
+        ..createSync(recursive: true);
+
+      final pageFile = File(p.join(imgCache.path, 'page1.img'))
+        ..writeAsBytesSync(png1x1);
+      File(p.join(coverCache.path, 'cover1.img')).writeAsBytesSync(png1x1);
+      final offlinePage = File(p.join(offlineDir.path, '0.img'))
+        ..writeAsBytesSync(png1x1);
+
+      final deleted = await lib.clearCoverCache();
+      expect(deleted, equals(1));
+      expect(coverCache.existsSync(), isFalse);
+      expect(pageFile.existsSync(), isTrue);
+      expect(offlinePage.existsSync(), isTrue);
+    });
+
     test('deleteOffline removes folder, clears offline column, keeps metadata',
         () async {
       lib.db.execute(

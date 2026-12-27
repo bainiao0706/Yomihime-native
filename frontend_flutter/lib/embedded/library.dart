@@ -2762,28 +2762,58 @@ class Library extends ChangeNotifier {
     return deleted;
   }
 
-  Future<int> clearImageCache() async {
+  Future<int> _clearCacheDirectory(String dirPath) async {
     var deleted = 0;
-    for (final dirPath in [_imageCacheDir, _coverCacheDir]) {
-      final dir = Directory(dirPath);
-      if (!dir.existsSync()) continue;
-      try {
-        for (final entity
-            in dir.listSync(recursive: true, followLinks: false)) {
-          if (entity is File) {
-            try {
-              await entity.delete();
-              deleted++;
-            } catch (_) {}
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) return 0;
+    try {
+      for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          try {
+            await entity.delete();
+            deleted++;
+          } catch (_) {
+            // Skip files currently open/written by readers or downloads.
           }
         }
-        await dir.delete(recursive: true);
-      } catch (_) {}
+      }
+      await dir.delete(recursive: true);
+    } catch (_) {
+      // Directory may remain if an in-flight write holds a handle on Windows.
     }
+    return deleted;
+  }
+
+  /// Clears only chapter page disk caches and stale worker HTTP caches,
+  /// preserving covers, offline downloads, progress, and local files.
+  Future<int> clearChapterImageCache() async {
+    var deleted = await _clearCacheDirectory(_imageCacheDir);
+    deleted += await _sweepStaleWorkerHttpCaches();
+    _changed();
+    return deleted;
+  }
+
+  /// Clears only cover/thumbnail disk caches and in-memory cover caches,
+  /// preserving chapter page caches and offline downloads.
+  Future<int> clearCoverCache() async {
+    final deleted = await _clearCacheDirectory(_coverCacheDir);
+    _coverCache.clear();
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {}
+    _changed();
+    return deleted;
+  }
+
+  Future<int> clearImageCache() async {
+    var deleted = await _clearCacheDirectory(_imageCacheDir);
+    deleted += await _clearCacheDirectory(_coverCacheDir);
     deleted += await _sweepStaleWorkerHttpCaches();
     _coverCache.clear();
     try {
       PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
     } catch (_) {}
     _changed();
     return deleted;

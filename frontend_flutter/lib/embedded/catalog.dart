@@ -1545,37 +1545,98 @@ extension Catalog on Library {
     }
   }
 
-  Future<File> exportLibraryCsv({String? targetDir}) async {
-    final outDir = Directory(targetDir ?? p.join(home.path, 'backups'))
-      ..createSync(recursive: true);
-    final buf = StringBuffer();
-    buf.write('书名,来源,网址,分类,总章数,已读章数,备注\r\n');
-    for (final b in books) {
-      final id = b['id'] as int;
-      final chs = chapters(id);
-      final total = chs.length;
-      final read = chs.where((c) => c['finished'] == 1).length;
-      final cats = labels(id).join(' | ');
-      final note = (bookMeta(id)['note'] as String?) ?? '';
-      buf
-        ..write([
-          b['title'],
-          b['source'],
-          b['url'],
-          cats,
-          total,
-          read,
-          note,
-        ].map(_csvField).join(','))
-        ..write('\r\n');
+  static String _exportStatusCode(int status) => switch (status) {
+        1 => 'ONGOING',
+        2 => 'COMPLETED',
+        3 => 'LICENSED',
+        4 => 'PUBLISHING_FINISHED',
+        5 => 'CANCELLED',
+        6 => 'ON_HIATUS',
+        _ => 'UNKNOWN',
+      };
+
+  /// Returns visible favorite library records using the original Yomihime
+  /// 8-field export schema (`id, title, author, status, sourceName,
+  /// unreadCount, downloadCount, categories`).
+  ///
+  /// When hidden categories are locked, books belonging to any hidden category
+  /// (including books also in normal categories) and hidden category names are
+  /// strictly excluded.
+  List<JsonMap> visibleLibraryExportRecords({
+    bool Function()? stillAuthorized,
+  }) {
+    if (stillAuthorized != null && !stillAuthorized()) {
+      throw StateError('导出已取消：隐藏分类状态已变化');
     }
-    final bytes = BytesBuilder(copy: false)
-      ..add(const [0xEF, 0xBB, 0xBF])
-      ..add(utf8.encode(buf.toString()));
-    final target = File(p.join(outDir.path, 'library-list-$_now.csv'));
+    final unlocked = hiddenCategoriesUnlocked;
+    final hiddenCats = unlocked ? const <String>{} : _hiddenCategories();
+    final sourceNames = <String, String>{
+      'local': '本地',
+      for (final s in sources)
+        (s['id'] ?? '').toString(): (s['name'] ?? s['id'] ?? '').toString(),
+    };
+    final visibleBooks = rows(
+      'SELECT * FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) '
+      'ORDER BY title COLLATE NOCASE ASC, id ASC',
+    );
+    final result = <JsonMap>[];
+    for (final b in visibleBooks) {
+      final id = b['id'] as int;
+      if (!unlocked && isBookHidden(id)) continue;
+      final meta = bookMeta(id);
+      final chs = chapters(id);
+      final unreadCount = chs.where((c) => c['finished'] != 1).length;
+      final downloadCount = chs.where((c) => c['offline'] != null).length;
+      final cats = labels(id)
+          .where((name) => name.isNotEmpty && !hiddenCats.contains(name))
+          .toList();
+      final sourceId = (b['source'] ?? '').toString();
+      final statusRaw = meta['status'];
+      final status = statusRaw is int
+          ? _exportStatusCode(statusRaw)
+          : (statusRaw?.toString() ?? 'UNKNOWN');
+      result.add({
+        'id': id,
+        'title': (b['title'] ?? '').toString(),
+        'author': (meta['author'] as String?) ?? '',
+        'status': status,
+        'sourceName': sourceNames[sourceId] ?? sourceId,
+        'unreadCount': unreadCount,
+        'downloadCount': downloadCount,
+        'categories': cats,
+      });
+    }
+    return result;
+  }
+
+  Future<File> _writeLibraryExportFile({
+    required Uint8List bytes,
+    required String ext,
+    String? targetDir,
+    String? targetFile,
+    bool Function()? stillAuthorized,
+    bool? expectedUnlocked,
+  }) async {
+    if (stillAuthorized != null && !stillAuthorized()) {
+      throw StateError('导出已取消：隐藏分类状态已变化');
+    }
+    if (expectedUnlocked != null &&
+        expectedUnlocked &&
+        !hiddenCategoriesUnlocked) {
+      throw StateError('导出已取消：隐藏分类已重新锁定');
+    }
+    final File target;
+    if (targetFile != null && targetFile.trim().isNotEmpty) {
+      target = File(targetFile.trim());
+      await target.parent.create(recursive: true);
+    } else {
+      final outDir = Directory(targetDir ?? p.join(home.path, 'exports'))
+        ..createSync(recursive: true);
+      target = File(p.join(outDir.path, 'yomihime_library_$_now.$ext'));
+    }
     final tmp = _uniqueTempFile(target.path);
     try {
-      await tmp.writeAsBytes(bytes.takeBytes(), flush: true);
+      await tmp.writeAsBytes(bytes, flush: true);
       return await _publishExport(tmp, target);
     } catch (_) {
       try {
@@ -1583,6 +1644,114 @@ extension Catalog on Library {
       } catch (_) {}
       rethrow;
     }
+  }
+
+  /// Exports visible favorite books as CSV.
+  ///
+  /// Defaults to the classic Yomihime 8-column schema
+  /// (`id,title,author,status,sourceName,unreadCount,downloadCount,categories`)
+  /// written under `exports/` (or exact [targetFile]). Pass
+  /// `classicFormat: false` for the extended 7-column embedded sheet
+  /// (`书名,来源,网址,分类,总章数,已读章数,备注`). Hidden-category books are
+  /// strictly excluded whenever hidden categories are locked.
+  Future<File> exportLibraryCsv({
+    String? targetDir,
+    String? targetFile,
+    bool classicFormat = true,
+    bool Function()? stillAuthorized,
+  }) async {
+    final expectedUnlocked = hiddenCategoriesUnlocked;
+    final hiddenCats =
+        expectedUnlocked ? const <String>{} : _hiddenCategories();
+    final buf = StringBuffer();
+    if (classicFormat) {
+      final records = visibleLibraryExportRecords(
+        stillAuthorized: stillAuthorized,
+      );
+      buf.write(
+        'id,title,author,status,sourceName,unreadCount,downloadCount,categories\r\n',
+      );
+      for (final r in records) {
+        final cats = (r['categories'] as List<String>).join('|');
+        buf
+          ..write([
+            r['id'],
+            r['title'],
+            r['author'],
+            r['status'],
+            r['sourceName'],
+            r['unreadCount'],
+            r['downloadCount'],
+            cats,
+          ].map(_csvField).join(','))
+          ..write('\r\n');
+      }
+    } else {
+      if (stillAuthorized != null && !stillAuthorized()) {
+        throw StateError('导出已取消：隐藏分类状态已变化');
+      }
+      final visibleBooks = rows(
+        'SELECT * FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) '
+        'ORDER BY id DESC',
+      );
+      buf.write('书名,来源,网址,分类,总章数,已读章数,备注\r\n');
+      for (final b in visibleBooks) {
+        final id = b['id'] as int;
+        if (!expectedUnlocked && isBookHidden(id)) continue;
+        final chs = chapters(id);
+        final total = chs.length;
+        final read = chs.where((c) => c['finished'] == 1).length;
+        final cats = labels(id)
+            .where((name) => name.isNotEmpty && !hiddenCats.contains(name))
+            .join(' | ');
+        final note = (bookMeta(id)['note'] as String?) ?? '';
+        buf
+          ..write([
+            b['title'],
+            b['source'],
+            b['url'],
+            cats,
+            total,
+            read,
+            note,
+          ].map(_csvField).join(','))
+          ..write('\r\n');
+      }
+    }
+    final bytes = BytesBuilder(copy: false)
+      ..add(const [0xEF, 0xBB, 0xBF])
+      ..add(utf8.encode(buf.toString()));
+    return _writeLibraryExportFile(
+      bytes: bytes.takeBytes(),
+      ext: 'csv',
+      targetDir: targetDir,
+      targetFile: targetFile,
+      stillAuthorized: stillAuthorized,
+      expectedUnlocked: expectedUnlocked,
+    );
+  }
+
+  /// Exports visible favorite books as a standalone JSON array using the
+  /// original Yomihime 8-field schema (`categories` is a JSON string array).
+  /// Does not affect full-library backup snapshots (`snapshot()` / `backup()`).
+  Future<File> exportLibraryJson({
+    String? targetDir,
+    String? targetFile,
+    bool Function()? stillAuthorized,
+  }) async {
+    final expectedUnlocked = hiddenCategoriesUnlocked;
+    final records = visibleLibraryExportRecords(
+      stillAuthorized: stillAuthorized,
+    );
+    final jsonText = const JsonEncoder.withIndent('  ').convert(records);
+    return _writeLibraryExportFile(
+      bytes: Uint8List.fromList(utf8.encode(jsonText)),
+      ext: 'json',
+      targetDir: targetDir,
+      targetFile: targetFile,
+      stillAuthorized: stillAuthorized,
+      expectedUnlocked: expectedUnlocked,
+    );
   }
 
   JsonMap readingStats() {

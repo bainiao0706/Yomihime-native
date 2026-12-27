@@ -835,14 +835,32 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
             spacing: 8,
             runSpacing: 8,
             children: [
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.clearChapterImageCache,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                label: const Text('清除章节页面缓存'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.clearCoverCache,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.image_not_supported_outlined, size: 18),
+                label: const Text('清除封面与缩略图缓存'),
+              ),
               FilledButton.tonalIcon(
                 onPressed: () => invokeEmbeddedSettingsBridge(
                   context,
                   EmbeddedSettingsBridge.clearImageCache,
                   notify: _showNotice,
                 ),
-                icon: const Icon(Icons.image_not_supported_outlined, size: 18),
-                label: const Text('清除图片缓存'),
+                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                label: const Text('一键清理全部缓存'),
               ),
               OutlinedButton.icon(
                 onPressed: () => invokeEmbeddedSettingsBridge(
@@ -850,7 +868,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
                   EmbeddedSettingsBridge.cleanupUnusedJars,
                   notify: _showNotice,
                 ),
-                icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                icon: const Icon(Icons.folder_delete_outlined, size: 18),
                 label: const Text('清理未使用扩展 JAR'),
               ),
               OutlinedButton.icon(
@@ -886,7 +904,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
           contentPadding: EdgeInsets.zero,
           title: const Text('启动时清除章节缓存'),
           subtitle: Text(
-            isEmbedded ? '每次启动后清理内置书架的图片与封面缓存' : '每次启动并连接后端时自动清理已缓存的章节页面图片',
+            isEmbedded ? '每次启动后仅清理内置书架的章节页面缓存（保留封面与下载）' : '每次启动并连接后端时自动清理已缓存的章节页面图片',
           ),
           value: _service.clearChapterCacheOnStart,
           onChanged: _busy ? null : _service.setClearChapterCacheOnStart,
@@ -902,21 +920,43 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       icon: Icons.file_download_outlined,
       children: [
         Text(
-          isEmbedded
-              ? '在嵌入式模式下，请通过内置书架的「同步与备份」面板导出或迁移书架数据。'
-              : '仅导出当前可见的书架条目，会自动排除隐藏/锁定分类中的漫画。',
+          '仅导出当前可见的书架条目，会自动排除隐藏/锁定分类中的漫画。',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 10),
         if (isEmbedded)
-          FilledButton.tonalIcon(
-            onPressed: () => invokeEmbeddedSettingsBridge(
-              context,
-              EmbeddedSettingsBridge.openSyncAndBackup,
-              notify: _showNotice,
-            ),
-            icon: const Icon(Icons.file_download_outlined, size: 18),
-            label: const Text('打开同步与备份导出'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.exportLibraryCsv,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.table_chart_outlined, size: 18),
+                label: const Text('导出 CSV'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.exportLibraryJson,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.data_object_outlined, size: 18),
+                label: const Text('导出 JSON'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openSyncAndBackup,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.file_download_outlined, size: 18),
+                label: const Text('打开同步与备份'),
+              ),
+            ],
           )
         else
           Wrap(

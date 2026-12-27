@@ -1499,11 +1499,19 @@ extension _Controls on _Shelf {
                         })),
                 ListTile(
                     title: const Text('导出书架列表 (CSV)'),
-                    subtitle: Text(p.join(lib.home.path, 'exports')),
+                    subtitle: const Text('原版 8 字段，另存为 CSV，自动排除锁定隐藏分类'),
                     leading: const Icon(Icons.table_chart_outlined),
                     onTap: () => s.work(() async {
-                          final file = await lib.exportLibraryCsv();
-                          return '已导出到 ${file.path}';
+                          final exported = await _exportLibraryList('csv');
+                          return exported == null ? null : '已导出到 $exported';
+                        })),
+                ListTile(
+                    title: const Text('导出书架列表 (JSON)'),
+                    subtitle: const Text('原版 8 字段 JSON 数组，另存为 JSON，自动排除锁定隐藏分类'),
+                    leading: const Icon(Icons.data_object_outlined),
+                    onTap: () => s.work(() async {
+                          final exported = await _exportLibraryList('json');
+                          return exported == null ? null : '已导出到 $exported';
                         })),
                 ListTile(
                     title: const Text('合并内置版 JSON 备份'),

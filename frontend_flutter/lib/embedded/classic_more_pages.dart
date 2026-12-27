@@ -1803,6 +1803,8 @@ class EmbeddedSyncBackupPage extends StatefulWidget {
     this.onOpenDav,
     this.onOpenLegacyDavMigration,
     this.onOpenBackupRestore,
+    this.onExportCsv,
+    this.onExportJson,
     this.onOpenKoSync,
     this.onOpenTrackers,
     this.onOpenScheduledTasks,
@@ -1813,6 +1815,8 @@ class EmbeddedSyncBackupPage extends StatefulWidget {
   final Future<void> Function()? onOpenServicesDialog, onOpenDav;
   final Future<void> Function()? onOpenLegacyDavMigration;
   final Future<void> Function()? onOpenBackupRestore;
+  final Future<void> Function()? onExportCsv;
+  final Future<void> Function()? onExportJson;
   final Future<void> Function()? onOpenKoSync;
   final Future<void> Function()? onOpenTrackers;
   final Future<void> Function()? onOpenScheduledTasks;
@@ -1954,6 +1958,31 @@ class _EmbeddedSyncBackupPageState extends State<EmbeddedSyncBackupPage> {
                     subtitle: const Text('支持备注、7 大追踪器、分类与章节状态完整往返及冲突报告'),
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _invoke(widget.onOpenBackupRestore),
+                  ),
+      ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    leading: classicIconBadge(context, Icons.file_download_outlined),
+                    title: const Text(
+                      '导出书架列表（CSV / JSON）',
+                      style:
+                          TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: const Text('原版 8 字段，另存为，自动排除锁定隐藏分类'),
+                    trailing: Wrap(spacing: 4, children: [
+                      TextButton(
+                        onPressed: widget.onExportCsv == null
+                            ? () => _invoke(widget.onOpenBackupRestore)
+                            : () => _invoke(widget.onExportCsv),
+                        child: const Text('CSV'),
+                      ),
+                      TextButton(
+                        onPressed: widget.onExportJson == null
+                            ? () => _invoke(widget.onOpenBackupRestore)
+                            : () => _invoke(widget.onExportJson),
+                        child: const Text('JSON'),
+                      ),
+                    ]),
                   ),
                 ],
               ),

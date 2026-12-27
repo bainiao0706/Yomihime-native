@@ -28,6 +28,10 @@ class EmbeddedSettingsBridge {
   static VoidCallback? openCookieManager;
   static VoidCallback? openDataStorage;
   static VoidCallback? clearImageCache;
+  static VoidCallback? clearChapterImageCache;
+  static VoidCallback? clearCoverCache;
+  static VoidCallback? exportLibraryCsv;
+  static VoidCallback? exportLibraryJson;
   static VoidCallback? cleanupUnusedJars;
   static VoidCallback? clearAllSessions;
 }

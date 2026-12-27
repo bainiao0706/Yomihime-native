@@ -289,45 +289,129 @@ void main() {
     });
   });
 
-  group('exportLibraryCsv', () {
-    test('writes UTF-8 BOM and RFC 4180 escaped fields', () async {
+  group('exportLibraryCsv & exportLibraryJson (B07 / B06 / A05)', () {
+    test('classic 8-field CSV writes UTF-8 BOM, RFC 4180 escapes, and exports dir',
+        () async {
       lib.db.execute(
         'INSERT INTO books(source, url, title, cover, favorite) VALUES(?,?,?,?,1)',
         ['src-1', '/book/1', 'Comic, "Special"\nEdition', ''],
       );
       final bookId = lib.db.lastInsertRowId;
+      lib.db.execute(
+        'INSERT INTO book_meta(book, author, status, note) VALUES(?,?,?,?)',
+        [bookId, '作者, "A"', 2, 'Line1\r\nHe said "hi", ok'],
+      );
       lib.createCategory('Sci-Fi');
       lib.createCategory('Favorites');
       lib.assign(bookId, 'Sci-Fi', true);
       lib.assign(bookId, 'Favorites', true);
-      lib.setBookNote(bookId, 'Line1\r\nHe said "hi", ok');
       lib.db.execute(
         '''INSERT INTO chapters(book, url, name, ordinal, added, active, finished)
            VALUES(?,?,?,0,1,1,1)''',
         [bookId, '/c/1', 'Ch 1'],
       );
       lib.db.execute(
-        '''INSERT INTO chapters(book, url, name, ordinal, added, active, finished)
-           VALUES(?,?,?,1,2,1,0)''',
-        [bookId, '/c/2', 'Ch 2'],
+        '''INSERT INTO chapters(book, url, name, ordinal, added, active, finished, offline)
+           VALUES(?,?,?,1,2,1,0,?)''',
+        [bookId, '/c/2', 'Ch 2', p.join(root.path, 'offline', 'ch-2')],
       );
 
       final csv = await lib.exportLibraryCsv();
-      expect(p.dirname(csv.path), p.join(root.path, 'backups'));
+      expect(p.dirname(csv.path), p.join(root.path, 'exports'));
       expect(
-        RegExp(r'^library-list-\d+\.csv$').hasMatch(p.basename(csv.path)),
+        RegExp(r'^yomihime_library_\d+\.csv$').hasMatch(p.basename(csv.path)),
         isTrue,
       );
 
       final rawBytes = await csv.readAsBytes();
       expect(rawBytes.take(3).toList(), [0xEF, 0xBB, 0xBF]);
-
       final text = utf8.decode(rawBytes.sublist(3));
       expect(
         text,
+        'id,title,author,status,sourceName,unreadCount,downloadCount,categories\r\n'
+        '$bookId,"Comic, ""Special""\nEdition","作者, ""A""",COMPLETED,src-1,1,1,Favorites|Sci-Fi\r\n',
+      );
+
+      // Extended 7-field embedded sheet remains available via classicFormat: false.
+      final extCsv = await lib.exportLibraryCsv(classicFormat: false);
+      final extText = utf8.decode((await extCsv.readAsBytes()).sublist(3));
+      expect(
+        extText,
         '书名,来源,网址,分类,总章数,已读章数,备注\r\n'
         '"Comic, ""Special""\nEdition",src-1,/book/1,Favorites | Sci-Fi,2,1,"Line1\r\nHe said ""hi"", ok"\r\n',
       );
+    });
+
+    test('B07 excludes locked hidden-category and dual-category books from CSV/JSON while full backup stays intact',
+        () async {
+      lib.createCategory('Normal');
+      lib.createCategory('Secret');
+      lib.setCategoryMeta('Secret', isHidden: true);
+
+      lib.db.execute(
+        'INSERT INTO books(source, url, title, cover, favorite) VALUES(?,?,?,?,1)',
+        ['src-1', '/book/pub', 'Public Manga', ''],
+      );
+      final pubId = lib.db.lastInsertRowId;
+      lib.assign(pubId, 'Normal', true);
+
+      lib.db.execute(
+        'INSERT INTO books(source, url, title, cover, favorite) VALUES(?,?,?,?,1)',
+        ['src-1', '/book/hid', 'Hidden Only Manga', ''],
+      );
+      final hidId = lib.db.lastInsertRowId;
+      lib.assign(hidId, 'Secret', true);
+
+      lib.db.execute(
+        'INSERT INTO books(source, url, title, cover, favorite) VALUES(?,?,?,?,1)',
+        ['src-1', '/book/dual', 'Dual Category Manga', ''],
+      );
+      final dualId = lib.db.lastInsertRowId;
+      lib.assign(dualId, 'Normal', true);
+      lib.assign(dualId, 'Secret', true);
+
+      // Locked: ONLY Public Manga is exported in both CSV and JSON.
+      lib.setHiddenCategoriesUnlocked(false);
+      final csv = await lib.exportLibraryCsv();
+      final csvText = utf8.decode((await csv.readAsBytes()).sublist(3));
+      expect(csvText, contains('Public Manga'));
+      expect(csvText, isNot(contains('Hidden Only Manga')));
+      expect(csvText, isNot(contains('Dual Category Manga')));
+      expect(csvText, isNot(contains('Secret')));
+
+      final jsonFile = await lib.exportLibraryJson();
+      expect(p.dirname(jsonFile.path), p.join(root.path, 'exports'));
+      final records = (jsonDecode(await jsonFile.readAsString()) as List)
+          .cast<Map<String, dynamic>>();
+      expect(records.map((r) => r['title']).toList(), ['Public Manga']);
+      expect(records.single['categories'], ['Normal']);
+
+      // Full backup snapshot still preserves ALL favorite books.
+      final snapBooks = (lib.snapshot()['books'] as List).cast<Map>();
+      expect(snapBooks.map((b) => b['title']).toSet(), containsAll([
+        'Public Manga',
+        'Hidden Only Manga',
+        'Dual Category Manga',
+      ]));
+
+      // Unlocked: exports all 3 visible books.
+      lib.setHiddenCategoriesUnlocked(true);
+      final unlockedJson = await lib.exportLibraryJson();
+      final unlockedRecords =
+          (jsonDecode(await unlockedJson.readAsString()) as List)
+              .cast<Map<String, dynamic>>();
+      expect(unlockedRecords, hasLength(3));
+
+      // Relock guard: stillAuthorized returning false aborts without writing.
+      final cancelTarget = File(p.join(root.path, 'exports', 'aborted.json'));
+      await expectLater(
+        lib.exportLibraryJson(
+          targetFile: cancelTarget.path,
+          stillAuthorized: () => false,
+        ),
+        throwsStateError,
+      );
+      expect(cancelTarget.existsSync(), isFalse);
     });
   });
 }
