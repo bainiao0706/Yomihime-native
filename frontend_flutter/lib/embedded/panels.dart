@@ -238,9 +238,18 @@ class _TrackerMetaEditor extends StatefulWidget {
 class _TrackerMetaEditorState extends State<_TrackerMetaEditor> {
   late String _status;
   late bool _private;
+  late double _selectedScore;
   late final TextEditingController _scoreCtrl;
+  late final TextEditingController _progressCtrl;
   late final TextEditingController _startCtrl;
   late final TextEditingController _finishCtrl;
+
+  TrackerCapabilities get _caps => trackerCapabilities(widget.service);
+
+  String _formatProgress(double value) =>
+      (value - value.roundToDouble()).abs() < 1e-9
+          ? value.round().toString()
+          : value.toString();
 
   @override
   void initState() {
@@ -252,51 +261,126 @@ class _TrackerMetaEditorState extends State<_TrackerMetaEditor> {
     _private = widget.track['private'] == true;
     final rawScore = widget.track['score'];
     final scoreNum = rawScore is num ? rawScore.toDouble() : 0.0;
+    _selectedScore = _snapScore(scoreNum);
     final scoreText = scoreNum == 0
         ? ''
         : (scoreNum == scoreNum.truncateToDouble()
             ? scoreNum.toInt().toString()
             : scoreNum.toStringAsFixed(1));
     _scoreCtrl = TextEditingController(text: scoreText);
+    _progressCtrl = TextEditingController(
+      text: _formatProgress(
+          widget.library.serviceTrackProgress(widget.bookId, widget.service)),
+    );
     _startCtrl = TextEditingController(
         text: (widget.track['startDate'] as String?) ?? '');
     _finishCtrl = TextEditingController(
         text: (widget.track['finishDate'] as String?) ?? '');
   }
 
+  double _snapScore(double score) {
+    final opts = _caps.scoreOptions();
+    var best = opts.first.value;
+    var bestDiff = (score - best).abs();
+    for (final opt in opts) {
+      final diff = (score - opt.value).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = opt.value;
+      }
+    }
+    return best;
+  }
+
   @override
   void dispose() {
     _scoreCtrl.dispose();
+    _progressCtrl.dispose();
     _startCtrl.dispose();
     _finishCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _save() => widget.panelState.work(() async {
-        final rawScore = _scoreCtrl.text.trim();
-        double score = 0.0;
-        if (rawScore.isNotEmpty) {
-          final parsed = double.tryParse(rawScore);
-          if (parsed == null || !parsed.isFinite || parsed < 0 || parsed > 10) {
-            throw const FormatException('评分须在 0 到 10 之间');
-          }
-          score = parsed;
-        }
+  double _readScore() {
+    final caps = _caps;
+    if (!caps.supportsScore) return 0.0;
+    if (caps.scoreStep < 0.5) {
+      final rawScore = _scoreCtrl.text.trim();
+      if (rawScore.isEmpty) return 0.0;
+      final parsed = double.tryParse(rawScore);
+      if (parsed == null || !parsed.isFinite || parsed < 0 || parsed > 10) {
+        throw const FormatException('评分须在 0 到 10 之间');
+      }
+      return double.parse(parsed.toStringAsFixed(1));
+    }
+    return _selectedScore;
+  }
+
+  Future<void> _saveLocal() => widget.panelState.work(() async {
+        final caps = _caps;
         widget.library.updateServiceTrackMeta(
           widget.bookId,
           widget.service,
           status: _status,
-          score: score,
-          startDate: _startCtrl.text.trim(),
-          finishDate: _finishCtrl.text.trim(),
-          private: _private,
+          score: _readScore(),
+          startDate: caps.supportsReadingDates ? _startCtrl.text.trim() : null,
+          finishDate:
+              caps.supportsReadingDates ? _finishCtrl.text.trim() : null,
+          private: caps.supportsPrivateTracking ? _private : null,
         );
-        return '已保存 ${trackerLabel(widget.service)} 元数据';
+        return '已保存 ${caps.label} 本地元数据';
+      });
+
+  Future<void> _saveAndSyncRemote() => widget.panelState.work(() async {
+        final caps = _caps;
+        final desiredProgress =
+            parseTrackerChapterProgress(widget.service, _progressCtrl.text);
+        final currentProgress =
+            widget.library.serviceTrackProgress(widget.bookId, widget.service);
+        var allowRollback = false;
+        if (desiredProgress < currentProgress) {
+          final confirmed = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('确认回退追踪进度？'),
+              content: Text(
+                '${caps.label} 当前已同步 ${_formatProgress(currentProgress)} 章，确定要主动回退为 ${_formatProgress(desiredProgress)} 章吗？',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('确认回退'),
+                ),
+              ],
+            ),
+          );
+          if (confirmed != true) return null;
+          allowRollback = true;
+        }
+        final saved = await widget.library.editServiceTrack(
+          widget.bookId,
+          widget.service,
+          status: _status,
+          score: _readScore(),
+          startDate: caps.supportsReadingDates ? _startCtrl.text.trim() : null,
+          finishDate:
+              caps.supportsReadingDates ? _finishCtrl.text.trim() : null,
+          private: caps.supportsPrivateTracking ? _private : null,
+          progress: desiredProgress,
+          allowRollback: allowRollback,
+        );
+        return '已同步 ${caps.label} 记录（进度 ${_formatProgress(saved)} 章）';
       });
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final caps = _caps;
+    final scoreOptions = caps.scoreOptions();
     return Container(
       margin: const EdgeInsets.only(top: 6, bottom: 8),
       padding: const EdgeInsets.all(12),
@@ -337,59 +421,125 @@ class _TrackerMetaEditorState extends State<_TrackerMetaEditor> {
             ),
             const SizedBox(width: 10),
             SizedBox(
-              width: 120,
-              child: TextField(
-                controller: _scoreCtrl,
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
-                  labelText: '评分 (0-10)',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                ),
-              ),
+              width: 148,
+              child: !caps.supportsScore
+                  ? InputDecorator(
+                      decoration: InputDecoration(
+                        labelText: caps.scoreLabel,
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      child: Text(
+                        '不支持评分',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    )
+                  : caps.scoreStep < 0.5
+                      ? TextField(
+                          controller: _scoreCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true),
+                          decoration: InputDecoration(
+                            labelText: caps.scoreLabel,
+                            hintText: '留空未评分',
+                            border: const OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        )
+                      : InputDecorator(
+                          decoration: InputDecoration(
+                            labelText: caps.scoreLabel,
+                            border: const OutlineInputBorder(),
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<double>(
+                              isExpanded: true,
+                              isDense: true,
+                              value: _selectedScore,
+                              items: [
+                                for (final opt in scoreOptions)
+                                  DropdownMenuItem(
+                                    value: opt.value,
+                                    child: Text(opt.label),
+                                  ),
+                              ],
+                              onChanged: (v) {
+                                if (v != null) {
+                                  setState(() => _selectedScore = v);
+                                }
+                              },
+                            ),
+                          ),
+                        ),
             ),
           ]),
           const SizedBox(height: 10),
-          Row(children: [
-            Expanded(
-              child: TextField(
-                controller: _startCtrl,
-                decoration: const InputDecoration(
-                  labelText: '开始日期',
-                  hintText: 'YYYY-MM-DD',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+          TextField(
+            controller: _progressCtrl,
+            keyboardType: TextInputType.numberWithOptions(
+                decimal: caps.supportsDecimalChapters),
+            decoration: InputDecoration(
+              labelText:
+                  caps.supportsDecimalChapters ? '章节进度（支持小数，如 12.5）' : '章节进度（整数）',
+              border: const OutlineInputBorder(),
+              isDense: true,
+            ),
+          ),
+          if (caps.supportsReadingDates) ...[
+            const SizedBox(height: 10),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: _startCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '开始日期',
+                    hintText: 'YYYY-MM-DD',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: TextField(
-                controller: _finishCtrl,
-                decoration: const InputDecoration(
-                  labelText: '完成日期',
-                  hintText: 'YYYY-MM-DD',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: _finishCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '完成日期',
+                    hintText: 'YYYY-MM-DD',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
                 ),
               ),
-            ),
-          ]),
+            ]),
+          ],
           const SizedBox(height: 6),
           Row(children: [
             Expanded(
-              child: SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: const Text('私密记录'),
-                value: _private,
-                onChanged: (v) => setState(() => _private = v),
-              ),
+              child: caps.supportsPrivateTracking
+                  ? SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('私密记录'),
+                      value: _private,
+                      onChanged: (v) => setState(() => _private = v),
+                    )
+                  : Text(
+                      '此平台不支持私密标记',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
             ),
+            TextButton(
+              onPressed: _saveLocal,
+              child: const Text('仅保存本地'),
+            ),
+            const SizedBox(width: 6),
             FilledButton.tonal(
-              onPressed: _save,
-              child: const Text('保存元数据'),
+              onPressed: _saveAndSyncRemote,
+              child: const Text('保存并同步'),
             ),
           ]),
         ],
@@ -1755,35 +1905,34 @@ extension _Controls on _Shelf {
                   ]),
               ],
               if (section == null || section == '追踪器') ...[
-                _heading('追踪器令牌配置（共 ${kTrackerServices.length} 项）'),
+                _heading('追踪器账号配置（共 ${kTrackerServices.length} 项）'),
                 for (final svc in kTrackerServices)
-                  ListTile(
-                      title: Text('${trackerLabel(svc)} 访问令牌'),
-                      subtitle: Text((svc == 'anilist'
-                                  ? lib.option('secret.ani')
-                                  : lib.option('secret.tracker.$svc'))
-                              .isEmpty
-                          ? '未配置'
-                          : '已保存到当前 Windows 用户，留空可移除'),
+                  Builder(builder: (_) {
+                    final st = lib.trackerAccountStatus(svc);
+                    final state = st['state'] as String? ?? 'unconfigured';
+                    final user = (st['username'] as String? ?? '').trim();
+                    final err = (st['error'] as String? ?? '').trim();
+                    final statusText = switch (state) {
+                      'loggedIn' =>
+                        user.isEmpty ? '已登录' : '已登录 · $user',
+                      'unverified' => '已配置凭据（待验证）',
+                      'expired' => '令牌已过期，请重新登录',
+                      'networkError' =>
+                        err.isEmpty ? '网络错误，暂无法验证' : '网络错误 · $err',
+                      _ => '未配置',
+                    };
+                    return ListTile(
+                      title: Text(trackerLabel(svc)),
+                      subtitle: Text(statusText),
                       trailing: IconButton(
-                        tooltip: '打开 ${trackerLabel(svc)} OAuth 授权页',
+                        tooltip: '打开 ${trackerLabel(svc)} 授权页',
                         icon: const Icon(Icons.open_in_new),
-                        onPressed: () => _openExternalUrl(
-                            lib.trackerOAuthUrl(svc),
-                            state: s),
+                        onPressed: () =>
+                            _openExternalUrl(lib.trackerOAuthUrl(svc), state: s),
                       ),
-                      onTap: () => s.work(() async {
-                            final token = await prompt(
-                                '${trackerLabel(svc)} Access Token',
-                                obscure: true,
-                                help: '输入本人授权的令牌或含 access_token 的回调地址，留空可移除。');
-                            if (token != null) {
-                              lib.setSecret(
-                                  svc == 'anilist' ? 'ani' : 'tracker.$svc',
-                                  trackerTokenFromInput(token));
-                            }
-                            return null;
-                          })),
+                      onTap: () => _openTrackerAccountPanel(s, svc),
+                    );
+                  }),
               ],
               if (section == null || section == '下载与更新') ...[
                 _heading('网络与图源请求'),
@@ -2068,10 +2217,243 @@ extension _Controls on _Shelf {
         page: section != null);
   }
 
+  Future<void> _openTrackerAccountPanel(_PanelState parent, String svc) async {
+    final caps = trackerCapabilities(svc);
+    final redirectUri = Uri.parse('http://127.0.0.1:43821/oauth/$svc/callback');
+    var clientId = lib.trackerClientId(svc);
+
+    Future<String?> captureInAppOAuth(_PanelState s) async {
+      final useImplicit = caps.supportsImplicitOAuth && clientId.trim().isNotEmpty;
+      final pkce = caps.supportsPkce && !useImplicit ? generatePkcePair() : null;
+      final oauthState = generateOAuthState();
+      final authUri = lib.buildTrackerAuthorizeUri(
+        svc,
+        clientId: clientId,
+        redirectUri: redirectUri,
+        state: oauthState,
+        codeChallenge: pkce?.challenge,
+        useImplicit: useImplicit,
+      );
+      if (authUri == null) {
+        throw UnsupportedError('${caps.label} 不支持应用内 OAuth 授权');
+      }
+      if (!await isWindowsWebViewAvailable()) {
+        throw UnsupportedError('未检测到 WebView2 运行时，请改用系统浏览器或手动令牌');
+      }
+      final completer = Completer<String?>();
+      var handled = false;
+      WindowsWebViewWindow? win;
+      final timer = Timer(const Duration(minutes: 3), () {
+        if (!completer.isCompleted) completer.complete(null);
+        if (win != null) unawaited(win.closeWindow());
+      });
+      try {
+        win = await WindowsWebViewWindow.open(
+          url: authUri.toString(),
+          userDataFolder: p.join(lib.home.path, 'webview', 'tracker_$svc'),
+          title: '登录 ${caps.label}',
+          onUrlChanged: (url) {
+            if (handled || completer.isCompleted) return;
+            if (!isTrackerOAuthCallback(url, redirectUri)) return;
+            handled = true;
+            if (!completer.isCompleted) completer.complete(url);
+            if (win != null) unawaited(win.closeWindow());
+          },
+        );
+        unawaited(win.onClose.then((_) {
+          if (!completer.isCompleted) completer.complete(null);
+        }));
+        final callbackUrl = await completer.future;
+        if (callbackUrl == null) return '授权已取消或超时，账号未变更';
+        if (!mounted || (prefs.appLockEnabled && !prefs.appUnlocked)) {
+          return '应用已锁定，已放弃本次授权回调';
+        }
+        final parsed = parseOAuthCallback(
+          callbackUrl,
+          expectedRedirect: redirectUri,
+          expectedState: oauthState,
+        );
+        if (parsed.error != null) {
+          throw StateError('${caps.label} 授权被拒绝：${parsed.error}');
+        }
+        if (parsed.accessToken != null) {
+          lib.setSecret(trackerSecretKey(svc), parsed.accessToken!);
+          final status = await lib.verifyTrackerAccount(svc);
+          return status['state'] == 'loggedIn'
+              ? '${caps.label} 登录成功'
+              : '${caps.label} 已保存令牌，但验证未通过';
+        }
+        await lib.exchangeTrackerAuthCode(
+          svc,
+          code: parsed.code!,
+          clientId: clientId,
+          redirectUri: redirectUri,
+          codeVerifier: pkce?.verifier,
+        );
+        final status = await lib.verifyTrackerAccount(svc);
+        return status['state'] == 'loggedIn'
+            ? '${caps.label} 登录成功'
+            : '${caps.label} 令牌已保存（待验证）';
+      } finally {
+        timer.cancel();
+        if (win != null && !win.isClosed) {
+          await win.closeWindow();
+        }
+      }
+    }
+
+    await panel('${caps.label} 账号与授权', (s) {
+      final st = lib.trackerAccountStatus(svc);
+      final state = st['state'] as String? ?? 'unconfigured';
+      final user = (st['username'] as String? ?? '').trim();
+      final err = (st['error'] as String? ?? '').trim();
+      final statusDesc = switch (state) {
+        'loggedIn' => user.isEmpty ? '已登录' : '已登录（$user）',
+        'unverified' => '已保存凭据（未验证）',
+        'expired' => '令牌已过期',
+        'networkError' => err.isEmpty ? '网络错误' : '网络错误：$err',
+        _ => '未配置',
+      };
+      return [
+        Text('当前状态：$statusDesc'),
+        const SizedBox(height: 6),
+        Text(
+          caps.authSetupNote,
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '平台能力：${caps.scoreLabel} · ${caps.supportsDecimalChapters ? '支持小数章节' : '仅整数章节'} · ${caps.supportsReadingDates ? '支持阅读日期' : '无阅读日期'} · ${caps.supportsPrivateTracking ? '支持私密' : '无私密'} · ${caps.remoteDeletionNote}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        if (caps.supportsAuthCodeExchange || caps.supportsImplicitOAuth) ...[
+          const SizedBox(height: 10),
+          TextFormField(
+            initialValue: clientId,
+            decoration: const InputDecoration(
+              labelText: 'Client ID（自建桌面应用）',
+              helperText: '仅保存公开 Client ID，不内置任何私钥',
+            ),
+            onChanged: (v) => clientId = v.trim(),
+          ),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton.icon(
+              icon: const Icon(Icons.login),
+              label: const Text('应用内 OAuth 登录'),
+              onPressed: () => s.work(() async {
+                lib.setTrackerClientId(svc, clientId);
+                return await captureInAppOAuth(s);
+              }),
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('打开系统浏览器授权'),
+              onPressed: () => s.work(() async {
+                lib.setTrackerClientId(svc, clientId);
+                final url = clientId.isNotEmpty
+                    ? (lib
+                            .buildTrackerAuthorizeUri(
+                              svc,
+                              clientId: clientId,
+                              redirectUri: redirectUri,
+                              state: generateOAuthState(),
+                              useImplicit: caps.supportsImplicitOAuth,
+                            )
+                            ?.toString() ??
+                        lib.trackerOAuthUrl(svc))
+                    : lib.trackerOAuthUrl(svc);
+                await _openExternalUrl(url, state: s);
+                return null;
+              }),
+            ),
+          ]),
+        ],
+        if (caps.supportsPasswordLogin) ...[
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            icon: const Icon(Icons.password_outlined),
+            label: const Text('账号密码登录'),
+            onPressed: () => s.work(() async {
+              final username =
+                  await prompt('${caps.label} 用户名 / 邮箱');
+              if (username == null || username.trim().isEmpty) return null;
+              final password = await prompt(
+                '${caps.label} 密码',
+                obscure: true,
+                help: '仅用于当次换取令牌，绝不保存明文密码',
+              );
+              if (password == null || password.isEmpty) return null;
+              final loggedInUser = await lib.loginTrackerWithPassword(
+                svc,
+                username: username,
+                password: password,
+              );
+              return '${caps.label} 登录成功：$loggedInUser';
+            }),
+          ),
+        ],
+        const SizedBox(height: 10),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.key_outlined),
+          title: const Text('手动输入访问令牌 / 回调地址'),
+          subtitle: const Text('输入本人授权的 Access Token 或含 access_token 的回调 URL'),
+          onTap: () => s.work(() async {
+            final token = await prompt(
+              '${caps.label} Access Token',
+              obscure: true,
+              help: '输入访问令牌或含 access_token 的回调地址，留空可取消。',
+            );
+            if (token == null || token.trim().isEmpty) return null;
+            lib.setSecret(trackerSecretKey(svc), trackerTokenFromInput(token));
+            final verify = await lib.verifyTrackerAccount(svc);
+            return verify['state'] == 'loggedIn'
+                ? '令牌已保存并验证通过'
+                : '令牌已保存（状态：${verify['state']}）';
+          }),
+        ),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          OutlinedButton.icon(
+            icon: const Icon(Icons.verified_user_outlined),
+            label: const Text('验证账号状态'),
+            onPressed: () => s.work(() async {
+              final res = await lib.verifyTrackerAccount(svc);
+              return switch (res['state']) {
+                'loggedIn' =>
+                  '已登录${(res['username'] as String? ?? '').isEmpty ? '' : '：${res['username']}'}',
+                'expired' => '令牌已过期，请重新登录',
+                'networkError' => '网络错误：${res['error']}',
+                'unconfigured' => '未配置凭据',
+                _ => '凭据尚未完成验证',
+              };
+            }),
+          ),
+          if (state != 'unconfigured')
+            TextButton.icon(
+              icon: const Icon(Icons.logout_outlined),
+              label: const Text('退出登录'),
+              onPressed: () => s.work(() async {
+                final ok = await confirm(
+                  '退出 ${caps.label}？',
+                  '将清除本机保存的访问令牌与账号状态，但保留所有漫画追踪绑定。',
+                );
+                if (!ok) return null;
+                lib.logoutTracker(svc);
+                return '已退出 ${caps.label}（已保留作品绑定）';
+              }),
+            ),
+        ]),
+      ];
+    });
+    parent.update();
+  }
+
   Future<String?> _confirmUnbind(
       _PanelState panel, int id, String svc, JsonMap binding) async {
     final media = binding['media'] as int;
-    final key = svc == 'anilist' ? 'ani' : 'tracker.$svc';
+    final key = trackerSecretKey(svc);
+    final caps = trackerCapabilities(svc);
     final account = lib.option('secret.$key');
     final supportsDeletion =
         remoteTrackDeletionServices.contains(svc) && account.isNotEmpty;
@@ -2102,7 +2484,7 @@ extension _Controls on _Shelf {
                                 onChanged: (v) =>
                                     update(() => deleteRemote = v ?? false))
                           else
-                            const Text('仅解除本地绑定，保留远程记录。')
+                            Text('仅解除本地绑定，保留远程记录。（${caps.remoteDeletionNote}）')
                         ]),
                     actions: [
                       TextButton(
@@ -2198,15 +2580,20 @@ extension _Controls on _Shelf {
                   ]);
             }
             final bindTitle = (t['title'] as String? ?? '').trim();
-            final synced = t['synced'] ?? 0;
+            final progressValue = lib.serviceTrackProgress(id, svc);
+            final syncedText =
+                (progressValue - progressValue.roundToDouble()).abs() < 1e-9
+                    ? progressValue.round().toString()
+                    : progressValue.toString();
+            final caps = trackerCapabilities(svc);
             return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   ListTile(
                       title: Text(bindTitle.isEmpty
-                          ? '已绑定 #${t["media"]} · 已同步 $synced 章'
-                          : '已绑定 $bindTitle (#${t["media"]}) · 已同步 $synced 章'),
+                          ? '已绑定 #${t["media"]} · 已同步 $syncedText 章'
+                          : '已绑定 $bindTitle (#${t["media"]}) · 已同步 $syncedText 章'),
                       trailing: TextButton(
                           onPressed: () =>
                               s.work(() => _confirmUnbind(s, id, svc, t)),
@@ -2216,12 +2603,25 @@ extension _Controls on _Shelf {
                       icon: const Icon(Icons.cloud_upload_outlined),
                       label: const Text('上传阅读进度'),
                       onPressed: () => s.work(() async {
-                        final value = await prompt('已读至第几章',
-                            initial: '${lib.completed(id)}');
+                        final value = await prompt(
+                          caps.supportsDecimalChapters
+                              ? '已读至第几章（支持小数，如 12.5）'
+                              : '已读至第几章（仅支持整数）',
+                          initial: '${lib.completed(id)}',
+                        );
                         if (value == null) return null;
+                        final parsedProgress =
+                            parseTrackerChapterProgress(svc, value);
                         final pushed = await lib.pushServiceTrack(id, svc,
-                            progress: int.parse(value));
-                        return '${trackerLabel(svc)} 进度为 $pushed 章';
+                            progress: parsedProgress);
+                        final shown = caps.supportsDecimalChapters
+                            ? lib.serviceTrackProgress(id, svc)
+                            : pushed.toDouble();
+                        final shownText =
+                            (shown - shown.roundToDouble()).abs() < 1e-9
+                                ? shown.round().toString()
+                                : shown.toString();
+                        return '${trackerLabel(svc)} 进度为 $shownText 章';
                       }),
                     ),
                     OutlinedButton.icon(
@@ -2230,7 +2630,11 @@ extension _Controls on _Shelf {
                       onPressed: () => s.work(() async {
                         final updated = await lib.pullServiceTrack(id, svc);
                         if (updated == null) return '尚未绑定';
-                        return '已拉取 ${trackerLabel(svc)}：进度 ${updated['synced']} 章';
+                        final pVal = lib.serviceTrackProgress(id, svc);
+                        final pText = (pVal - pVal.roundToDouble()).abs() < 1e-9
+                            ? pVal.round().toString()
+                            : pVal.toString();
+                        return '已拉取 ${trackerLabel(svc)}：进度 $pText 章';
                       }),
                     ),
                     OutlinedButton.icon(
@@ -2242,7 +2646,7 @@ extension _Controls on _Shelf {
                   ]),
                   _TrackerMetaEditor(
                     key: ValueKey(
-                        '$id|$svc|${t['status']}|${(t['score'] as num?)?.toDouble() ?? 0.0}|${t['startDate']}|${t['finishDate']}|${t['private']}'),
+                        '$id|$svc|$syncedText|${t['status']}|${(t['score'] as num?)?.toDouble() ?? 0.0}|${t['startDate']}|${t['finishDate']}|${t['private']}'),
                     library: lib,
                     bookId: id,
                     service: svc,

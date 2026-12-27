@@ -14,9 +14,332 @@ const remoteTrackDeletionServices = {
   'anilist',
   'mal',
   'kitsu',
+  'mangaupdates',
   'shikimori',
   'mangabaka',
 };
+
+String trackerSecretKey(String service) =>
+    service == 'anilist' ? 'ani' : 'tracker.$service';
+
+class TrackerCapabilities {
+  const TrackerCapabilities({
+    required this.service,
+    required this.label,
+    required this.supportsScore,
+    required this.scoreMax,
+    required this.scoreStep,
+    required this.scoreLabel,
+    required this.supportsDecimalChapters,
+    required this.supportsReadingDates,
+    required this.supportsPrivateTracking,
+    required this.supportsRemoteDeletion,
+    required this.remoteDeletionNote,
+    required this.supportsPasswordLogin,
+    required this.supportsAuthCodeExchange,
+    required this.supportsImplicitOAuth,
+    required this.supportsPkce,
+    required this.authSetupNote,
+  });
+
+  final String service;
+  final String label;
+  final bool supportsScore;
+  final double scoreMax;
+  final double scoreStep;
+  final String scoreLabel;
+  final bool supportsDecimalChapters;
+  final bool supportsReadingDates;
+  final bool supportsPrivateTracking;
+  final bool supportsRemoteDeletion;
+  final String remoteDeletionNote;
+  final bool supportsPasswordLogin;
+  final bool supportsAuthCodeExchange;
+  final bool supportsImplicitOAuth;
+  final bool supportsPkce;
+  final String authSetupNote;
+
+  /// Returns selectable scores mapped to internal 0–10 storage values.
+  List<({double value, String label})> scoreOptions() {
+    if (!supportsScore) return const [(value: 0.0, label: '不支持评分')];
+    final items = <({double value, String label})>[
+      (value: 0.0, label: '未评分'),
+    ];
+    final steps = (scoreMax / scoreStep).round();
+    final factor = 10.0 / scoreMax;
+    for (var i = 1; i <= steps; i++) {
+      final display = double.parse((i * scoreStep).toStringAsFixed(2));
+      final internal = double.parse((display * factor).toStringAsFixed(2));
+      final displayText = display == display.truncateToDouble()
+          ? display.toInt().toString()
+          : display.toStringAsFixed(scoreStep < 0.5 ? 1 : 1);
+      final suffix = scoreMax == 5.0 ? ' ★' : '';
+      items.add((value: internal, label: '$displayText$suffix'));
+    }
+    return items;
+  }
+
+  String formatScore(double internalScore) {
+    if (!supportsScore) return '不支持';
+    if (!internalScore.isFinite || internalScore <= 0) return '未评分';
+    final display = internalScore * (scoreMax / 10.0);
+    if (scoreStep >= 1.0) {
+      return '${display.round().clamp(1, scoreMax.round())}';
+    }
+    if (scoreStep >= 0.5) {
+      final rounded = (display * 2).round() / 2.0;
+      final text = rounded == rounded.truncateToDouble()
+          ? rounded.toInt().toString()
+          : rounded.toStringAsFixed(1);
+      return scoreMax == 5.0 ? '$text ★' : text;
+    }
+    final rounded = (display * 10).round() / 10.0;
+    return rounded == rounded.truncateToDouble()
+        ? rounded.toInt().toString()
+        : rounded.toStringAsFixed(1);
+  }
+}
+
+TrackerCapabilities trackerCapabilities(String service) {
+  _validateTrackerService(service);
+  return switch (service) {
+    'anilist' => const TrackerCapabilities(
+        service: 'anilist',
+        label: 'AniList',
+        supportsScore: true,
+        scoreMax: 10.0,
+        scoreStep: 0.1,
+        scoreLabel: '评分 (0–10，0.1 精度)',
+        supportsDecimalChapters: false,
+        supportsReadingDates: true,
+        supportsPrivateTracking: true,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote: '支持通过 GraphQL DeleteMediaListEntry 删除远程记录',
+        supportsPasswordLogin: false,
+        supportsAuthCodeExchange: true,
+        supportsImplicitOAuth: true,
+        supportsPkce: true,
+        authSetupNote:
+            '需在 AniList Developer Settings 注册应用并填写 Client ID；无内置私钥，隐式授权或 PKCE 换码均可用。',
+      ),
+    'bangumi' => const TrackerCapabilities(
+        service: 'bangumi',
+        label: 'Bangumi',
+        supportsScore: true,
+        scoreMax: 10.0,
+        scoreStep: 1.0,
+        scoreLabel: '评分 (0–10 整数)',
+        supportsDecimalChapters: false,
+        supportsReadingDates: false,
+        supportsPrivateTracking: true,
+        supportsRemoteDeletion: false,
+        remoteDeletionNote: 'Bangumi v0 收藏接口未提供 DELETE 端点，仅支持本地解绑',
+        supportsPasswordLogin: false,
+        supportsAuthCodeExchange: true,
+        supportsImplicitOAuth: false,
+        supportsPkce: false,
+        authSetupNote:
+            '建议使用 Bangumi 个人访问令牌（Personal Access Token）。OAuth 授权码换取令牌需自备应用配置（Bangumi 通常要求 client_secret，客户端不内置私钥）。',
+      ),
+    'mal' => const TrackerCapabilities(
+        service: 'mal',
+        label: 'MyAnimeList',
+        supportsScore: true,
+        scoreMax: 10.0,
+        scoreStep: 1.0,
+        scoreLabel: '评分 (0–10 整数)',
+        supportsDecimalChapters: false,
+        supportsReadingDates: true,
+        supportsPrivateTracking: false,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote: '支持通过 DELETE /v2/manga/{id}/my_list_status 删除远程记录',
+        supportsPasswordLogin: false,
+        supportsAuthCodeExchange: true,
+        supportsImplicitOAuth: false,
+        supportsPkce: true,
+        authSetupNote:
+            '需在 MyAnimeList API Config 注册桌面客户端并填写 Client ID，使用 PKCE 授权码换取令牌，无内置私钥。',
+      ),
+    'kitsu' => const TrackerCapabilities(
+        service: 'kitsu',
+        label: 'Kitsu',
+        supportsScore: true,
+        scoreMax: 5.0,
+        scoreStep: 0.5,
+        scoreLabel: '评分 (0–5 星，0.5 步进)',
+        supportsDecimalChapters: false,
+        supportsReadingDates: true,
+        supportsPrivateTracking: true,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote:
+            '支持通过 DELETE /api/edge/library-entries/{id} 删除远程记录',
+        supportsPasswordLogin: true,
+        supportsAuthCodeExchange: false,
+        supportsImplicitOAuth: false,
+        supportsPkce: false,
+        authSetupNote:
+            'Kitsu 官方支持 OAuth password grant 账号密码登录获取令牌，不保存明文密码，仅以 DPAPI 加密存储访问令牌。',
+      ),
+    'mangaupdates' => const TrackerCapabilities(
+        service: 'mangaupdates',
+        label: 'MangaUpdates',
+        supportsScore: false,
+        scoreMax: 0.0,
+        scoreStep: 1.0,
+        scoreLabel: '列表接口不支持评分',
+        supportsDecimalChapters: false,
+        supportsReadingDates: false,
+        supportsPrivateTracking: false,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote: '支持通过 POST /v1/lists/series/delete 从远端列表移除记录',
+        supportsPasswordLogin: true,
+        supportsAuthCodeExchange: false,
+        supportsImplicitOAuth: false,
+        supportsPkce: false,
+        authSetupNote:
+            'MangaUpdates 官方支持 PUT /v1/account/login 账号密码换取 session_token，不保存明文密码。',
+      ),
+    'shikimori' => const TrackerCapabilities(
+        service: 'shikimori',
+        label: 'Shikimori',
+        supportsScore: true,
+        scoreMax: 10.0,
+        scoreStep: 1.0,
+        scoreLabel: '评分 (0–10 整数)',
+        supportsDecimalChapters: false,
+        supportsReadingDates: false,
+        supportsPrivateTracking: false,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote: '支持通过 DELETE /api/v2/user_rates/{id} 删除远程记录',
+        supportsPasswordLogin: false,
+        supportsAuthCodeExchange: true,
+        supportsImplicitOAuth: false,
+        supportsPkce: true,
+        authSetupNote:
+            '需在 Shikimori OAuth Applications 注册应用并填写 Client ID；若平台要求 client_secret，请改用已签发的访问令牌。',
+      ),
+    'mangabaka' => const TrackerCapabilities(
+        service: 'mangabaka',
+        label: 'MangaBaka',
+        supportsScore: true,
+        scoreMax: 10.0,
+        scoreStep: 0.5,
+        scoreLabel: '评分 (0–10，0.5 步进)',
+        supportsDecimalChapters: true,
+        supportsReadingDates: true,
+        supportsPrivateTracking: true,
+        supportsRemoteDeletion: true,
+        remoteDeletionNote: '支持通过 DELETE /v1/my/library/{id} 删除远程记录',
+        supportsPasswordLogin: false,
+        supportsAuthCodeExchange: true,
+        supportsImplicitOAuth: false,
+        supportsPkce: true,
+        authSetupNote:
+            '可在 MangaBaka 个人资料申请访问令牌，或填入自建应用的 Client ID 使用 PKCE 授权码换取令牌。',
+      ),
+    _ => throw ArgumentError.value(service, 'service', '不支持的追踪服务'),
+  };
+}
+
+double parseTrackerChapterProgress(String service, String raw) {
+  final caps = trackerCapabilities(service);
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    throw const FormatException('请输入章节进度');
+  }
+  final value = double.tryParse(trimmed);
+  if (value == null || !value.isFinite || value < 0) {
+    throw const FormatException('请输入大于或等于 0 的有效章节数字');
+  }
+  final isWhole = (value - value.roundToDouble()).abs() < 1e-9;
+  if (!caps.supportsDecimalChapters && !isWhole) {
+    throw FormatException('${caps.label} 仅支持整数章节进度，不支持小数（例如 $trimmed）');
+  }
+  return isWhole ? value.roundToDouble() : value;
+}
+
+String _base64UrlNoPad(List<int> bytes) =>
+    base64UrlEncode(bytes).replaceAll('=', '');
+
+String generateOAuthState() {
+  final rng = Random.secure();
+  final bytes = List<int>.generate(24, (_) => rng.nextInt(256));
+  return _base64UrlNoPad(bytes);
+}
+
+({String verifier, String challenge}) generatePkcePair() {
+  final rng = Random.secure();
+  final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+  final verifier = _base64UrlNoPad(bytes);
+  final challenge = _base64UrlNoPad(sha256.convert(ascii.encode(verifier)).bytes);
+  return (verifier: verifier, challenge: challenge);
+}
+
+bool _constantTimeEquals(String a, String b) {
+  final ab = utf8.encode(a);
+  final bb = utf8.encode(b);
+  var diff = ab.length ^ bb.length;
+  final maxLen = ab.length > bb.length ? ab.length : bb.length;
+  for (var i = 0; i < maxLen; i++) {
+    final x = i < ab.length ? ab[i] : 0;
+    final y = i < bb.length ? bb[i] : 0;
+    diff |= x ^ y;
+  }
+  return diff == 0;
+}
+
+bool isTrackerOAuthCallback(String url, Uri expectedRedirect) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || !uri.hasScheme) return false;
+  return uri.scheme == expectedRedirect.scheme &&
+      uri.host.toLowerCase() == expectedRedirect.host.toLowerCase() &&
+      uri.port == expectedRedirect.port &&
+      uri.path == expectedRedirect.path;
+}
+
+({String? accessToken, String? code, String? error}) parseOAuthCallback(
+  String rawUrl, {
+  required Uri expectedRedirect,
+  required String expectedState,
+}) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null || !isTrackerOAuthCallback(rawUrl, expectedRedirect)) {
+    throw const FormatException('回调地址与预期不符，已拒绝处理');
+  }
+  final queryParams = uri.queryParameters;
+  final fragParams = uri.fragment.isEmpty
+      ? const <String, String>{}
+      : Uri.splitQueryString(uri.fragment);
+  final state = (queryParams['state'] ?? fragParams['state'] ?? '').trim();
+  if (expectedState.isEmpty ||
+      state.isEmpty ||
+      !_constantTimeEquals(state, expectedState)) {
+    throw const FormatException('授权状态校验失败（state 不匹配），已拒绝处理');
+  }
+  final err = (queryParams['error'] ?? fragParams['error'] ?? '').trim();
+  if (err.isNotEmpty) {
+    final safeErr =
+        err.replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '').substring(
+              0,
+              err.length > 48 ? 48 : err.length,
+            );
+    return (
+      accessToken: null,
+      code: null,
+      error: safeErr.isEmpty ? 'access_denied' : safeErr,
+    );
+  }
+  final token =
+      (queryParams['access_token'] ?? fragParams['access_token'] ?? '').trim();
+  if (token.isNotEmpty) {
+    return (accessToken: token, code: null, error: null);
+  }
+  final code = (queryParams['code'] ?? fragParams['code'] ?? '').trim();
+  if (code.isNotEmpty) {
+    return (accessToken: null, code: code, error: null);
+  }
+  throw const FormatException('回调地址缺少访问令牌或授权码');
+}
 
 String trackerTokenFromInput(String input) {
   final raw = input.trim();
@@ -241,6 +564,35 @@ int? _asInt(dynamic v) {
 int? _asPositiveInt(dynamic v) {
   final n = _asInt(v);
   return (n != null && n > 0) ? n : null;
+}
+
+double? _asDouble(dynamic v) {
+  if (v is num && v.isFinite) return v.toDouble();
+  if (v is String) {
+    final parsed = double.tryParse(v.trim());
+    if (parsed != null && parsed.isFinite) return parsed;
+  }
+  return null;
+}
+
+dynamic _jsonProgressValue(String service, double value) {
+  if (!trackerCapabilities(service).supportsDecimalChapters) {
+    return value.round();
+  }
+  return (value - value.roundToDouble()).abs() < 1e-9 ? value.round() : value;
+}
+
+double _validateTrackerProgressValue(String service, num progress) {
+  final value = progress.toDouble();
+  if (!value.isFinite || value < 0) {
+    throw const FormatException('章节进度必须为大于或等于 0 的数字');
+  }
+  final isWhole = (value - value.roundToDouble()).abs() < 1e-9;
+  if (!trackerCapabilities(service).supportsDecimalChapters && !isWhole) {
+    throw FormatException(
+        '${trackerLabel(service)} 仅支持整数章节进度，不支持小数（例如 $progress）');
+  }
+  return isWhole ? value.roundToDouble() : value;
 }
 
 String _pickAniTitle(dynamic raw) {
@@ -1773,6 +2125,422 @@ extension LocalSync on Library {
         map.containsKey('private');
   }
 
+  double serviceTrackProgress(int bookId, String service) {
+    _validateTrackerService(service);
+    final binding = serviceTrack(bookId, service);
+    if (binding == null) return 0.0;
+    if (service == 'mangabaka') {
+      final raw = _readJsonOption('track.$service.$bookId');
+      final dec = _asDouble(raw['syncedProgress']);
+      if (dec != null && dec >= 0) return dec;
+    }
+    return (binding['synced'] as int).toDouble();
+  }
+
+  String trackerClientId(String service) {
+    _validateTrackerService(service);
+    return option('tracker.clientId.$service').trim();
+  }
+
+  void setTrackerClientId(String service, String clientId) {
+    _validateTrackerService(service);
+    setOption('tracker.clientId.$service', clientId.trim());
+    _changed();
+  }
+
+  JsonMap trackerAccountStatus(String service) {
+    _validateTrackerService(service);
+    if (secret(trackerSecretKey(service)).isEmpty) {
+      return {
+        'state': 'unconfigured',
+        'username': '',
+        'checkedAt': '',
+        'error': '',
+      };
+    }
+    final meta = _readJsonOption('tracker.account.$service');
+    final state = meta['state'] is String ? meta['state'] as String : '';
+    const allowed = {'unverified', 'loggedIn', 'expired', 'networkError'};
+    return {
+      'state': allowed.contains(state) ? state : 'unverified',
+      'username': meta['username'] is String ? meta['username'] as String : '',
+      'checkedAt':
+          meta['checkedAt'] is String ? meta['checkedAt'] as String : '',
+      'error': meta['error'] is String ? meta['error'] as String : '',
+    };
+  }
+
+  void _setTrackerAccountState(
+    String service,
+    String state, {
+    String username = '',
+    String error = '',
+  }) {
+    setOption(
+      'tracker.account.$service',
+      jsonEncode({
+        'state': state,
+        'username': username.trim(),
+        'checkedAt': DateTime.now().toUtc().toIso8601String(),
+        'error': error.trim(),
+      }),
+    );
+  }
+
+  Uri? buildTrackerAuthorizeUri(
+    String service, {
+    required String clientId,
+    required Uri redirectUri,
+    required String state,
+    String? codeChallenge,
+    bool useImplicit = false,
+  }) {
+    _validateTrackerService(service);
+    final cid = clientId.trim();
+    if (cid.isEmpty) {
+      throw const FormatException('请先填写 Client ID');
+    }
+    final caps = trackerCapabilities(service);
+    final redirect = redirectUri.toString();
+    switch (service) {
+      case 'anilist':
+        if (useImplicit) {
+          return Uri.https('anilist.co', '/api/v2/oauth/authorize', {
+            'client_id': cid,
+            'response_type': 'token',
+            'state': state,
+          });
+        }
+        return Uri.https('anilist.co', '/api/v2/oauth/authorize', {
+          'client_id': cid,
+          'response_type': 'code',
+          'redirect_uri': redirect,
+          'state': state,
+          if (codeChallenge != null && caps.supportsPkce) ...{
+            'code_challenge': codeChallenge,
+            'code_challenge_method': 'S256',
+          },
+        });
+      case 'mal':
+        return Uri.https('myanimelist.net', '/v1/oauth2/authorize', {
+          'client_id': cid,
+          'response_type': 'code',
+          'redirect_uri': redirect,
+          'state': state,
+          if (codeChallenge != null) ...{
+            'code_challenge': codeChallenge,
+            'code_challenge_method': 'plain',
+          },
+        });
+      case 'bangumi':
+        return Uri.https('bgm.tv', '/oauth/authorize', {
+          'client_id': cid,
+          'response_type': 'code',
+          'redirect_uri': redirect,
+          'state': state,
+        });
+      case 'shikimori':
+        return Uri.https('shikimori.one', '/oauth/authorize', {
+          'client_id': cid,
+          'response_type': 'code',
+          'redirect_uri': redirect,
+          'state': state,
+          'scope': 'user_rates',
+          if (codeChallenge != null && caps.supportsPkce) ...{
+            'code_challenge': codeChallenge,
+            'code_challenge_method': 'S256',
+          },
+        });
+      case 'mangabaka':
+        return Uri.https('mangabaka.org', '/oauth/authorize', {
+          'client_id': cid,
+          'response_type': 'code',
+          'redirect_uri': redirect,
+          'state': state,
+          if (codeChallenge != null && caps.supportsPkce) ...{
+            'code_challenge': codeChallenge,
+            'code_challenge_method': 'S256',
+          },
+        });
+      default:
+        return null;
+    }
+  }
+
+  Future<String> exchangeTrackerAuthCode(
+    String service, {
+    required String code,
+    required String clientId,
+    required Uri redirectUri,
+    String? codeVerifier,
+  }) async {
+    final caps = trackerCapabilities(service);
+    if (!caps.supportsAuthCodeExchange) {
+      throw UnsupportedError('${caps.label} 不支持授权码换取令牌');
+    }
+    final cleanCode = code.trim();
+    final cleanClient = clientId.trim();
+    if (cleanCode.isEmpty || cleanClient.isEmpty) {
+      throw const FormatException('授权码和 Client ID 不能为空');
+    }
+    final Uri tokenUri = switch (service) {
+      'anilist' => Uri.https('anilist.co', '/api/v2/oauth/token'),
+      'bangumi' => Uri.https('bgm.tv', '/oauth/access_token'),
+      'mal' => Uri.https('myanimelist.net', '/v1/oauth2/token'),
+      'shikimori' => Uri.https('shikimori.one', '/oauth/token'),
+      'mangabaka' => Uri.https('mangabaka.org', '/api/oauth/token'),
+      _ => throw UnsupportedError('${caps.label} 不支持授权码换取令牌'),
+    };
+    final params = <String, String>{
+      'grant_type': 'authorization_code',
+      'client_id': cleanClient,
+      'code': cleanCode,
+      'redirect_uri': redirectUri.toString(),
+      if (codeVerifier != null && codeVerifier.trim().isNotEmpty)
+        'code_verifier': codeVerifier.trim(),
+    };
+    final useJson = service == 'anilist' || service == 'bangumi';
+    final Reply r;
+    try {
+      r = await exchange(
+        tokenUri,
+        method: 'POST',
+        headers: {
+          'Content-Type': useJson
+              ? 'application/json'
+              : 'application/x-www-form-urlencoded',
+          'Accept': 'application/json',
+          'User-Agent': 'Yomihime',
+        },
+        body: utf8.encode(
+            useJson ? jsonEncode(params) : Uri(queryParameters: params).query),
+      );
+    } on TimeoutException {
+      throw StateError('${caps.label} 令牌交换超时，请重试');
+    }
+    if (r.status == 400 || r.status == 401) {
+      throw StateError('${caps.label} 授权码无效、已过期或被拒绝（HTTP ${r.status}）');
+    }
+    if (r.status == 403) {
+      throw StateError('${caps.label} 拒绝了令牌交换请求（HTTP 403）');
+    }
+    if (r.status < 200 || r.status >= 300) {
+      throw StateError('${caps.label} 令牌交换失败（HTTP ${r.status}）');
+    }
+    final data = _decodeTrackerJson(r, service);
+    final token =
+        data is Map && data['access_token'] is String
+            ? (data['access_token'] as String).trim()
+            : '';
+    if (token.isEmpty) {
+      throw StateError('${caps.label} 响应中缺少访问令牌');
+    }
+    setSecret(trackerSecretKey(service), token);
+    _setTrackerAccountState(service, 'unverified');
+    _changed();
+    return token;
+  }
+
+  Future<String> loginTrackerWithPassword(
+    String service, {
+    required String username,
+    required String password,
+  }) async {
+    final caps = trackerCapabilities(service);
+    if (!caps.supportsPasswordLogin) {
+      throw UnsupportedError('${caps.label} 不支持账号密码登录，请使用令牌或 OAuth 授权');
+    }
+    final user = username.trim();
+    if (user.isEmpty || password.isEmpty) {
+      throw const FormatException('请输入用户名和密码');
+    }
+    final Reply r;
+    switch (service) {
+      case 'kitsu':
+        try {
+          r = await exchange(
+            Uri.https('kitsu.io', '/api/oauth/token'),
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'Accept': 'application/json',
+              'User-Agent': 'Yomihime',
+            },
+            body: utf8.encode(Uri(queryParameters: {
+              'grant_type': 'password',
+              'username': user,
+              'password': password,
+            }).query),
+          );
+        } on TimeoutException {
+          throw StateError('Kitsu 登录请求超时，请重试');
+        }
+        if (r.status == 400 || r.status == 401 || r.status == 403) {
+          throw StateError('Kitsu 用户名或密码无效（HTTP ${r.status}）');
+        }
+        if (r.status < 200 || r.status >= 300) {
+          throw StateError('Kitsu 登录失败（HTTP ${r.status}）');
+        }
+        final data = _decodeTrackerJson(r, service);
+        final token = data is Map && data['access_token'] is String
+            ? (data['access_token'] as String).trim()
+            : '';
+        if (token.isEmpty) {
+          throw StateError('Kitsu 响应中缺少访问令牌');
+        }
+        setSecret(trackerSecretKey(service), token);
+        _setTrackerAccountState(service, 'loggedIn', username: user);
+        _changed();
+        return user;
+      case 'mangaupdates':
+        try {
+          r = await exchange(
+            Uri.https('api.mangaupdates.com', '/v1/account/login'),
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'User-Agent': 'Yomihime',
+            },
+            body: utf8.encode(jsonEncode({
+              'username': user,
+              'password': password,
+            })),
+          );
+        } on TimeoutException {
+          throw StateError('MangaUpdates 登录请求超时，请重试');
+        }
+        if (r.status == 400 || r.status == 401 || r.status == 403) {
+          throw StateError('MangaUpdates 用户名或密码无效（HTTP ${r.status}）');
+        }
+        if (r.status < 200 || r.status >= 300) {
+          throw StateError('MangaUpdates 登录失败（HTTP ${r.status}）');
+        }
+        final data = _decodeTrackerJson(r, service);
+        final ctx = data is Map && data['context'] is Map
+            ? data['context'] as Map
+            : null;
+        final token = ctx != null && ctx['session_token'] is String
+            ? (ctx['session_token'] as String).trim()
+            : '';
+        if (token.isEmpty) {
+          throw StateError('MangaUpdates 响应中缺少会话令牌');
+        }
+        final displayUser = ctx != null &&
+                ctx['username'] is String &&
+                (ctx['username'] as String).trim().isNotEmpty
+            ? (ctx['username'] as String).trim()
+            : user;
+        setSecret(trackerSecretKey(service), token);
+        _setTrackerAccountState(service, 'loggedIn', username: displayUser);
+        _changed();
+        return displayUser;
+      default:
+        throw UnsupportedError('${caps.label} 不支持账号密码登录');
+    }
+  }
+
+  Future<JsonMap> verifyTrackerAccount(String service) async {
+    _validateTrackerService(service);
+    final label = trackerLabel(service);
+    final token = secret(trackerSecretKey(service));
+    if (token.isEmpty) {
+      db.execute(
+          'DELETE FROM options WHERE key=?', ['tracker.account.$service']);
+      _changed();
+      return trackerAccountStatus(service);
+    }
+    try {
+      String username = '';
+      if (service == 'anilist') {
+        final data = await _ani('query { Viewer { name } }', const {});
+        final viewer = data['Viewer'];
+        username = viewer is Map && viewer['name'] is String
+            ? (viewer['name'] as String).trim()
+            : '';
+      } else {
+        final Uri uri = switch (service) {
+          'bangumi' => Uri.https('api.bgm.tv', '/v0/me'),
+          'mal' => Uri.https('api.myanimelist.net', '/v2/users/@me'),
+          'kitsu' => Uri.https(
+              'kitsu.io', '/api/edge/users', {'filter[self]': 'true'}),
+          'mangaupdates' =>
+            Uri.https('api.mangaupdates.com', '/v1/account/profile'),
+          'shikimori' => Uri.https('shikimori.one', '/api/users/whoami'),
+          'mangabaka' => Uri.https('api.mangabaka.org', '/v1/my/profile'),
+          _ => throw ArgumentError.value(service, 'service', '不支持的追踪服务'),
+        };
+        final res = await _trackerSend(
+          service,
+          uri,
+          headers: {
+            'Authorization': 'Bearer $token',
+            'User-Agent': 'Yomihime',
+            'Accept': service == 'kitsu'
+                ? 'application/vnd.api+json'
+                : 'application/json',
+          },
+          allow404: service == 'mangabaka',
+        );
+        if (service == 'mangabaka' && res.status == 404) {
+          _setTrackerAccountState(service, 'unverified',
+              error: '平台未返回账户资料接口');
+          _changed();
+          return trackerAccountStatus(service);
+        }
+        final data = _decodeTrackerJson(res, service);
+        if (service == 'kitsu') {
+          final list = data is Map ? data['data'] : null;
+          if (list is List && list.isNotEmpty && list.first is Map) {
+            final attrs = (list.first as Map)['attributes'];
+            if (attrs is Map && attrs['name'] is String) {
+              username = (attrs['name'] as String).trim();
+            }
+          }
+        } else if (data is Map) {
+          final root = data['data'] is Map ? data['data'] as Map : data;
+          for (final key in const ['username', 'nickname', 'name']) {
+            final val = root[key];
+            if (val is String && val.trim().isNotEmpty) {
+              username = val.trim();
+              break;
+            }
+          }
+        }
+      }
+      _setTrackerAccountState(service, 'loggedIn', username: username);
+    } on SocketException {
+      _setTrackerAccountState(service, 'networkError',
+          error: '$label 网络连接失败');
+    } on TimeoutException {
+      _setTrackerAccountState(service, 'networkError',
+          error: '$label 验证请求超时');
+    } on StateError catch (e) {
+      final msg = e.message;
+      if (msg.contains('401') || msg.contains('过期') || msg.contains('无效')) {
+        _setTrackerAccountState(service, 'expired', error: '$label 令牌已失效或过期');
+      } else {
+        _setTrackerAccountState(service, 'networkError', error: msg);
+      }
+    } catch (_) {
+      _setTrackerAccountState(service, 'networkError',
+          error: '$label 验证失败，请检查网络后重试');
+    }
+    _changed();
+    return trackerAccountStatus(service);
+  }
+
+  /// Clears stored token and cached account status while preserving all book bindings.
+  void logoutTracker(String service) {
+    _validateTrackerService(service);
+    _transaction(() {
+      setSecret(trackerSecretKey(service), '');
+      db.execute(
+          'DELETE FROM options WHERE key=?', ['tracker.account.$service']);
+    });
+    _changed();
+  }
+
   JsonMap? serviceTrack(int bookId, String service) {
     _validateTrackerService(service);
     if (service == 'anilist') {
@@ -1943,6 +2711,26 @@ extension LocalSync on Library {
               }));
               final entry = singleId(entries);
               url = Uri.https('shikimori.one', '/api/v2/user_rates/$entry');
+            case 'mangaupdates':
+              checkBinding();
+              final muRes = await _trackerSend(
+                service,
+                Uri.https('api.mangaupdates.com', '/v1/lists/series/delete'),
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/json',
+                },
+                body: utf8.encode(jsonEncode([expectedMedia])),
+              );
+              if (muRes.status != 200 && muRes.status != 204) {
+                throw StateError('平台尚未确认删除');
+              }
+              if (serviceTrack(bookId, service)?['media'] == expectedMedia &&
+                  secret(secretKey) == token) {
+                unbindServiceTrack(bookId, service);
+              }
+              return;
             default:
               throw UnsupportedError('该平台仅支持本地解绑');
           }
@@ -2026,7 +2814,7 @@ extension LocalSync on Library {
         final binding = serviceTrack(bookId, service);
         if (binding == null) return null;
         final mediaId = binding['media'] as int;
-        int? remoteProgress;
+        double? remoteProgress;
         String? remoteStatus;
         double? remoteScore;
         String? remoteStartDate;
@@ -2047,7 +2835,7 @@ extension LocalSync on Library {
           if (t.isNotEmpty) remoteTitle = t;
           final entry = mediaNode['mediaListEntry'];
           if (entry is Map) {
-            remoteProgress = _asInt(entry['progress']);
+            remoteProgress = _asInt(entry['progress'])?.toDouble();
             remoteStatus = _fromAniListStatus(entry['status']);
             if (entry['score'] != null) remoteScore = _asScore(entry['score']);
             if (entry['private'] is bool) {
@@ -2078,7 +2866,7 @@ extension LocalSync on Library {
               if (getRes.status == 200) {
                 final data = _decodeTrackerJson(getRes, service);
                 if (data is Map) {
-                  remoteProgress = _asInt(data['ep_status']);
+                  remoteProgress = _asInt(data['ep_status'])?.toDouble();
                   remoteStatus = _fromBangumiType(data['type']);
                   if (data['rate'] != null) remoteScore = _asScore(data['rate']);
                   if (data['private'] is bool) {
@@ -2100,7 +2888,7 @@ extension LocalSync on Library {
               }
               final st = data['my_list_status'];
               if (st is Map) {
-                remoteProgress = _asInt(st['num_chapters_read']);
+                remoteProgress = _asInt(st['num_chapters_read'])?.toDouble();
                 remoteStatus = _fromMalStatus(st['status']);
                 if (st['score'] != null) remoteScore = _asScore(st['score']);
                 final sd = _normalizeDate(st['start_date']);
@@ -2145,7 +2933,7 @@ extension LocalSync on Library {
                   entryList.first is Map) {
                 final attrs = (entryList.first as Map)['attributes'];
                 if (attrs is Map) {
-                  remoteProgress = _asInt(attrs['progress']);
+                  remoteProgress = _asInt(attrs['progress'])?.toDouble();
                   remoteStatus = _fromKitsuStatus(attrs['status']);
                   final r20 = _asInt(attrs['ratingTwenty']);
                   if (r20 != null && r20 > 0) remoteScore = r20 / 2.0;
@@ -2173,7 +2961,8 @@ extension LocalSync on Library {
                 if (data is Map) {
                   remoteStatus = _fromMangaUpdatesListId(data['list_id']);
                   if (data['status'] is Map) {
-                    remoteProgress = _asInt((data['status'] as Map)['chapter']);
+                    remoteProgress =
+                        _asInt((data['status'] as Map)['chapter'])?.toDouble();
                   }
                 }
               }
@@ -2206,7 +2995,7 @@ extension LocalSync on Library {
                   rateData.isNotEmpty &&
                   rateData.first is Map) {
                 final first = rateData.first as Map;
-                remoteProgress = _asInt(first['chapters']);
+                remoteProgress = _asInt(first['chapters'])?.toDouble();
                 remoteStatus = _fromShikimoriStatus(first['status']);
                 if (first['score'] != null) {
                   remoteScore = _asScore(first['score']);
@@ -2242,7 +3031,7 @@ extension LocalSync on Library {
                       : (root['library_entry'] is Map)
                           ? root['library_entry'] as Map
                           : root;
-                  remoteProgress = _asInt(entry['progress_chapter'] ??
+                  remoteProgress = _asDouble(entry['progress_chapter'] ??
                       entry['chapters_read'] ??
                       entry['progress']);
                   remoteStatus =
@@ -2271,10 +3060,12 @@ extension LocalSync on Library {
           throw StateError('追踪绑定已变更');
         }
         final latestSynced = latest['synced'] as int;
-        final mergedSynced = (remoteProgress != null &&
-                remoteProgress > latestSynced)
+        final latestProgress = serviceTrackProgress(bookId, service);
+        final mergedProgress = (remoteProgress != null &&
+                remoteProgress > latestProgress)
             ? remoteProgress
-            : latestSynced;
+            : latestProgress;
+        final mergedSynced = mergedProgress.floor();
         final mergedTitle = (remoteTitle != null &&
                 remoteTitle.isNotEmpty &&
                 (latest['title'] as String).isEmpty)
@@ -2289,7 +3080,7 @@ extension LocalSync on Library {
 
         if (service == 'anilist') {
           db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
-              [mergedSynced, bookId, mediaId]);
+              [mergedSynced > latestSynced ? mergedSynced : latestSynced, bookId, mediaId]);
           if (persistMeta) {
             setOption(
               'track.anilist.meta.$bookId',
@@ -2310,7 +3101,8 @@ extension LocalSync on Library {
         } else {
           final payload = <String, dynamic>{
             'media': mediaId,
-            'synced': mergedSynced,
+            'synced': mergedSynced > latestSynced ? mergedSynced : latestSynced,
+            if (service == 'mangabaka') 'syncedProgress': mergedProgress,
             'title': mergedTitle,
           };
           if (persistMeta) {
@@ -2328,18 +3120,516 @@ extension LocalSync on Library {
         return serviceTrack(bookId, service);
       });
 
+  /// Explicit user-initiated edit on a remote tracker record.
+  /// Allows updating metadata independently and supports decimal chapters on
+  /// capable platforms (MangaBaka). Progress rollback requires [allowRollback].
+  Future<double> editServiceTrack(
+    int bookId,
+    String service, {
+    String? status,
+    double? score,
+    String? startDate,
+    String? finishDate,
+    bool? private,
+    num? progress,
+    bool allowRollback = false,
+  }) =>
+      _syncLock.synchronized(() async {
+        final caps = trackerCapabilities(service);
+        final binding = serviceTrack(bookId, service);
+        if (binding == null) throw StateError('尚未绑定');
+        final mediaId = binding['media'] as int;
+        final desiredProgress = progress != null
+            ? _validateTrackerProgressValue(service, progress)
+            : null;
+        if (status != null && !_trackerStatuses.contains(status)) {
+          throw ArgumentError.value(status, 'status', '不支持的追踪状态');
+        }
+        if (score != null && (!score.isFinite || score < 0 || score > 10)) {
+          throw ArgumentError.value(score, 'score', '评分须在 0 到 10 之间');
+        }
+        final nextStart = caps.supportsReadingDates ? startDate?.trim() : null;
+        if (nextStart != null &&
+            nextStart.isNotEmpty &&
+            !_isoDatePattern.hasMatch(nextStart)) {
+          throw const FormatException('开始日期格式必须为 YYYY-MM-DD');
+        }
+        final nextFinish = caps.supportsReadingDates ? finishDate?.trim() : null;
+        if (nextFinish != null &&
+            nextFinish.isNotEmpty &&
+            !_isoDatePattern.hasMatch(nextFinish)) {
+          throw const FormatException('完成日期格式必须为 YYYY-MM-DD');
+        }
+        final token = secret(trackerSecretKey(service));
+        if (token.isEmpty) {
+          throw StateError('请先配置 ${caps.label} 访问令牌');
+        }
+        final resolvedStatus = status ?? binding['status'] as String;
+        final resolvedScore =
+            caps.supportsScore ? (score ?? binding['score'] as double) : 0.0;
+        final resolvedStart = caps.supportsReadingDates
+            ? (nextStart ?? binding['startDate'] as String)
+            : '';
+        final resolvedFinish = caps.supportsReadingDates
+            ? (nextFinish ?? binding['finishDate'] as String)
+            : '';
+        final resolvedPrivate = caps.supportsPrivateTracking
+            ? (private ?? binding['private'] as bool)
+            : false;
+
+        double actualProgress = serviceTrackProgress(bookId, service);
+
+        void checkRollback(double remoteCurrent) {
+          if (desiredProgress != null &&
+              desiredProgress < remoteCurrent &&
+              !allowRollback) {
+            throw StateError(
+                '${caps.label} 当前远端进度为 $remoteCurrent 章，回退至 $desiredProgress 章需明确确认');
+          }
+        }
+
+        void checkBinding() {
+          if (serviceTrack(bookId, service)?['media'] != mediaId ||
+              secret(trackerSecretKey(service)) != token) {
+            throw StateError('账号或绑定已变更，请重试');
+          }
+        }
+
+        switch (service) {
+          case 'anilist':
+            final existing = await _ani(
+              r'query ($id:Int){Media(id:$id,type:MANGA){mediaListEntry{progress}}}',
+              {'id': mediaId},
+            );
+            final entry = existing['Media']?['mediaListEntry'];
+            final remoteCurrent =
+                (entry is Map ? (_asDouble(entry['progress']) ?? 0.0) : 0.0);
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            final vars = <String, dynamic>{
+              'id': mediaId,
+              'p': target,
+              'status': _toAniListStatus(resolvedStatus),
+              'score': resolvedScore,
+              'private': resolvedPrivate,
+            };
+            final startFuzzy = _parseFuzzyDate(resolvedStart);
+            final finishFuzzy = _parseFuzzyDate(resolvedFinish);
+            if (startFuzzy != null) vars['startedAt'] = startFuzzy;
+            if (finishFuzzy != null) vars['completedAt'] = finishFuzzy;
+            final mutation = StringBuffer(
+                r'mutation ($id:Int,$p:Int,$status:MediaListStatus,$score:Float,$private:Boolean');
+            if (startFuzzy != null) mutation.write(r',$startedAt:FuzzyDateInput');
+            if (finishFuzzy != null) {
+              mutation.write(r',$completedAt:FuzzyDateInput');
+            }
+            mutation.write(
+                r'){SaveMediaListEntry(mediaId:$id,progress:$p,status:$status,score:$score,private:$private');
+            if (startFuzzy != null) mutation.write(r',startedAt:$startedAt');
+            if (finishFuzzy != null) {
+              mutation.write(r',completedAt:$completedAt');
+            }
+            mutation.write('){progress}}');
+            final result = await _ani(mutation.toString(), vars);
+            final saved = _asDouble(result['SaveMediaListEntry']?['progress']);
+            actualProgress = saved ?? target.toDouble();
+          case 'bangumi':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'User-Agent': 'Yomihime',
+              'Content-Type': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.bgm.tv', '/v0/users/-/collections/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            var exists = false;
+            var remoteCurrent = 0.0;
+            if (getRes.status == 200) {
+              exists = true;
+              final data = _decodeTrackerJson(getRes, service);
+              if (data is Map) {
+                remoteCurrent = _asDouble(data['ep_status']) ?? 0.0;
+              }
+            }
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            final bodyMap = <String, dynamic>{
+              'type': _toBangumiType(resolvedStatus),
+              'ep_status': target,
+              'private': resolvedPrivate,
+              'rate': resolvedScore.round().clamp(0, 10),
+            };
+            final writeRes = await _trackerSend(
+              service,
+              Uri.https('api.bgm.tv', '/v0/users/-/collections/$mediaId'),
+              method: exists ? 'PATCH' : 'POST',
+              headers: headers,
+              body: utf8.encode(jsonEncode(bodyMap)),
+            );
+            if (writeRes.bytes.isNotEmpty) {
+              final saved = _decodeTrackerJson(writeRes, service);
+              actualProgress =
+                  (saved is Map ? _asDouble(saved['ep_status']) : null) ??
+                      target.toDouble();
+            } else {
+              actualProgress = target.toDouble();
+            }
+          case 'mal':
+            final authHeaders = {'Authorization': 'Bearer $token'};
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.myanimelist.net', '/v2/manga/$mediaId',
+                  {'fields': 'my_list_status'}),
+              headers: authHeaders,
+            );
+            final data = _decodeTrackerJson(getRes, service);
+            final st = data is Map ? data['my_list_status'] : null;
+            final remoteCurrent = st is Map
+                ? (_asDouble(st['num_chapters_read']) ?? 0.0)
+                : 0.0;
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            final params = <String, String>{
+              'num_chapters_read': '$target',
+              'status': resolvedStatus,
+              'score': '${resolvedScore.round().clamp(0, 10)}',
+              if (resolvedStart.isNotEmpty) 'start_date': resolvedStart,
+              if (resolvedFinish.isNotEmpty) 'finish_date': resolvedFinish,
+            };
+            final writeRes = await _trackerSend(
+              service,
+              Uri.https(
+                  'api.myanimelist.net', '/v2/manga/$mediaId/my_list_status'),
+              method: 'PATCH',
+              headers: {
+                ...authHeaders,
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
+              body: utf8.encode(Uri(queryParameters: params).query),
+            );
+            final saved = _decodeTrackerJson(writeRes, service);
+            actualProgress =
+                (saved is Map ? _asDouble(saved['num_chapters_read']) : null) ??
+                    target.toDouble();
+          case 'kitsu':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/vnd.api+json',
+              'Content-Type': 'application/vnd.api+json',
+            };
+            final meRes = await _trackerSend(
+              service,
+              Uri.https('kitsu.io', '/api/edge/users',
+                  {'filter[self]': 'true'}),
+              headers: headers,
+            );
+            final meData = _decodeTrackerJson(meRes, service);
+            final meList = meData is Map ? meData['data'] : null;
+            if (meList is! List || meList.isEmpty || meList.first is! Map) {
+              throw StateError('Kitsu 无法识别当前账号');
+            }
+            final userId = '${(meList.first as Map)['id'] ?? ''}'.trim();
+            final entryRes = await _trackerSend(
+              service,
+              Uri.https('kitsu.io', '/api/edge/library-entries', {
+                'filter[userId]': userId,
+                'filter[mangaId]': '$mediaId',
+              }),
+              headers: headers,
+            );
+            final entryData = _decodeTrackerJson(entryRes, service);
+            final entryList = entryData is Map ? entryData['data'] : null;
+            String? entryId;
+            var remoteCurrent = 0.0;
+            if (entryList is List &&
+                entryList.isNotEmpty &&
+                entryList.first is Map) {
+              final first = entryList.first as Map;
+              entryId = '${first['id'] ?? ''}'.trim();
+              final attrs = first['attributes'];
+              if (attrs is Map) {
+                remoteCurrent = _asDouble(attrs['progress']) ?? 0.0;
+              }
+            }
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            final attrs = <String, dynamic>{
+              'progress': target,
+              'status': _toKitsuStatus(resolvedStatus),
+              'ratingTwenty': resolvedScore <= 0
+                  ? null
+                  : (resolvedScore * 2).round().clamp(2, 20),
+              'private': resolvedPrivate,
+              if (resolvedStart.isNotEmpty) 'startedAt': resolvedStart,
+              if (resolvedFinish.isNotEmpty) 'finishedAt': resolvedFinish,
+            };
+            final writeRes = await _trackerSend(
+              service,
+              entryId != null && entryId.isNotEmpty
+                  ? Uri.https(
+                      'kitsu.io', '/api/edge/library-entries/$entryId')
+                  : Uri.https('kitsu.io', '/api/edge/library-entries'),
+              method: entryId != null && entryId.isNotEmpty ? 'PATCH' : 'POST',
+              headers: headers,
+              body: utf8.encode(jsonEncode(entryId != null && entryId.isNotEmpty
+                  ? {
+                      'data': {
+                        'id': entryId,
+                        'type': 'libraryEntries',
+                        'attributes': attrs,
+                      }
+                    }
+                  : {
+                      'data': {
+                        'type': 'libraryEntries',
+                        'attributes': attrs,
+                        'relationships': {
+                          'manga': {
+                            'data': {'type': 'manga', 'id': '$mediaId'}
+                          },
+                          'user': {
+                            'data': {'type': 'users', 'id': userId}
+                          },
+                        },
+                      }
+                    })),
+            );
+            final saved = _decodeTrackerJson(writeRes, service);
+            final savedAttrs = saved is Map &&
+                    saved['data'] is Map &&
+                    (saved['data'] as Map)['attributes'] is Map
+                ? (saved['data'] as Map)['attributes'] as Map
+                : null;
+            actualProgress =
+                (savedAttrs != null ? _asDouble(savedAttrs['progress']) : null) ??
+                    target.toDouble();
+          case 'mangaupdates':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.mangaupdates.com', '/v1/lists/series/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            var exists = false;
+            var remoteCurrent = 0.0;
+            if (getRes.status == 200) {
+              exists = true;
+              final data = _decodeTrackerJson(getRes, service);
+              if (data is Map && data['status'] is Map) {
+                remoteCurrent =
+                    _asDouble((data['status'] as Map)['chapter']) ?? 0.0;
+              }
+            }
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            await _trackerSend(
+              service,
+              Uri.parse(exists
+                  ? 'https://api.mangaupdates.com/v1/lists/series/update'
+                  : 'https://api.mangaupdates.com/v1/lists/series'),
+              method: 'POST',
+              headers: headers,
+              body: utf8.encode(jsonEncode([
+                {
+                  'series': {'id': mediaId},
+                  'list_id': _toMangaUpdatesListId(resolvedStatus),
+                  'status': {'chapter': target},
+                }
+              ])),
+            );
+            actualProgress = target.toDouble();
+          case 'shikimori':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'User-Agent': 'Yomihime',
+              'Content-Type': 'application/json',
+            };
+            final meRes = await _trackerSend(
+              service,
+              Uri.https('shikimori.one', '/api/users/whoami'),
+              headers: headers,
+            );
+            final meData = _decodeTrackerJson(meRes, service);
+            final userId = meData is Map ? _asPositiveInt(meData['id']) : null;
+            if (userId == null) {
+              throw StateError('Shikimori 无法识别当前账号');
+            }
+            final rateRes = await _trackerSend(
+              service,
+              Uri.https('shikimori.one', '/api/v2/user_rates', {
+                'user_id': '$userId',
+                'target_id': '$mediaId',
+                'target_type': 'Manga',
+              }),
+              headers: headers,
+            );
+            final rateData = _decodeTrackerJson(rateRes, service);
+            int? rateId;
+            var remoteCurrent = 0.0;
+            if (rateData is List &&
+                rateData.isNotEmpty &&
+                rateData.first is Map) {
+              final first = rateData.first as Map;
+              rateId = _asPositiveInt(first['id']);
+              remoteCurrent = _asDouble(first['chapters']) ?? 0.0;
+            }
+            checkRollback(remoteCurrent);
+            final target = (desiredProgress ?? remoteCurrent).round();
+            checkBinding();
+            final rateMap = <String, dynamic>{
+              if (rateId == null) ...{
+                'user_id': userId,
+                'target_id': mediaId,
+                'target_type': 'Manga',
+              },
+              'status': _toShikimoriStatus(resolvedStatus),
+              'chapters': target,
+              'score': resolvedScore.round().clamp(0, 10),
+            };
+            final writeRes = await _trackerSend(
+              service,
+              rateId != null
+                  ? Uri.https('shikimori.one', '/api/v2/user_rates/$rateId')
+                  : Uri.https('shikimori.one', '/api/v2/user_rates'),
+              method: rateId != null ? 'PATCH' : 'POST',
+              headers: headers,
+              body: utf8.encode(jsonEncode({'user_rate': rateMap})),
+            );
+            final saved = _decodeTrackerJson(writeRes, service);
+            actualProgress =
+                (saved is Map ? _asDouble(saved['chapters']) : null) ??
+                    target.toDouble();
+          case 'mangabaka':
+            final headers = {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            };
+            final getRes = await _trackerSend(
+              service,
+              Uri.https('api.mangabaka.org', '/v1/my/library/$mediaId'),
+              headers: headers,
+              allow404: true,
+            );
+            final exists = getRes.status == 200;
+            var remoteCurrent = 0.0;
+            if (exists) {
+              final data = _decodeTrackerJson(getRes, service);
+              final root = (data is Map && data['data'] is Map)
+                  ? data['data'] as Map
+                  : (data is Map ? data : null);
+              if (root != null) {
+                final entry = (root['library'] is Map)
+                    ? root['library'] as Map
+                    : (root['library_entry'] is Map)
+                        ? root['library_entry'] as Map
+                        : root;
+                remoteCurrent = _asDouble(entry['progress_chapter'] ??
+                        entry['chapters_read'] ??
+                        entry['progress']) ??
+                    0.0;
+              }
+            }
+            checkRollback(remoteCurrent);
+            final target = desiredProgress ?? remoteCurrent;
+            checkBinding();
+            final bodyMap = <String, dynamic>{
+              'progress_chapter': _jsonProgressValue(service, target),
+              'state': _toMangaBakaStatus(resolvedStatus),
+              'rating': resolvedScore <= 0 ? null : resolvedScore,
+              'is_private': resolvedPrivate,
+              if (resolvedStart.isNotEmpty) 'start_date': resolvedStart,
+              if (resolvedFinish.isNotEmpty) 'finish_date': resolvedFinish,
+            };
+            final writeRes = await _trackerSend(
+              service,
+              Uri.https('api.mangabaka.org', '/v1/my/library/$mediaId'),
+              method: exists ? 'PATCH' : 'POST',
+              headers: headers,
+              body: utf8.encode(jsonEncode(bodyMap)),
+            );
+            if (writeRes.bytes.isNotEmpty) {
+              final saved = _decodeTrackerJson(writeRes, service);
+              final root = (saved is Map && saved['data'] is Map)
+                  ? saved['data'] as Map
+                  : (saved is Map ? saved : null);
+              final entry = root == null
+                  ? null
+                  : (root['library'] is Map)
+                      ? root['library'] as Map
+                      : (root['library_entry'] is Map)
+                          ? root['library_entry'] as Map
+                          : root;
+              actualProgress = (entry != null
+                      ? _asDouble(entry['progress_chapter'] ??
+                          entry['chapters_read'] ??
+                          entry['progress'])
+                      : null) ??
+                  target;
+            } else {
+              actualProgress = target;
+            }
+        }
+
+        // Persist locally only after remote succeeded.
+        if (service == 'anilist') {
+          db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
+              [actualProgress.floor(), bookId, mediaId]);
+          final meta = _readJsonOption('track.anilist.meta.$bookId');
+          meta['status'] = resolvedStatus;
+          meta['score'] = resolvedScore;
+          meta['startDate'] = resolvedStart;
+          meta['finishDate'] = resolvedFinish;
+          meta['private'] = resolvedPrivate;
+          setOption('track.anilist.meta.$bookId', jsonEncode(meta));
+        } else {
+          final latest = serviceTrack(bookId, service);
+          final savedPayload = <String, dynamic>{
+            'media': mediaId,
+            'synced': actualProgress.floor(),
+            if (service == 'mangabaka') 'syncedProgress': actualProgress,
+            'title': latest?['title'] as String? ?? binding['title'] as String,
+            'status': resolvedStatus,
+            'score': resolvedScore,
+            'startDate': resolvedStart,
+            'finishDate': resolvedFinish,
+            'private': resolvedPrivate,
+          };
+          setOption('track.$service.$bookId', jsonEncode(savedPayload));
+        }
+        _changed();
+        return actualProgress;
+      });
+
   Future<int> pushServiceTrack(int bookId, String service,
-      {int? progress}) async {
+      {num? progress}) async {
     _validateTrackerService(service);
+    final validatedTarget = progress != null
+        ? _validateTrackerProgressValue(service, progress)
+        : null;
     if (service == 'anilist') {
-      return pushTrack(bookId, progress: progress);
+      return pushTrack(bookId, progress: validatedTarget?.round());
     }
     return _syncLock.synchronized(() async {
         final binding = serviceTrack(bookId, service);
         if (binding == null) throw StateError('尚未绑定');
         final mediaId = binding['media'] as int;
-        final target = progress ?? completed(bookId);
-        if (target < 1) throw StateError('未找到读完的章节编号，请手动指定进度');
+        final target = validatedTarget ?? completed(bookId).toDouble();
+        if (target < 1 && progress == null) {
+          throw StateError('未找到读完的章节编号，请手动指定进度');
+        }
         final token = secret('tracker.$service');
         if (token.isEmpty) {
           throw StateError('请先配置 ${trackerLabel(service)} 访问令牌');
@@ -2351,6 +3641,7 @@ extension LocalSync on Library {
         final finishDate = binding['finishDate'] as String;
         final isPrivate = binding['private'] as bool;
         final int actual;
+        double? actualDecimal;
         switch (service) {
           case 'bangumi':
             final headers = {
@@ -2376,7 +3667,7 @@ extension LocalSync on Library {
             if (current >= target && !hasMeta) {
               actual = current;
             } else {
-              final desired = current < target ? target : current;
+              final desired = (current < target ? target : current).round();
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
@@ -2430,7 +3721,7 @@ extension LocalSync on Library {
             if (current >= target && !hasMeta) {
               actual = current;
             } else {
-              final desired = current < target ? target : current;
+              final desired = (current < target ? target : current).round();
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
@@ -2520,7 +3811,7 @@ extension LocalSync on Library {
             if (current >= target && !hasMeta) {
               actual = current;
             } else {
-              final desired = current < target ? target : current;
+              final desired = (current < target ? target : current).round();
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
@@ -2600,7 +3891,7 @@ extension LocalSync on Library {
             if (current >= target && !hasMeta) {
               actual = current;
             } else {
-              final desired = current < target ? target : current;
+              final desired = (current < target ? target : current).round();
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
@@ -2659,7 +3950,7 @@ extension LocalSync on Library {
             if (current >= target && !hasMeta) {
               actual = current;
             } else {
-              final desired = current < target ? target : current;
+              final desired = (current < target ? target : current).round();
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
@@ -2705,7 +3996,7 @@ extension LocalSync on Library {
               allow404: true,
             );
             final exists = getRes.status == 200;
-            var current = 0;
+            var current = 0.0;
             if (exists) {
               final data = _decodeTrackerJson(getRes, service);
               final root = (data is Map && data['data'] is Map)
@@ -2717,21 +4008,22 @@ extension LocalSync on Library {
                     : (root['library_entry'] is Map)
                         ? root['library_entry'] as Map
                         : root;
-                current = _asInt(entry['progress_chapter'] ??
+                current = _asDouble(entry['progress_chapter'] ??
                         entry['chapters_read'] ??
                         entry['progress']) ??
-                    0;
+                    0.0;
               }
             }
             if (current >= target && !hasMeta) {
-              actual = current;
+              actualDecimal = current;
+              actual = current.floor();
             } else {
               final desired = current < target ? target : current;
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
               final bodyMap = <String, dynamic>{
-                'progress_chapter': desired,
+                'progress_chapter': _jsonProgressValue(service, desired),
               };
               if (hasMeta) {
                 bodyMap['state'] = _toMangaBakaStatus(statusStr);
@@ -2760,15 +4052,19 @@ extension LocalSync on Library {
                             ? root['library_entry'] as Map
                             : root;
                 final savedProgress = entry != null
-                    ? _asInt(entry['progress_chapter'] ??
+                    ? _asDouble(entry['progress_chapter'] ??
                         entry['chapters_read'] ??
                         entry['progress'])
                     : null;
-                actual = (savedProgress != null && savedProgress >= desired)
-                    ? savedProgress
-                    : desired;
+                final nextDec =
+                    (savedProgress != null && savedProgress >= desired)
+                        ? savedProgress
+                        : desired;
+                actualDecimal = nextDec;
+                actual = nextDec.floor();
               } else {
-                actual = desired;
+                actualDecimal = desired;
+                actual = desired.floor();
               }
             }
           default:
@@ -2781,6 +4077,8 @@ extension LocalSync on Library {
         final savedPayload = <String, dynamic>{
           'media': mediaId,
           'synced': actual,
+          if (service == 'mangabaka')
+            'syncedProgress': actualDecimal ?? actual.toDouble(),
           'title': latest['title'] as String? ?? '',
         };
         if (_hasStoredMeta(bookId, service)) {

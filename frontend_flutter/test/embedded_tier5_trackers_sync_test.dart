@@ -167,6 +167,10 @@ void main() {
       if (req.method == 'DELETE') {
         writes.add(req.uri.path);
         req.response.statusCode = fail ? 403 : 204;
+      } else if (req.method == 'POST' &&
+          req.uri.path == '/v1/lists/series/delete') {
+        writes.add(req.uri.path);
+        req.response.statusCode = fail ? 403 : 200;
       } else if (req.method == 'POST') {
         final data = jsonDecode(body);
         if (data['query'].contains('DeleteMediaListEntry')) {
@@ -192,6 +196,7 @@ void main() {
         'api.myanimelist.net',
         'graphql.anilist.co',
         'kitsu.io',
+        'api.mangaupdates.com',
         'shikimori.one',
         'api.mangabaka.org'
       ])
@@ -221,6 +226,7 @@ void main() {
             'ani/91',
             '/v2/manga/42/my_list_status',
             '/api/edge/library-entries/93',
+            '/v1/lists/series/delete',
             '/api/v2/user_rates/94',
             '/v1/my/library/42'
           ]));
