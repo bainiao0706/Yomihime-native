@@ -1040,7 +1040,8 @@ class Library extends ChangeNotifier {
   }
 
   Future<String?> _writeCacheFileAtomically(
-      String dirPath, String fileName, Uint8List bytes) async {
+      String dirPath, String fileName, Uint8List bytes,
+      {bool durable = true}) async {
     File? tmpFile;
     try {
       final dir = Directory(dirPath);
@@ -1051,7 +1052,7 @@ class Library extends ChangeNotifier {
       tmpFile = File(
         '$targetPath.${DateTime.now().microsecondsSinceEpoch}.${Random().nextInt(1 << 32)}.tmp',
       );
-      await tmpFile.writeAsBytes(bytes, flush: true);
+      await tmpFile.writeAsBytes(bytes, flush: durable);
       try {
         await tmpFile.rename(targetPath);
         return targetPath;
@@ -1461,6 +1462,23 @@ class Library extends ChangeNotifier {
     ORDER BY c.ordinal, c.id
   ''', [book]);
   JsonMap book(int id) => rows('SELECT * FROM books WHERE id=?', [id]).single;
+  List<String> bookGenres(Object? rawGenres) {
+    List<String> genres = <String>[];
+    if (rawGenres is String && rawGenres.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawGenres);
+        if (decoded is List) {
+          genres = decoded
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
+        }
+      } catch (_) {}
+    }
+    return genres;
+  }
+
   JsonMap bookMeta(int bookId) {
     final row = rows(
       'SELECT author, artist, description, genres, status, note FROM book_meta WHERE book=?',
@@ -1476,20 +1494,7 @@ class Library extends ChangeNotifier {
         'note': '',
       };
     }
-    List<String> genres = <String>[];
-    final rawGenres = row['genres'];
-    if (rawGenres is String && rawGenres.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawGenres);
-        if (decoded is List) {
-          genres = decoded
-              .whereType<String>()
-              .map((s) => s.trim())
-              .where((s) => s.isNotEmpty)
-              .toList();
-        }
-      } catch (_) {}
-    }
+    final genres = bookGenres(row['genres']);
     return {
       'author': (row['author'] as String?) ?? '',
       'artist': (row['artist'] as String?) ?? '',
@@ -2114,15 +2119,18 @@ class Library extends ChangeNotifier {
               throw StateError('自动更新已停用或插件已卸载');
             }
             final repoPins = repoPinnedSigners(repo);
-            if (repoPins.isNotEmpty) {
-              final check = checkAutoUpdateSignature(
-                candidate: sig!,
-                repoPinnedSigners: repoPins,
-                installedPinnedSigners:
-                    packagePinnedSigners(repo, entry['pkg']),
-              );
-              if (!check.allowed) throw StateError(check.reason);
+            final installed = packagePinnedSigners(repo, entry['pkg']);
+            if (repoPins.isEmpty && installed.isEmpty) {
+              throw StateError('无法确认已安装插件的发布者，请手动更新');
             }
+            // Without an explicit repository allowlist, only accept the
+            // verified publisher of the previously installed package.
+            final check = checkAutoUpdateSignature(
+              candidate: sig!,
+              repoPinnedSigners: repoPins.isEmpty ? installed : repoPins,
+              installedPinnedSigners: installed,
+            );
+            if (!check.allowed) throw StateError(check.reason);
           }
           checkAuthorization();
           JsonMap? inspectedMeta;
@@ -2250,6 +2258,9 @@ class Library extends ChangeNotifier {
                     'pkg.signers.${entry['repo']}::${entry['pkg']}',
                     jsonEncode(sig.signers),
                   );
+                } else {
+                  db.execute('DELETE FROM options WHERE key=?',
+                      ['pkg.signers.${entry['repo']}::${entry['pkg']}']);
                 }
               }
               for (final s in result) {
@@ -2395,30 +2406,20 @@ class Library extends ChangeNotifier {
     return _getCachedCover(_coverCacheKey(book));
   }
 
-  void _writeCoverCacheSync(String dirPath, String fileName, Uint8List bytes) {
-    File? tmpFile;
-    try {
-      final dir = Directory(dirPath);
-      if (!dir.existsSync()) {
-        dir.createSync(recursive: true);
-      }
-      final targetPath = p.join(dirPath, fileName);
-      tmpFile = File(
-        '$targetPath.${DateTime.now().microsecondsSinceEpoch}.${Random().nextInt(1 << 32)}.tmp',
-      );
-      tmpFile.writeAsBytesSync(bytes, flush: true);
-      try {
-        tmpFile.renameSync(targetPath);
-      } catch (_) {
-        try {
-          if (tmpFile.existsSync()) tmpFile.deleteSync();
-        } catch (_) {}
-      }
-    } catch (_) {
-      try {
-        if (tmpFile != null && tmpFile.existsSync()) tmpFile.deleteSync();
-      } catch (_) {}
+  int _coverEpoch = 0;
+  // Serialize publication with invalidation. Disk I/O runs asynchronously
+  // and stale requests can still serve their callers without refilling cache.
+  final _coverWrites = Lock();
+  Future<void> _publishCover(_CoverBatchReq req, Uint8List bytes) async {
+    if (!_disposed && req.epoch == _coverEpoch) {
+      _putCachedCover(req.key, bytes);
+      await _coverWrites.synchronized(() async {
+        if (_disposed || req.epoch != _coverEpoch) return;
+        await _writeCacheFileAtomically(_coverCacheDir, '${req.key}.img', bytes,
+            durable: false);
+      });
     }
+    if (!req.completer.isCompleted) req.completer.complete(bytes);
   }
 
   Future<void> _flushCoverBatch(String source) async {
@@ -2448,11 +2449,7 @@ class Library extends ChangeNotifier {
           throw const FormatException('封面数据无效');
         }
         if (decoded.isEmpty) throw StateError('无封面');
-        _putCachedCover(req.key, decoded);
-        if (!_disposed) {
-          _writeCoverCacheSync(_coverCacheDir, '${req.key}.img', decoded);
-        }
-        if (!req.completer.isCompleted) req.completer.complete(decoded);
+        await _publishCover(req, decoded);
       } catch (e, st) {
         if (!req.completer.isCompleted) req.completer.completeError(e, st);
       }
@@ -2507,11 +2504,7 @@ class Library extends ChangeNotifier {
         try {
           final decoded = base64Decode(data);
           if (decoded.isEmpty) throw StateError('无封面');
-          _putCachedCover(req.key, decoded);
-          if (!_disposed) {
-            _writeCoverCacheSync(_coverCacheDir, '${req.key}.img', decoded);
-          }
-          if (!req.completer.isCompleted) req.completer.complete(decoded);
+          await _publishCover(req, decoded);
         } catch (e, st) {
           if (!req.completer.isCompleted) {
             req.completer.completeError(
@@ -2542,6 +2535,7 @@ class Library extends ChangeNotifier {
     if (url.isEmpty) throw StateError('无封面');
     final String source = (book['source'] as String?) ?? '';
     final key = _coverCacheKey(book);
+    final epoch = _coverEpoch;
     final memHit = _getCachedCover(key);
     if (memHit != null) return memHit;
     final diskFile = File(p.join(_coverCacheDir, '$key.img'));
@@ -2549,15 +2543,19 @@ class Library extends ChangeNotifier {
       try {
         final diskBytes = await diskFile.readAsBytes();
         if (diskBytes.isNotEmpty) {
-          _putCachedCover(key, diskBytes);
+          if (!_disposed && epoch == _coverEpoch) {
+            _putCachedCover(key, diskBytes);
+          }
           return diskBytes;
         }
       } catch (_) {}
     }
-    return _inFlight.putIfAbsent('cover:$key', () {
+    return _inFlight.putIfAbsent('cover:$epoch:$key', () {
       final completer = Completer<Uint8List>();
-      final queue = _pendingCovers.putIfAbsent(source, () => <_CoverBatchReq>[]);
-      queue.add(_CoverBatchReq(key: key, url: url, completer: completer));
+      final queue =
+          _pendingCovers.putIfAbsent(source, () => <_CoverBatchReq>[]);
+      queue.add(_CoverBatchReq(
+          key: key, url: url, completer: completer, epoch: epoch));
       if (queue.length >= 8) {
         _scheduledCoverBatches.remove(source);
         unawaited(_flushCoverBatch(source));
@@ -2569,7 +2567,7 @@ class Library extends ChangeNotifier {
         });
       }
       return completer.future.whenComplete(() {
-        _inFlight.remove('cover:$key');
+        _inFlight.remove('cover:$epoch:$key');
       });
     });
   }
@@ -2583,13 +2581,16 @@ class Library extends ChangeNotifier {
     final String source = (book['source'] as String?) ?? '';
     final key =
         sha256.convert(utf8.encode(jsonEncode([source, url]))).toString();
+    _coverEpoch++;
     _coverCache.remove(key);
     final diskFile = File(p.join(_coverCacheDir, '$key.img'));
-    if (diskFile.existsSync()) {
+    await _coverWrites.synchronized(() async {
       try {
         await diskFile.delete();
-      } catch (_) {}
-    }
+      } on FileSystemException {
+        // A cold cache has no file to invalidate.
+      }
+    });
     return cover(book);
   }
 
@@ -2843,21 +2844,23 @@ class Library extends ChangeNotifier {
         const [2, 4].contains(bookMeta(id)['status'])) {
       return false;
     }
-    final list = chapters(id);
-    if (updatePreference('excludeUnread') &&
-        list.any((c) => c['finished'] == 0)) {
-      return false;
-    }
-    if (updatePreference('excludeNotStarted') &&
-        !list.any((c) => c['finished'] == 1 || c['visited'] > 0)) {
-      return false;
-    }
-    return true;
+    final skipUnread = updatePreference('excludeUnread');
+    final requireStarted = updatePreference('excludeNotStarted');
+    if (!skipUnread && !requireStarted) return true;
+    final flags = rows('''SELECT max(finished=0) AS unread,
+        max(finished=1 OR visited>0) AS started FROM chapters
+        WHERE book=? AND (active=1 OR offline IS NOT NULL)''', [id]).single;
+    return (!skipUnread || flags['unread'] != 1) &&
+        (!requireStarted || flags['started'] == 1);
   }
 
   Future<int> updateBook(JsonMap book) async {
     final id = book['id'] as int;
-    final before = chapters(id);
+    final before = book['source'] != 'local' && updatePreference('autoDownload')
+        ? rows(
+            '''SELECT c.finished, m.number FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
+            WHERE c.book=? AND (c.active=1 OR c.offline IS NOT NULL)''', [id])
+        : const <JsonMap>[];
     final existing = rows('SELECT id FROM chapters WHERE book=?', [id])
         .map((r) => r['id'])
         .toSet();
@@ -3194,7 +3197,9 @@ class Library extends ChangeNotifier {
   /// Clears only cover/thumbnail disk caches and in-memory cover caches,
   /// preserving chapter page caches and offline downloads.
   Future<int> clearCoverCache() async {
-    final deleted = await _clearCacheDirectory(_coverCacheDir);
+    _coverEpoch++;
+    final deleted = await _coverWrites
+        .synchronized(() => _clearCacheDirectory(_coverCacheDir));
     _coverCache.clear();
     try {
       PaintingBinding.instance.imageCache.clear();
@@ -3206,7 +3211,9 @@ class Library extends ChangeNotifier {
 
   Future<int> clearImageCache() async {
     var deleted = await _clearCacheDirectory(_imageCacheDir);
-    deleted += await _clearCacheDirectory(_coverCacheDir);
+    _coverEpoch++;
+    deleted += await _coverWrites
+        .synchronized(() => _clearCacheDirectory(_coverCacheDir));
     deleted += await _sweepStaleWorkerHttpCaches();
     _coverCache.clear();
     try {
@@ -3487,7 +3494,9 @@ class Library extends ChangeNotifier {
 }
 
 class _CoverBatchReq {
+  final int epoch;
   _CoverBatchReq({
+    required this.epoch,
     required this.key,
     required this.url,
     required this.completer,

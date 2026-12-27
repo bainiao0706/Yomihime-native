@@ -762,11 +762,15 @@ extension Catalog on Library {
       [id, label]));
   List<JsonMap> filtered(
       {String? label,
+      bool visibleOnly = false,
       String? source,
       Set<String> flags = const {},
       String order = '新增',
       String term = ''}) {
     final where = <String>['b.favorite=1'];
+    if (visibleOnly && !hiddenCategoriesUnlocked) {
+      where.add('b.id IN ($visibleBookIdsSql)');
+    }
     final params = <Object?>[];
     if (label != null) {
       where.add(label.isEmpty
@@ -799,13 +803,13 @@ extension Catalog on Library {
           '更新': '(SELECT MAX(added) FROM chapters WHERE book=b.id) DESC'
         }[order] ??
         'b.id DESC';
-    return rows(
-            "SELECT b.* FROM books b WHERE ${where.join(' AND ')} ORDER BY $sort,b.id DESC",
-            params)
-        .where((b) => b['title']
-            .toString()
-            .toLowerCase()
-            .contains(term.trim().toLowerCase()))
+    final result = rows(
+        "SELECT b.* FROM books b WHERE ${where.join(' AND ')} ORDER BY $sort,b.id DESC",
+        params);
+    final needle = term.trim().toLowerCase();
+    if (needle.isEmpty) return result;
+    return result
+        .where((b) => b['title'].toString().toLowerCase().contains(needle))
         .toList();
   }
 
@@ -1017,7 +1021,30 @@ extension Catalog on Library {
     return map;
   }
 
-  bool _isBookNsfw(JsonMap book, Map<int, List<String>> genresByBook) {
+  Set<String> _adultSourceIds() => rows(
+          "SELECT key FROM options WHERE key GLOB 'source.nsfw.*' AND value='1'")
+      .map((r) => (r['key'] as String).substring('source.nsfw.'.length))
+      .toSet();
+
+  bool _isBookNsfw(
+      JsonMap book, Map<int, List<String>> genresByBook, Set<String> sources) {
+    if (sources.contains(book['source'])) return true;
+    bool matches(Object? genre) {
+      final text = genre.toString().toLowerCase();
+      return const [
+        'nsfw',
+        '18+',
+        'r18',
+        'hentai',
+        'adult',
+        'smut',
+        'ecchi',
+        '色情',
+        '成人',
+        '工口'
+      ].any(text.contains);
+    }
+
     final raw = book['nsfw'];
     if (raw is bool) return raw;
     if (raw is num) return raw != 0;
@@ -1027,15 +1054,13 @@ extension Catalog on Library {
       if (lower == 'false' || lower == '0') return false;
     }
     final directGenres = book['genres'];
-    if (directGenres is List &&
-        directGenres.any((g) => g.toString().trim().toLowerCase() == 'nsfw')) {
+    if (directGenres is List && directGenres.any(matches)) {
       return true;
     }
     final bookId = book['id'];
     if (bookId is int) {
       final genres = genresByBook[bookId];
-      if (genres != null &&
-          genres.any((g) => g.trim().toLowerCase() == 'nsfw')) {
+      if (genres != null && genres.any(matches)) {
         return true;
       }
     }
@@ -1058,6 +1083,43 @@ extension Catalog on Library {
     return map;
   }
 
+  // Read the two binding stores once per operation, including only valid
+  // service bindings. A malformed option must not hide valid tracked titles.
+  Set<int> _trackedBookIds() {
+    final ids =
+        rows('SELECT book FROM tracks').map((r) => r['book'] as int).toSet();
+    for (final r in rows(
+        "SELECT key,value FROM options WHERE key GLOB 'track.*.[0-9]*'")) {
+      final parts = (r['key'] as String).split('.');
+      if (parts.length != 3 ||
+          parts[1] == 'anilist' ||
+          !kTrackerServices.contains(parts[1])) {
+        continue;
+      }
+      final id = int.tryParse(parts.last);
+      if (id == null || id.toString() != parts.last) continue;
+      try {
+        final value = jsonDecode(r['value']);
+        if (value is Map && _asPositiveInt(value['media']) != null) ids.add(id);
+      } on FormatException {
+        continue;
+      }
+    }
+    return ids;
+  }
+
+  ({int total, int unread, int downloaded}) shelfCounts(int id) {
+    final r = rows(
+        '''SELECT count(*) AS total, count(*) FILTER (WHERE finished=0) AS unread,
+          count(offline) AS downloaded FROM chapters
+          WHERE book=? AND (active=1 OR offline IS NOT NULL)''', [id]).single;
+    return (
+      total: r['total'] as int,
+      unread: r['unread'] as int,
+      downloaded: r['downloaded'] as int
+    );
+  }
+
   List<JsonMap> filterAndSortBooks(
     List<JsonMap> sourceBooks, {
     Set<String> includeCategories = const {},
@@ -1072,6 +1134,18 @@ extension Catalog on Library {
         .where((f) => f.isNotEmpty)
         .toSet();
     final normalizedOrder = _normalizeSortOrder(order);
+    final tracked =
+        normalizedFlags.contains('tracked') ? _trackedBookIds() : const <int>{};
+    final published = normalizedFlags.contains('published')
+        ? rows('SELECT book FROM book_meta WHERE status IN (2,4)')
+            .map((r) => r['book'])
+            .toSet()
+        : const <int>{};
+    final custom = normalizedFlags.contains('customUpdate')
+        ? rows('SELECT m.book FROM membership m JOIN category_meta cm ON cm.category=m.category WHERE cm.include_in_update=0')
+            .map((r) => r['book'])
+            .toSet()
+        : const <int>{};
     final needsCategories =
         includeCategories.isNotEmpty || excludeCategories.isNotEmpty;
     final memberships =
@@ -1094,6 +1168,7 @@ extension Catalog on Library {
     final needsGenres = normalizedFlags.contains('nsfw') || !showNsfw;
     final genresByBook =
         needsGenres ? _loadGenresByBook() : const <int, List<String>>{};
+    final adultSources = needsGenres ? _adultSourceIds() : const <String>{};
     final wantsNsfw = normalizedFlags.contains('nsfw');
     final hideNsfw = !showNsfw && !wantsNsfw;
 
@@ -1130,7 +1205,8 @@ extension Catalog on Library {
         }
       }
 
-      final isNsfw = needsGenres ? _isBookNsfw(b, genresByBook) : false;
+      final isNsfw =
+          needsGenres ? _isBookNsfw(b, genresByBook, adultSources) : false;
       if (hideNsfw && isNsfw) continue;
 
       final chapterCount = statInt(b, 'chapterCount', 'chapterCount');
@@ -1155,20 +1231,17 @@ extension Catalog on Library {
             if (chapterCount <= 0 || unreadCount != 0) matched = false;
             break;
           case 'published':
-            if (id is! int || !const [2, 4].contains(bookMeta(id)['status'])) {
+            if (id is! int || !published.contains(id)) {
               matched = false;
             }
             break;
           case 'customUpdate':
-            if (id is! int ||
-                !labels(id)
-                    .any((c) => categoryMeta(c)['includeInUpdate'] == false)) {
+            if (id is! int || !custom.contains(id)) {
               matched = false;
             }
             break;
           case 'tracked':
-            if (id is! int ||
-                !kTrackerServices.any((svc) => serviceTrack(id, svc) != null)) {
+            if (id is! int || !tracked.contains(id)) {
               matched = false;
             }
             break;
@@ -1280,9 +1353,9 @@ extension Catalog on Library {
       return groups.entries.toList();
     }
     if (key == 'tracked') {
+      final ids = _trackedBookIds();
       for (final b in bookList) {
-        final tracked = kTrackerServices
-            .any((svc) => serviceTrack(b['id'] as int, svc) != null);
+        final tracked = ids.contains(b['id']);
         (groups[tracked ? '已追踪' : '未追踪'] ??= []).add(b);
       }
       return groups.entries.toList();
@@ -1409,19 +1482,19 @@ extension Catalog on Library {
     final memberships = _loadMembershipByBook();
     final hiddenCats =
         hiddenCategoriesUnlocked ? const <String>{} : _hiddenCategories();
-    final targetCats =
-        targetId != null ? (memberships[targetId] ?? const <String>{}) : const <String>{};
+    final targetCats = targetId != null
+        ? (memberships[targetId] ?? const <String>{})
+        : const <String>{};
     final targetMeta =
         targetId != null ? bookMeta(targetId) : const <String, dynamic>{};
     final rawTargetAuthor = book['author'] ?? targetMeta['author'];
-    final targetAuthor = (rawTargetAuthor is String ? rawTargetAuthor : '')
-        .trim()
-        .toLowerCase();
+    final targetAuthor =
+        (rawTargetAuthor is String ? rawTargetAuthor : '').trim().toLowerCase();
     final rawTargetArtist = book['artist'] ?? targetMeta['artist'];
-    final targetArtist = (rawTargetArtist is String ? rawTargetArtist : '')
-        .trim()
-        .toLowerCase();
+    final targetArtist =
+        (rawTargetArtist is String ? rawTargetArtist : '').trim().toLowerCase();
     final hideNsfw = !showNsfw;
+    final adultSources = hideNsfw ? _adultSourceIds() : const <String>{};
     final genresByBook =
         hideNsfw ? _loadGenresByBook() : const <int, List<String>>{};
 
@@ -1434,7 +1507,9 @@ extension Catalog on Library {
 
     final scored = <JsonMap>[];
     for (final candidate in books) {
-      if (hideNsfw && _isBookNsfw(candidate, genresByBook)) continue;
+      if (hideNsfw && _isBookNsfw(candidate, genresByBook, adultSources)) {
+        continue;
+      }
       final cId = candidate['id'] as int?;
       if (cId != null &&
           hiddenCats.isNotEmpty &&
@@ -1701,23 +1776,27 @@ extension Catalog on Library {
       for (final s in sources)
         (s['id'] ?? '').toString(): (s['name'] ?? s['id'] ?? '').toString(),
     };
-    final visibleBooks = rows(
-      'SELECT * FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) '
-      'ORDER BY title COLLATE NOCASE ASC, id ASC',
-    );
+    final memberships = _loadMembershipByBook();
+    final visibleBooks = rows('''
+      SELECT b.id,b.title,b.source,m.author,m.status,
+             count(c.id) FILTER (WHERE c.finished=0) AS unread,
+             count(c.offline) AS downloads
+      FROM books b LEFT JOIN book_meta m ON m.book=b.id
+      LEFT JOIN chapters c ON c.book=b.id AND (c.active=1 OR c.offline IS NOT NULL)
+      WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql)
+      GROUP BY b.id ORDER BY b.title COLLATE NOCASE,b.id
+    ''');
     final result = <JsonMap>[];
     for (final b in visibleBooks) {
       final id = b['id'] as int;
-      if (!unlocked && isBookHidden(id)) continue;
-      final meta = bookMeta(id);
-      final chs = chapters(id);
-      final unreadCount = chs.where((c) => c['finished'] != 1).length;
-      final downloadCount = chs.where((c) => c['offline'] != null).length;
-      final cats = labels(id)
+      final meta = b;
+      final unreadCount = b['unread'];
+      final downloadCount = b['downloads'];
+      final cats = (memberships[id] ?? const <String>{})
           .where((name) => name.isNotEmpty && !hiddenCats.contains(name))
           .toList();
       final sourceId = (b['source'] ?? '').toString();
-      final statusRaw = meta['status'];
+      final statusRaw = meta['status'] ?? 0;
       final status = statusRaw is int
           ? _exportStatusCode(statusRaw)
           : (statusRaw?.toString() ?? 'UNKNOWN');
@@ -1897,12 +1976,15 @@ extension Catalog on Library {
     final localBooks = count(
         "SELECT COUNT(*) AS n FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) AND source='local'");
     final onlineBooks = totalBooks - localBooks;
-    final totalChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL)');
-    final readChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL) AND c.finished=1');
-    final bookmarkedChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL) AND c.bookmark=1');
+    final totals = rows('''SELECT count(*) AS total,
+        count(*) FILTER (WHERE finished=1) AS read,
+        count(*) FILTER (WHERE bookmark=1) AS bookmarked
+        FROM chapters WHERE (active=1 OR offline IS NOT NULL)
+        AND book IN (SELECT id FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql))''')
+        .single;
+    final totalChapters = totals['total'] as int;
+    final readChapters = totals['read'] as int;
+    final bookmarkedChapters = totals['bookmarked'] as int;
     final offlineChapters = count(
         'SELECT COUNT(*) AS n FROM chapters WHERE book IN ($visibleBookIdsSql) AND offline IS NOT NULL');
     final categoriesCount = count(hiddenCategoriesUnlocked

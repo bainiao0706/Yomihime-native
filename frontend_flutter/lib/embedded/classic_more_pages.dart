@@ -760,16 +760,16 @@ class _EmbeddedStatsPageState extends State<EmbeddedStatsPage> {
         .map(classicChapter)
         .toList();
     final books = lib.rows(
-        'SELECT * FROM books WHERE favorite=1 AND id IN (${lib.visibleBookIdsSql})');
+        '''SELECT b.id,m.genres,m.status FROM books b LEFT JOIN book_meta m ON b.id=m.book
+           WHERE b.favorite=1 AND b.id IN (${lib.visibleBookIdsSql})''');
     final groups = lib.groupBooks(books, 'status');
     final genres = <String, int>{};
     final status = <String, int>{};
     for (final b in books) {
-      final meta = lib.bookMeta(b['id']);
-      for (final name in (meta['genres'] as List).whereType<String>()) {
+      for (final name in lib.bookGenres(b['genres'])) {
         genres.update(name, (n) => n + 1, ifAbsent: () => 1);
       }
-      final label = switch (meta['status']) {
+      final label = switch (b['status']) {
         1 => '连载中',
         2 => '已完结',
         3 => '已授权',
@@ -1360,7 +1360,7 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
       if (book == null) {
         await widget.onUpdate();
       } else {
-        await widget.library.add(book);
+        await widget.library.updateBook(book);
       }
     } catch (e) {
       if (mounted) {
@@ -1444,9 +1444,22 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
     final today = DateUtils.dateOnly(DateTime.now());
     final books = lib.rows(
         "SELECT * FROM books WHERE favorite=1 AND source!='local' AND id IN (${lib.visibleBookIdsSql}) ORDER BY title");
+    final uploads = <int, List<int>>{};
+    for (final row
+        in lib.db.select('''SELECT c.book, m.uploaded FROM chapter_meta m
+        JOIN chapters c ON c.id=m.chapter WHERE m.uploaded>0
+        AND (c.active=1 OR c.offline IS NOT NULL)
+        AND c.book IN (SELECT id FROM books WHERE favorite=1 AND source!='local'
+            AND id IN (${lib.visibleBookIdsSql}))''')) {
+      (uploads[row['book'] as int] ??= <int>[]).add(row['uploaded'] as int);
+    }
     final estimates = [
       for (final b in books)
-        (book: b, estimate: classicUpdateEstimate(lib.chapters(b['id'])))
+        (
+          book: b,
+          estimate:
+              classicUploadEstimate(uploads[b['id']] ?? const [], now: today)
+        )
     ];
     estimates.sort((a, b) =>
         (a.estimate.nextDate?.millisecondsSinceEpoch ?? 9223372036854775807)

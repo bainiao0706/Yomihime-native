@@ -2215,9 +2215,20 @@ extension _Controls on _Shelf {
     final redirectUri = Uri.parse('http://127.0.0.1:43821/oauth/$svc/callback');
     var clientId = lib.trackerClientId(svc);
 
-    Future<String?> captureInAppOAuth(_PanelState s) async {
-      final useImplicit = caps.supportsImplicitOAuth && clientId.trim().isNotEmpty;
-      final pkce = caps.supportsPkce && !useImplicit ? generatePkcePair() : null;
+    bool active(_PanelState s) =>
+        mounted && s.mounted && (!prefs.appLockEnabled || prefs.appUnlocked);
+
+    Future<String?> authorize(_PanelState s, {bool external = false}) async {
+      if (!active(s)) return null;
+      final previous = lib.option('secret.${trackerSecretKey(svc)}');
+      bool current() =>
+          active(s) &&
+          lib.option('secret.${trackerSecretKey(svc)}') == previous;
+
+      final useImplicit =
+          caps.supportsImplicitOAuth && clientId.trim().isNotEmpty;
+      final pkce =
+          caps.supportsPkce && !useImplicit ? generatePkcePair() : null;
       final oauthState = generateOAuthState();
       final authUri = lib.buildTrackerAuthorizeUri(
         svc,
@@ -2230,69 +2241,87 @@ extension _Controls on _Shelf {
       if (authUri == null) {
         throw UnsupportedError('${caps.label} 不支持应用内 OAuth 授权');
       }
-      if (!await isWindowsWebViewAvailable()) {
-        throw UnsupportedError('未检测到 WebView2 运行时，请改用系统浏览器或手动令牌');
-      }
-      final completer = Completer<String?>();
-      var handled = false;
-      WindowsWebViewWindow? win;
-      final timer = Timer(const Duration(minutes: 3), () {
-        if (!completer.isCompleted) completer.complete(null);
-        if (win != null) unawaited(win.closeWindow());
-      });
-      try {
-        win = await WindowsWebViewWindow.open(
-          url: authUri.toString(),
-          userDataFolder: p.join(lib.home.path, 'webview', 'tracker_$svc'),
-          title: '登录 ${caps.label}',
-          onUrlChanged: (url) {
-            if (handled || completer.isCompleted) return;
-            if (!isTrackerOAuthCallback(url, redirectUri)) return;
-            handled = true;
-            if (!completer.isCompleted) completer.complete(url);
-            if (win != null) unawaited(win.closeWindow());
-          },
-        );
-        unawaited(win.onClose.then((_) {
+      Future<String?> inAppCallback() async {
+        if (!await isWindowsWebViewAvailable()) {
+          throw UnsupportedError('未检测到 WebView2 运行时，请改用系统浏览器或手动令牌');
+        }
+        final completer = Completer<String?>();
+        var handled = false;
+        WindowsWebViewWindow? win;
+        final timer = Timer(const Duration(minutes: 3), () {
           if (!completer.isCompleted) completer.complete(null);
-        }));
-        final callbackUrl = await completer.future;
-        if (callbackUrl == null) return '授权已取消或超时，账号未变更';
-        if (!mounted || (prefs.appLockEnabled && !prefs.appUnlocked)) {
-          return '应用已锁定，已放弃本次授权回调';
+          if (win != null) unawaited(win.closeWindow());
+        });
+        try {
+          win = await WindowsWebViewWindow.open(
+            url: authUri.toString(),
+            userDataFolder: p.join(lib.home.path, 'webview', 'tracker_$svc'),
+            title: '登录 ${caps.label}',
+            onUrlChanged: (url) {
+              if (handled || completer.isCompleted) return;
+              if (!isTrackerOAuthCallback(url, redirectUri)) return;
+              handled = true;
+              if (!completer.isCompleted) completer.complete(url);
+              if (win != null) unawaited(win.closeWindow());
+            },
+          );
+          unawaited(win.onClose.then((_) {
+            if (!completer.isCompleted) completer.complete(null);
+          }));
+          return await completer.future;
+        } finally {
+          timer.cancel();
+          if (win != null && !win.isClosed) {
+            await win.closeWindow();
+          }
         }
-        final parsed = parseOAuthCallback(
-          callbackUrl,
-          expectedRedirect: redirectUri,
-          expectedState: oauthState,
-        );
-        if (parsed.error != null) {
-          throw StateError('${caps.label} 授权被拒绝：${parsed.error}');
+      }
+
+      final String? callbackUrl;
+      if (external) {
+        if (!await launchUrl(authUri, mode: LaunchMode.externalApplication)) {
+          throw StateError('无法打开系统浏览器');
         }
-        if (parsed.accessToken != null) {
-          lib.setSecret(trackerSecretKey(svc), parsed.accessToken!);
-          final status = await lib.verifyTrackerAccount(svc);
-          return status['state'] == 'loggedIn'
-              ? '${caps.label} 登录成功'
-              : '${caps.label} 已保存令牌，但验证未通过';
-        }
-        await lib.exchangeTrackerAuthCode(
-          svc,
-          code: parsed.code!,
-          clientId: clientId,
-          redirectUri: redirectUri,
-          codeVerifier: pkce?.verifier,
-        );
+        if (!current()) return null;
+        callbackUrl = await prompt('粘贴本次授权回调地址',
+            obscure: true, help: '授权后复制浏览器地址栏中的完整回调地址。回调页可能显示无法连接。');
+      } else {
+        callbackUrl = await inAppCallback();
+      }
+      if (callbackUrl == null) return '授权已取消或超时，账号未变更';
+      if (!current()) {
+        return '授权页面、账号或锁定状态已变化，已放弃回调';
+      }
+      final parsed = parseOAuthCallback(
+        callbackUrl,
+        expectedRedirect: redirectUri,
+        expectedState: oauthState,
+      );
+      if (parsed.error != null) {
+        throw StateError('${caps.label} 授权被拒绝：${parsed.error}');
+      }
+      if ((parsed.accessToken != null) != useImplicit) {
+        throw const FormatException('回调与本次授权方式不符');
+      }
+      if (parsed.accessToken != null) {
+        lib.setSecret(trackerSecretKey(svc), parsed.accessToken!);
         final status = await lib.verifyTrackerAccount(svc);
         return status['state'] == 'loggedIn'
             ? '${caps.label} 登录成功'
-            : '${caps.label} 令牌已保存（待验证）';
-      } finally {
-        timer.cancel();
-        if (win != null && !win.isClosed) {
-          await win.closeWindow();
-        }
+            : '${caps.label} 已保存令牌，但验证未通过';
       }
+      await lib.exchangeTrackerAuthCode(
+        svc,
+        code: parsed.code!,
+        clientId: clientId,
+        redirectUri: redirectUri,
+        codeVerifier: pkce?.verifier,
+        stillAuthorized: current,
+      );
+      final status = await lib.verifyTrackerAccount(svc);
+      return status['state'] == 'loggedIn'
+          ? '${caps.label} 登录成功'
+          : '${caps.label} 令牌已保存（待验证）';
     }
 
     await panel('${caps.label} 账号与授权', (s) {
@@ -2321,6 +2350,7 @@ extension _Controls on _Shelf {
         ),
         if (caps.supportsAuthCodeExchange || caps.supportsImplicitOAuth) ...[
           const SizedBox(height: 10),
+          SelectableText('授权回调地址：$redirectUri'),
           TextFormField(
             initialValue: clientId,
             decoration: const InputDecoration(
@@ -2336,7 +2366,7 @@ extension _Controls on _Shelf {
               label: const Text('应用内 OAuth 登录'),
               onPressed: () => s.work(() async {
                 lib.setTrackerClientId(svc, clientId);
-                return await captureInAppOAuth(s);
+                return authorize(s);
               }),
             ),
             OutlinedButton.icon(
@@ -2344,20 +2374,7 @@ extension _Controls on _Shelf {
               label: const Text('打开系统浏览器授权'),
               onPressed: () => s.work(() async {
                 lib.setTrackerClientId(svc, clientId);
-                final url = (caps.supportsImplicitOAuth && clientId.isNotEmpty)
-                    ? (lib
-                            .buildTrackerAuthorizeUri(
-                              svc,
-                              clientId: clientId,
-                              redirectUri: redirectUri,
-                              state: generateOAuthState(),
-                              useImplicit: true,
-                            )
-                            ?.toString() ??
-                        lib.trackerOAuthUrl(svc))
-                    : lib.trackerOAuthUrl(svc);
-                await _openExternalUrl(url, state: s);
-                return null;
+                return authorize(s, external: true);
               }),
             ),
           ]),
@@ -2376,11 +2393,14 @@ extension _Controls on _Shelf {
                 obscure: true,
                 help: '仅用于当次换取令牌，绝不保存明文密码',
               );
-              if (password == null || password.isEmpty) return null;
+              if (password == null || password.isEmpty || !active(s)) {
+                return null;
+              }
               final loggedInUser = await lib.loginTrackerWithPassword(
                 svc,
                 username: username,
                 password: password,
+                stillAuthorized: () => active(s),
               );
               return '${caps.label} 登录成功：$loggedInUser';
             }),
@@ -2398,7 +2418,9 @@ extension _Controls on _Shelf {
               obscure: true,
               help: '输入访问令牌或含 access_token 的回调地址，留空可取消。',
             );
-            if (token == null || token.trim().isEmpty) return null;
+            if (token == null || token.trim().isEmpty || !active(s)) {
+              return null;
+            }
             lib.setSecret(trackerSecretKey(svc), trackerTokenFromInput(token));
             final verify = await lib.verifyTrackerAccount(svc);
             return verify['state'] == 'loggedIn'

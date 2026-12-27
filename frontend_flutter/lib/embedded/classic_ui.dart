@@ -1,6 +1,6 @@
 import 'package:pica_comic/suwayomi/suwayomi_models.dart' show SuwayomiChapter;
 import 'package:pica_comic/suwayomi/suwayomi_calendar_page.dart'
-    show estimateMangaUpdate, MangaUpdateEstimate;
+    show estimateUploadDates, MangaUpdateEstimate;
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show ImageFilter;
@@ -1232,4 +1232,9 @@ SuwayomiChapter classicChapter(JsonMap c) => SuwayomiChapter(
 
 MangaUpdateEstimate classicUpdateEstimate(List<JsonMap> chapters,
         {DateTime? now}) =>
-    estimateMangaUpdate(chapters.map(classicChapter).toList(), now: now);
+    classicUploadEstimate(chapters.map((c) => (c['uploaded'] as int?) ?? 0),
+        now: now);
+
+MangaUpdateEstimate classicUploadEstimate(Iterable<int> timestamps,
+        {DateTime? now}) =>
+    estimateUploadDates(timestamps.map(_epochMillis), now ?? DateTime.now());

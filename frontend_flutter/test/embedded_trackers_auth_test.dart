@@ -235,6 +235,18 @@ void main() {
       expect(seenBody, contains('code_verifier=${pkce.verifier}'));
       expect(lib.secret('tracker.mal'), 'mal_tok_123');
 
+      lib.setSecret('tracker.mal', 'previous');
+      await expectLater(
+          lib.exchangeTrackerAuthCode('mal',
+              code: 'locked',
+              clientId: 'my_client_id',
+              redirectUri: redirect,
+              codeVerifier: pkce.verifier,
+              stillAuthorized: () => false),
+          throwsStateError);
+      expect(lib.secret('tracker.mal'), 'previous');
+      lib.setSecret('tracker.mal', token);
+
       fail = true;
       Object? err;
       try {

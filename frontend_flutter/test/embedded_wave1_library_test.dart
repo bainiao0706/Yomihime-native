@@ -376,6 +376,40 @@ void main() {
     expect(lib.plugins.single['jar'], oldJar);
   });
 
+  test('automatic update rejects changed publisher without repository pins',
+      () async {
+    lib.dispose();
+    final originalOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = originalOverrides);
+    final host = _UpdateHost(root);
+    lib = Library(root, host: host);
+    _registerSource(lib, '10', '源');
+    final oldJar = lib.plugins.single['jar'];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      request.response.write('fixture');
+      await request.response.close();
+    });
+    final repo = 'http://127.0.0.1:${server.port}';
+    lib.db.execute('INSERT INTO repositories VALUES(?,1)', [repo]);
+    lib.db.execute(
+        'INSERT INTO packages VALUES(?,?,1,?)', [repo, 'demo', oldJar]);
+    lib.pinPackageSigners(repo, 'demo', ['b' * 64]);
+    final pending = lib.installEntry(
+        {'repo': repo, 'pkg': 'demo', 'code': 2, 'url': '$repo/demo.jar'},
+        automatic: true);
+    await host.verifying.future.timeout(const Duration(seconds: 5));
+    host.resume.complete();
+    await expectLater(
+        pending,
+        throwsA(isA<StateError>()
+            .having((e) => e.message, 'reason', contains('签名与已安装版本不一致'))));
+    expect(host.inspected, isFalse);
+    expect(lib.plugins.single['jar'], oldJar);
+  });
+
   test('startup preserves unrelated chapter folders in the download root', () {
     final custom = Directory(p.join(root.path, 'shared'));
     lib.setCustomDownloadDir(custom.path);

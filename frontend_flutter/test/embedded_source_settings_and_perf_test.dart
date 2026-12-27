@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -180,7 +181,36 @@ void main() {
     }
   });
 
-  test('coverBytes coalesces concurrent requests into images batch and caches synchronously',
+  test(
+      'clearing covers invalidates pending replies without losing next request',
+      () async {
+    final started = Completer<void>();
+    final old = Completer<String>();
+    final host = _PerfFakeHost(root, onRequest: (source, cmd) async {
+      if (!started.isCompleted) {
+        started.complete();
+        return old.future;
+      }
+      return _b64_2;
+    });
+    final lib = Library(root, host: host);
+    try {
+      _registerSource(lib, '77', 'BatchSrc');
+      final book = {'source': '77', 'cover': 'https://img.example/old'};
+      final stale = lib.coverBytes(book);
+      await started.future;
+      await lib.clearCoverCache();
+      old.complete(_b64_1);
+      expect(await stale, equals(_png1));
+      expect(lib.cachedCoverBytes(book), isNull);
+      expect(await lib.coverBytes(book), equals(_png2));
+    } finally {
+      lib.dispose();
+    }
+  });
+
+  test(
+      'coverBytes coalesces concurrent requests into images batch and caches synchronously',
       () async {
     final host = _PerfFakeHost(
       root,

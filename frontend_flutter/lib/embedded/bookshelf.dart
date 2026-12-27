@@ -1043,15 +1043,8 @@ class _Shelf extends State<Bookshelf> {
   }
 
   List<JsonMap> _computeVisibleBooks() {
-    final base = lib
-        .filtered(
-          term: query.text,
-          label: category,
-          source: origin,
-          order: order,
-        )
-        .where((b) => !_isBookHidden(b))
-        .toList();
+    final base = lib.filtered(
+        term: query.text, label: category, source: origin, visibleOnly: true);
     return lib.filterAndSortBooks(
       base,
       includeCategories: includeCategories,
@@ -1484,8 +1477,8 @@ class _Shelf extends State<Bookshelf> {
             chapters.map((c) => c['id'] as int).toList(), true);
       case 'update':
         await run(() async {
-          await lib.add(book);
-          notice('详情与目录已刷新');
+          await lib.updateBook(book);
+          notice('目录已刷新');
         });
       case 'five':
         notice('已加入下载队列 ${lib.enqueueUnreadDownloads(id, limit: 5)} 话');
@@ -1537,7 +1530,7 @@ class _Shelf extends State<Bookshelf> {
                   !lib.hiddenSources.contains(s['id']) &&
                   classicSourceEnabled(lib, s))
               .toList(),
-          books: lib.books.where((b) => !_isBookHidden(b)).toList(),
+          books: lib.rows('SELECT * FROM books WHERE favorite=1 AND id IN (${lib.visibleBookIdsSql}) ORDER BY id DESC'),
         ),
       );
       if (!mounted ||
@@ -1737,11 +1730,11 @@ class _Shelf extends State<Bookshelf> {
   Widget _buildBookListCard(BuildContext ctx, JsonMap b) {
     final int bookId = b['id'] as int;
     final selected = _selectMode && _selectedBooks.contains(bookId);
-    final chapters = lib.chapters(bookId);
-    final unreadCount = chapters.where((e) => e['finished'] == 0).length;
-    final downloadedCount = chapters.where((e) => e['offline'] != null).length;
+    final counts = lib.shelfCounts(bookId);
+    final unreadCount = counts.unread;
+    final downloadedCount = counts.downloaded;
     final subtitleParts = <String>[
-      '${chapters.length} 章',
+      '${counts.total} 章',
       if (showUnreadBadge) unreadCount == 0 ? '已读完' : '$unreadCount 未读',
       if (showDownloadedBadge && downloadedCount > 0) '$downloadedCount 离线',
       if (showSourceBadge) _sourceDisplayLabel(b),
@@ -1750,7 +1743,8 @@ class _Shelf extends State<Bookshelf> {
     return GestureDetector(
         onSecondaryTapUp: _selectMode
             ? null
-            : (e) => _showBookContextMenu(ctx, e.globalPosition, b, chapters),
+            : (e) => _showBookContextMenu(
+                ctx, e.globalPosition, b, lib.chapters(b['id'])),
         child: ListTile(
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
@@ -1765,7 +1759,7 @@ class _Shelf extends State<Bookshelf> {
                 : IconButton(
                     tooltip: '快捷阅读',
                     icon: const Icon(Icons.play_circle_outline),
-                    onPressed: () => _quickRead(b, chapters)),
+                    onPressed: () => _quickRead(b, lib.chapters(b['id']))),
             onLongPress: () => _toggleBook(bookId),
             onTap: () => _selectMode ? _toggleBook(bookId) : detail(b)));
   }
@@ -1801,7 +1795,7 @@ class _Shelf extends State<Bookshelf> {
 
   Widget _buildBookGridCard(BuildContext ctx, JsonMap b) {
     final id = b['id'] as int;
-    final chapters = lib.chapters(id);
+    final counts = lib.shelfCounts(id);
     return ClassicMangaCard(
         key: ValueKey(id),
         library: lib,
@@ -1811,12 +1805,8 @@ class _Shelf extends State<Bookshelf> {
         showTitleOverlay: lib.option('ui.display') != 'cover',
         compact:
             prefs.compactCardDensity || lib.option('ui.density') == 'compact',
-        unreadCount: showUnreadBadge
-            ? chapters.where((ch) => ch['finished'] != 1).length
-            : null,
-        downloadedCount: showDownloadedBadge
-            ? chapters.where((ch) => ch['offline'] != null).length
-            : null,
+        unreadCount: showUnreadBadge ? counts.unread : null,
+        downloadedCount: showDownloadedBadge ? counts.downloaded : null,
         showSourceBadge: showSourceBadge,
         sourceBadge: showSourceBadge ? _sourceDisplayLabel(b) : null,
         isLocal: _displayFlag('local') && b['source'] == 'local',
@@ -1832,11 +1822,12 @@ class _Shelf extends State<Bookshelf> {
         onLongPress: () => _toggleBook(id),
         onSecondaryTapUp: _selectMode
             ? null
-            : (e) => _showBookContextMenu(ctx, e.globalPosition, b, chapters),
+            : (e) => _showBookContextMenu(
+                ctx, e.globalPosition, b, lib.chapters(b['id'])),
         onQuickRead:
-            !_displayFlag("quickRead") || _selectMode || chapters.isEmpty
+            !_displayFlag("quickRead") || _selectMode || counts.total == 0
                 ? null
-                : () => _quickRead(b, chapters));
+                : () => _quickRead(b, lib.chapters(b['id'])));
   }
 
   Widget grid(List<JsonMap> items) {

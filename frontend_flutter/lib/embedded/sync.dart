@@ -2275,7 +2275,9 @@ extension LocalSync on Library {
     required String clientId,
     required Uri redirectUri,
     String? codeVerifier,
+    bool Function()? stillAuthorized,
   }) async {
+    final previousAccount = option('secret.${trackerSecretKey(service)}');
     final caps = trackerCapabilities(service);
     if (!caps.supportsAuthCodeExchange) {
       throw UnsupportedError('${caps.label} 不支持授权码换取令牌');
@@ -2330,12 +2332,16 @@ extension LocalSync on Library {
       throw StateError('${caps.label} 令牌交换失败（HTTP ${r.status}）');
     }
     final data = _decodeTrackerJson(r, service);
-    final token =
-        data is Map && data['access_token'] is String
-            ? (data['access_token'] as String).trim()
-            : '';
+    final token = data is Map && data['access_token'] is String
+        ? (data['access_token'] as String).trim()
+        : '';
     if (token.isEmpty) {
       throw StateError('${caps.label} 响应中缺少访问令牌');
+    }
+    if (_disposed ||
+        stillAuthorized?.call() == false ||
+        option('secret.${trackerSecretKey(service)}') != previousAccount) {
+      throw StateError('账号或锁定状态已变化，已取消登录');
     }
     setSecret(trackerSecretKey(service), token);
     _setTrackerAccountState(service, 'unverified');
@@ -2347,7 +2353,9 @@ extension LocalSync on Library {
     String service, {
     required String username,
     required String password,
+    bool Function()? stillAuthorized,
   }) async {
+    final previousAccount = option('secret.${trackerSecretKey(service)}');
     final caps = trackerCapabilities(service);
     if (!caps.supportsPasswordLogin) {
       throw UnsupportedError('${caps.label} 不支持账号密码登录，请使用令牌或 OAuth 授权');
@@ -2389,6 +2397,11 @@ extension LocalSync on Library {
             : '';
         if (token.isEmpty) {
           throw StateError('Kitsu 响应中缺少访问令牌');
+        }
+        if (_disposed ||
+            stillAuthorized?.call() == false ||
+            option('secret.${trackerSecretKey(service)}') != previousAccount) {
+          throw StateError('账号或锁定状态已变化，已取消登录');
         }
         setSecret(trackerSecretKey(service), token);
         _setTrackerAccountState(service, 'loggedIn', username: user);
@@ -2433,6 +2446,11 @@ extension LocalSync on Library {
                 (ctx['username'] as String).trim().isNotEmpty
             ? (ctx['username'] as String).trim()
             : user;
+        if (_disposed ||
+            stillAuthorized?.call() == false ||
+            option('secret.${trackerSecretKey(service)}') != previousAccount) {
+          throw StateError('账号或锁定状态已变化，已取消登录');
+        }
         setSecret(trackerSecretKey(service), token);
         _setTrackerAccountState(service, 'loggedIn', username: displayUser);
         _changed();

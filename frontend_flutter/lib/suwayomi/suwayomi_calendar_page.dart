@@ -27,6 +27,9 @@ MangaUpdateEstimate estimateMangaUpdate(
   return _ChapterTiming.fromChapters(chapters).estimate(now ?? DateTime.now());
 }
 
+MangaUpdateEstimate estimateUploadDates(Iterable<int> millis, DateTime now) =>
+    _ChapterTiming.fromUploads(millis).estimate(now);
+
 int _daysUntil(DateTime date, DateTime now) {
   final target = now.isUtc ? date.toUtc() : date.toLocal();
   // Compare calendar dates without a daylight-saving offset.
@@ -38,12 +41,12 @@ int _daysUntil(DateTime date, DateTime now) {
 class _ChapterTiming {
   const _ChapterTiming(this.latestUploadMs, this.intervalDays);
 
-  factory _ChapterTiming.fromChapters(List<SuwayomiChapter> chapters) {
-    final dates = {
-      for (final chapter in chapters)
-        if (chapter.uploadDateMs > 0) chapter.uploadDateMs,
-    }.toList()
-      ..sort();
+  factory _ChapterTiming.fromChapters(List<SuwayomiChapter> chapters) =>
+      _ChapterTiming.fromUploads(
+          chapters.map((chapter) => chapter.uploadDateMs));
+
+  factory _ChapterTiming.fromUploads(Iterable<int> uploads) {
+    final dates = uploads.where((value) => value > 0).toSet().toList()..sort();
     if (dates.isEmpty) return const _ChapterTiming(null, null);
     final gaps = <int>[];
     for (var i = 1; i < dates.length; i++) {
