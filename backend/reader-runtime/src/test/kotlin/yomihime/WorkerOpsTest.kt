@@ -3,6 +3,7 @@ package yomihime
 import com.sun.net.httpserver.HttpServer
 import eu.kanade.tachiyomi.App
 import eu.kanade.tachiyomi.createAppModule
+import eu.kanade.tachiyomi.network.NetworkHelper
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Request
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 import xyz.nulldev.androidcompat.AndroidCompat
@@ -19,6 +21,7 @@ import xyz.nulldev.androidcompat.androidCompatModule
 import xyz.nulldev.ts.config.configManagerModule
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Base64
@@ -26,7 +29,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WorkerOpsTest {
@@ -44,6 +49,27 @@ class WorkerOpsTest {
         AndroidCompatInitializer().init()
         AndroidCompat().startApp(app)
         return app
+    }
+
+    @Test
+    fun extensionClientSupportsNamedInterceptors() {
+        val helper = NetworkHelper(App())
+        try {
+            val builder = helper.client.newBuilder()
+            val names = builder.interceptors().map { it.javaClass.simpleName }
+            assertEquals("UncaughtExceptionInterceptor", names.first())
+            assertTrue("UserAgentInterceptor" in names)
+            assertTrue("CloudflareInterceptor" in names)
+            val failure = IllegalStateException("extension error")
+            val client = builder.addInterceptor { chain ->
+                assertTrue(!chain.request().header("User-Agent").isNullOrBlank())
+                throw failure
+            }.build()
+            val request = Request.Builder().url("https://example.invalid/").build()
+            assertSame(failure, assertFailsWith<IOException> { client.newCall(request).execute() }.cause)
+        } finally {
+            helper.closeCache()
+        }
     }
 
     private fun buildFixtureJar(): File {

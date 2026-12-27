@@ -1,6 +1,9 @@
 package eu.kanade.tachiyomi.network
 
 import android.app.Application
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
+import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import okhttp3.Cache
 import okhttp3.CompressionInterceptor
 import okhttp3.Dispatcher
@@ -134,17 +137,9 @@ class NetworkHelper(app: Application) {
             }
             parseProxy(System.getProperty("yomihime.proxy"))?.let { proxy(it) }
         }
-        .addInterceptor { chain ->
-            val request = chain.request()
-            val adjusted = when {
-                customUa.isNotEmpty() && uaForce ->
-                    request.newBuilder().header("User-Agent", customUa).build()
-                request.header("User-Agent") == null ->
-                    request.newBuilder().header("User-Agent", customUa.ifEmpty { DEFAULT_USER_AGENT }).build()
-                else -> request
-            }
-            chain.proceed(adjusted)
-        }
+        // Extensions inspect these class names and may reorder them on newBuilder().
+        .addInterceptor(UncaughtExceptionInterceptor())
+        .addInterceptor(UserAgentInterceptor(defaultUserAgentProvider(), uaForce && customUa.isNotEmpty()))
         .addInterceptor(CompressionInterceptor(Zstd, Brotli, Gzip))
         .addInterceptor { chain ->
             val request = chain.request()
@@ -170,6 +165,7 @@ class NetworkHelper(app: Application) {
                 chain.proceed(request)
             }
         }
+        .addInterceptor(CloudflareInterceptor())
         .build()
     val cloudflareClient get() = client
     internal val downloadDispatcher = Dispatcher()
