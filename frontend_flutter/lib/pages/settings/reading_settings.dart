@@ -791,103 +791,15 @@ class _ReaderExtraSettingsState extends State<ReaderExtraSettings> {
   }
 }
 
-class ImageEnhanceSettings extends StatefulWidget {
+class ImageEnhanceSettings extends StatelessWidget {
   const ImageEnhanceSettings({super.key, this.showTitle = false});
 
   final bool showTitle;
 
   @override
-  State<ImageEnhanceSettings> createState() => _ImageEnhanceSettingsState();
-}
-
-class _ImageEnhanceSettingsState extends State<ImageEnhanceSettings> {
-  Widget _slider(
-    String title,
-    int settingsIndex,
-    double max,
-    double fallback,
-  ) {
-    final value = (double.tryParse(appdata.settings[settingsIndex]) ?? fallback)
-        .clamp(0.0, max)
-        .toDouble();
-    return _readingSliderRow(
-      context,
-      title: title,
-      value: value,
-      min: 0,
-      max: max,
-      divisions: (max * 10).round(),
-      label: value.toStringAsFixed(1),
-      onChanged: (next) {
-        setState(() {
-          appdata.settings[settingsIndex] = next.toStringAsFixed(1);
-        });
-        appdata.updateSettings();
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled =
-        appdata.settings[ImageEnhanceShader.enabledSettingIndex] == "1";
-    return _readingGroupCard(
-      context,
-      title: widget.showTitle ? "图片处理 / 增强".tl : null,
-      children: [
-        ListTile(
-          leading: const Icon(Icons.auto_fix_high_outlined, size: 20),
-          title: Text("图像增强".tl),
-          subtitle: Text("锐化模糊图片，并在渲染时调整清晰度".tl),
-          trailing: AdaptiveSwitch(
-            value: enabled,
-            onChanged: (value) {
-              setState(() {
-                appdata.settings[ImageEnhanceShader.enabledSettingIndex] =
-                    value ? "1" : "0";
-              });
-              appdata.updateSettings();
-            },
-          ),
-        ),
-        if (enabled) ...[
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: ImageEnhancePreview(
-              settingsVersion: Object.hash(
-                appdata.settings[ImageEnhanceShader.strengthSettingIndex],
-                appdata.settings[ImageEnhanceShader.claritySettingIndex],
-                appdata.settings[ImageEnhanceShader.contrastSettingIndex],
-                appdata.settings[ImageEnhanceShader.vibranceSettingIndex],
-              ),
-            ),
-          ),
-          _slider(
-            "锐化强度".tl,
-            ImageEnhanceShader.strengthSettingIndex,
-            ImageEnhanceShader.maxStrength,
-            0.5,
-          ),
-          _slider(
-            "清晰度".tl,
-            ImageEnhanceShader.claritySettingIndex,
-            1.0,
-            0.0,
-          ),
-          _slider(
-            "对比度".tl,
-            ImageEnhanceShader.contrastSettingIndex,
-            1.0,
-            0.0,
-          ),
-          _slider(
-            "色彩鲜艳度".tl,
-            ImageEnhanceShader.vibranceSettingIndex,
-            1.0,
-            0.0,
-          ),
-        ],
-      ],
-    );
-  }
+  Widget build(BuildContext context) => _readingGroupCard(
+    context,
+    title: showTitle ? "图片处理 / 增强".tl : null,
+    children: const [ImageEnhanceControls()],
+  );
 }

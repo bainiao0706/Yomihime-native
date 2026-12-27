@@ -43,7 +43,7 @@ import 'package:pica_comic/utils/keep_screen_on.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/image_enhance_shader.dart';
 import 'package:pica_comic/pages/reader/shader_image.dart';
-import 'package:pica_comic/pages/settings/image_enhance_preview.dart';
+import 'package:pica_comic/pages/settings/image_enhance_controls.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
 import 'package:pica_comic/foundation/image_translation/translation_models.dart';

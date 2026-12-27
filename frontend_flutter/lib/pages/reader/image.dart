@@ -422,9 +422,12 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
                 isAntiAlias: widget.isAntiAlias,
                 filterQuality: widget.filterQuality,
               );
-          Widget result = ImageEnhanceShader.instance.isEnabled
-              ? EnhancedComicImage(image: image, builder: paint)
-              : paint(image);
+          Widget result = ValueListenableBuilder<int>(
+            valueListenable: ImageEnhanceShader.instance.revision,
+            builder: (_, __, ___) => ImageEnhanceShader.instance.isEnabled
+                ? EnhancedComicImage(image: image, builder: paint)
+                : paint(image),
+          );
 
           if (!widget.excludeFromSemantics) {
             result = Semantics(
