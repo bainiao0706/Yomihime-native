@@ -1,8 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/embedded/bookshelf.dart';
+import 'package:pica_comic/embedded/classic_detail_page.dart';
 import 'package:pica_comic/embedded/classic_more_pages.dart';
 import 'package:pica_comic/embedded/extension_host.dart' show JsonMap;
 import 'package:pica_comic/embedded/library.dart';
@@ -72,14 +76,20 @@ void main() {
   Future<void> pumpAtSize(
     WidgetTester tester,
     Size size,
-    Widget child,
-  ) async {
+    Widget child, {
+    bool settle = true,
+  }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(MaterialApp(home: child));
-    await tester.pumpAndSettle();
+    if (settle) {
+      await tester.pumpAndSettle();
+    } else {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+    }
   }
 
   void seedCalendarBooks(Library target) {
@@ -462,4 +472,172 @@ void main() {
     expect(check.errors, isEmpty);
     expect(apkDownloads, 0);
   }, skip: !Platform.isWindows);
+
+  for (final size in const [Size(800, 600), Size(1280, 800)]) {
+    testWidgets(
+      'B15 5 main tabs render cleanly (empty & populated), Ctrl+K and right-click menu at ${size.width.toInt()}x${size.height.toInt()}',
+      (tester) async {
+        // Empty library: verify all 5 tabs render without overflow or errors.
+        for (var tab = 0; tab < 5; tab++) {
+          await pumpAtSize(
+            tester,
+            size,
+            Bookshelf(
+              key: ValueKey('b15-empty-tab-$tab-${size.width}'),
+              tab: tab,
+              library: lib,
+            ),
+          );
+          expect(tester.takeException(), isNull,
+              reason: 'Empty tab $tab threw/overflowed at $size');
+        }
+
+        // Seed populated library with source, chapters, history, download queue, and update errors.
+        seedCalendarBooks(lib);
+        final book = lib.books.first;
+        final bookId = book['id'] as int;
+        final ch = lib.chapters(bookId).first;
+        lib.progress(ch['id'] as int, 1, 1, finished: true);
+        lib.recordUpdateError(book['title'].toString(), 'HTTP 503',
+            bookId: bookId);
+        lib.pauseDownloads();
+        lib.enqueueDownload(book, ch);
+
+        for (var tab = 0; tab < 5; tab++) {
+          await pumpAtSize(
+            tester,
+            size,
+            Bookshelf(
+              key: ValueKey('b15-full-tab-$tab-${size.width}'),
+              tab: tab,
+              library: lib,
+            ),
+          );
+          expect(tester.takeException(), isNull,
+              reason: 'Populated tab $tab threw/overflowed at $size');
+        }
+
+        // On tab 0 (bookshelf): test Ctrl+K quick switcher focus & Escape dismiss.
+        await pumpAtSize(
+          tester,
+          size,
+          Bookshelf(
+            key: ValueKey('b15-ctrlk-${size.width}'),
+            tab: 0,
+            library: lib,
+          ),
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsNothing);
+        expect(tester.takeException(), isNull);
+
+        // Right-click context menu on a bookshelf card opens and dismisses cleanly.
+        final cardFinder = find.text(book['title'].toString()).first;
+        await tester.ensureVisible(cardFinder);
+        await tester.pumpAndSettle();
+        final center = tester.getCenter(cardFinder);
+        final gesture = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await gesture.addPointer(location: center);
+        await gesture.down(center);
+        await gesture.up();
+        await tester.pumpAndSettle();
+        await gesture.removePointer();
+        // Dismiss context menu if open.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'B15 Detail & remaining tool pages render cleanly at ${size.width.toInt()}x${size.height.toInt()}',
+      (tester) async {
+        // Empty states for queue, downloaded, errors.
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedDownloadQueuePage(library: lib),
+        );
+        expect(tester.takeException(), isNull);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedDownloadedMangasPage(
+            library: lib,
+            onOpenBook: (_) async {},
+          ),
+        );
+        expect(tester.takeException(), isNull);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedUpdateErrorsPage(
+            library: lib,
+            onOpenBook: (_) async {},
+          ),
+        );
+        expect(tester.takeException(), isNull);
+
+        // Populate data for detail, queue, stats, and errors.
+        seedCalendarBooks(lib);
+        final book = lib.books.first;
+        final bookId = book['id'] as int;
+        final ch = lib.chapters(bookId).first;
+        lib.progress(ch['id'] as int, 1, 1, finished: true);
+        lib.recordUpdateError(book['title'].toString(), 'timeout',
+            bookId: bookId);
+        lib.pauseDownloads();
+        lib.enqueueDownload(book, ch);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedMangaDetailPage(
+            library: lib,
+            bookId: bookId,
+            onReadChapter: (_, __) async {},
+          ),
+          settle: false,
+        );
+        expect(find.text(book['title'].toString()), findsWidgets);
+        expect(tester.takeException(), isNull);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedDownloadQueuePage(library: lib),
+        );
+        expect(tester.takeException(), isNull);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedStatsPage(library: lib),
+        );
+        expect(tester.takeException(), isNull);
+
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedUpdateErrorsPage(
+            library: lib,
+            onOpenBook: (_) async {},
+          ),
+        );
+        expect(find.textContaining(book['title'].toString()), findsWidgets);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 }
