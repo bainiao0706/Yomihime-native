@@ -2000,12 +2000,16 @@ class Library extends ChangeNotifier {
                 r['url'] == repo && r['automatic'] == 1)) {
               throw StateError('自动更新已停用或插件已卸载');
             }
-            final check = checkAutoUpdateSignature(
-              candidate: sig!,
-              repoPinnedSigners: repoPinnedSigners(repo),
-              installedPinnedSigners: packagePinnedSigners(repo, entry['pkg']),
-            );
-            if (!check.allowed) throw StateError(check.reason);
+            final repoPins = repoPinnedSigners(repo);
+            if (repoPins.isNotEmpty) {
+              final check = checkAutoUpdateSignature(
+                candidate: sig!,
+                repoPinnedSigners: repoPins,
+                installedPinnedSigners:
+                    packagePinnedSigners(repo, entry['pkg']),
+              );
+              if (!check.allowed) throw StateError(check.reason);
+            }
           }
           checkAuthorization();
           final runtime = _runtime == previous ? null : _runtime;

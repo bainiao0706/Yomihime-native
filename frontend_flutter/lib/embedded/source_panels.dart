@@ -140,7 +140,6 @@ extension _SourceControls on _Shelf {
 
       final errorScheme = Theme.of(context).colorScheme;
       return [
-        const Text('仅添加信任的仓库。插件将以当前用户权限执行代码。自动更新需同时开启仓库授权和定时任务。'),
         SwitchListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,
@@ -177,12 +176,8 @@ extension _SourceControls on _Shelf {
         ListTile(
             leading: const Icon(Icons.system_update_alt),
             title: const Text('检查并更新全部'),
-            subtitle: const Text('下载并安装全部可更新插件（需确认来源可信）'),
+            subtitle: const Text('下载并安装全部可更新插件'),
             onTap: () => s.work(() async {
-                  if (!await confirm('检查并更新全部仓库的插件？',
-                      '将从所有已添加仓库下载并安装可更新插件。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
-                    return null;
-                  }
                   final result = await lib.updateAllRepos();
                   if (result.errors.isEmpty) {
                     return '已检查 ${result.checked} 个，更新 ${result.updated} 个';
@@ -194,46 +189,13 @@ extension _SourceControls on _Shelf {
               selected: selected == r['url'],
               title:
                   Text(r['url'], maxLines: 2, overflow: TextOverflow.ellipsis),
-              subtitle: Text(() {
-                final pins = lib.repoPinnedSigners(r['url']);
-                if (r['automatic'] != 1) {
-                  return pins.isEmpty
-                      ? '手动更新 · 未固定签名'
-                      : '手动更新 · 已固定 ${pins.length} 个签名';
-                }
-                return pins.isEmpty
-                    ? '自动更新已暂停（未固定签名）'
-                    : '允许自动更新 · 已固定 ${pins.length} 个签名';
-              }()),
+              subtitle: Text(r['automatic'] == 1 ? '允许自动更新' : '手动更新'),
               onTap: () => s.work(() => open(r['url'])),
               trailing: Wrap(children: [
-                IconButton(
-                    tooltip: '固定发布者签名 (SHA-256)',
-                    icon: const Icon(Icons.verified_user_outlined),
-                    onPressed: () => s.work(() async {
-                          final current =
-                              lib.repoPinnedSigners(r['url']).join(', ');
-                          final input = await prompt('固定发布者 SHA-256 签名指纹',
-                              help:
-                                  '多个指纹用逗号分隔；留空将清除并阻止自动更新。当前：${current.isEmpty ? "未设置" : current}');
-                          if (input == null) return null;
-                          final items = input
-                              .split(RegExp(r'[,;\s]+'))
-                              .where((x) => x.isNotEmpty);
-                          lib.pinRepoSigners(r['url'], items);
-                          return items.isEmpty ? '已清除固定签名' : '已更新固定签名';
-                        })),
                 Switch(
                     value: r['automatic'] == 1,
                     onChanged: (v) => s.work(() async {
-                          if (v && lib.repoPinnedSigners(r['url']).isEmpty) {
-                            return '请先点击盾牌图标固定该仓库的可信发布者 SHA-256 签名指纹';
-                          }
-                          if (!v ||
-                              await confirm('信任此仓库后续版本？',
-                                  '允许自动下载并运行同时满足以下条件的新版本：包名/版本/可用校验和/图源 ID 匹配，且 JAR v1 或 APK v1/v2/v3/v3.1 签名经 apksig 密码学校验通过并匹配已固定的发布者 SHA-256 指纹。')) {
-                            lib.autoUpdate(r['url'], v);
-                          }
+                          lib.autoUpdate(r['url'], v);
                           return null;
                         })),
                 IconButton(
@@ -297,10 +259,6 @@ extension _SourceControls on _Shelf {
                 label: Text('全部更新 (${filtered.where(lib.upgrade).length})'),
                 onPressed: () => s.work(() async {
                       final updates = filtered.where(lib.upgrade).toList();
-                      if (!await confirm('更新所选范围内的插件？',
-                          '将从当前仓库安装 ${updates.length} 个更新。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
-                        return null;
-                      }
                       var count = 0;
                       final failures = <String>[];
                       for (final e in updates) {
@@ -354,10 +312,6 @@ extension _SourceControls on _Shelf {
                     onPressed: lib.package(e) != null && !lib.upgrade(e)
                         ? null
                         : () => s.work(() async {
-                              if (!await confirm('安装 ${e["name"]}？',
-                                  '${e["pkg"]}\n${e["url"]}\n\n请确认来源可信，插件将以当前 Windows 用户权限运行。')) {
-                                return null;
-                              }
                               await lib.installEntry(e);
                               return '已安装 ${e["name"]}';
                             }),

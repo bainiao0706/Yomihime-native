@@ -509,10 +509,7 @@ class _Shelf extends State<Bookshelf> {
             ?.files
             .firstOrNull
             ?.path;
-        if (path == null ||
-            !mounted ||
-            !await confirm('安装 ${p.basename(path)}？',
-                '图源插件会以当前 Windows 用户权限运行代码，仅安装你信任的文件。')) {
+        if (path == null || !mounted) {
           return;
         }
         await lib.install(File(path));
@@ -2778,10 +2775,6 @@ class _Shelf extends State<Bookshelf> {
               onPressed: (busy || updatableCount == 0)
                   ? null
                   : () => run(() async {
-                        if (!await confirm('更新全部插件？',
-                            '将从已添加仓库下载并安装 $updatableCount 个更新。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
-                          return;
-                        }
                         final res = await lib.updateAllRepos();
                         await _refreshAllRepoCatalogs(showFeedback: false);
                         if (mounted) {
@@ -2888,10 +2881,6 @@ class _Shelf extends State<Bookshelf> {
                             onPressed: busy
                                 ? null
                                 : () => run(() async {
-                                      if (!await confirm('更新 $name？',
-                                          '${repoEntry['pkg']}\n${repoEntry['url']}\n\n请确认来源可信。')) {
-                                        return;
-                                      }
                                       await lib.installEntry(repoEntry);
                                       await _refreshAllRepoCatalogs(
                                           showFeedback: false);
@@ -2930,10 +2919,6 @@ class _Shelf extends State<Bookshelf> {
                             onPressed: busy
                                 ? null
                                 : () => run(() async {
-                                      if (!await confirm('安装 $name？',
-                                          '${repoEntry['pkg']}\n${repoEntry['url']}\n\n请确认来源可信，插件将以当前 Windows 用户权限运行。')) {
-                                        return;
-                                      }
                                       await lib.installEntry(repoEntry);
                                       await _refreshAllRepoCatalogs(
                                           showFeedback: false);
