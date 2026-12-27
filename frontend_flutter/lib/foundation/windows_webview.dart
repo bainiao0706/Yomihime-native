@@ -155,7 +155,8 @@ class SourceBrowser {
     pending.complete(value);
   }
 
-  Future<String> load(Uri url, String ua, Map<String, String> headers) async {
+  Future<String> load(Uri url, String ua, Map<String, String> headers,
+      {String? document, String mimeType = 'text/html'}) async {
     if (!['https', 'http'].contains(url.scheme) ||
         url.host.isEmpty ||
         url.userInfo.isNotEmpty) {
@@ -180,14 +181,29 @@ class SourceBrowser {
     };
     final mobile =
         RegExp('Mobile|Android|iPhone', caseSensitive: false).hasMatch(cleanUa);
+    // NavigateToString always reports about:blank on Windows. Supply the
+    // original document at its base URL so relative scripts and load events work.
+    final documentUrl = url.removeFragment();
+    var served = false;
     final view = HeadlessInAppWebView(
       initialSize: mobile ? const Size(390, 844) : const Size(1280, 900),
       webViewEnvironment: env,
       initialSettings: InAppWebViewSettings(
           javaScriptEnabled: true,
+          useShouldInterceptRequest: document != null,
           isInspectable: false,
           userAgent: cleanUa.isEmpty ? null : cleanUa,
           javaScriptCanOpenWindowsAutomatically: false),
+      shouldInterceptRequest: document == null ? null : (_, request) async {
+        if (served || request.url.removeFragment() != documentUrl) return null;
+        served = true;
+        return WebResourceResponse(
+          contentType: '${mimeType.split(';').first}; charset=utf-8',
+          contentEncoding: '',
+          headers: const {'Cache-Control': 'no-store'},
+          data: utf8.encode(document),
+        );
+      },
       initialUrlRequest: URLRequest(
           url: WebUri(url.toString()),
           headers: {
@@ -219,6 +235,7 @@ class SourceBrowser {
   Future<String> loadData(
     String data, {
     String? baseUrl,
+    String ua = '',
     String mimeType = 'text/html',
     String encoding = 'utf-8',
   }) async {
@@ -232,11 +249,14 @@ class SourceBrowser {
               (uri.host.isEmpty || uri.userInfo.isNotEmpty))) {
         throw const FormatException('loadData baseUrl 仅支持 HTTP、HTTPS 或 about');
       }
+      if (uri.scheme != 'about') {
+        return load(uri, ua, const {}, document: data, mimeType: mimeType);
+      }
       parsedBase = WebUri(uri.toString());
     }
     final ready = Completer<String>();
     _pendingLoad = ready;
-    _allowAboutBlank = parsedBase == null || parsedBase.toString() == 'about:blank';
+    _allowAboutBlank = true;
     final controller = _controller;
     if (controller != null) {
       try {

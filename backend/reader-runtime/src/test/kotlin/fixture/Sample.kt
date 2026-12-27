@@ -66,9 +66,20 @@ class Sample : HttpSource() {
                     }
                 }
             }
-            view.loadUrl(chapter.url)
+            if (chapter.url.endsWith("/multi/2/fixture")) {
+                // Exercise inline chapter HTML, including relative URL resolution.
+                view.loadDataWithBaseURL(
+                    chapter.url, """<a id="page" href="inline.png">Page</a>""",
+                    "text/html", "UTF-8", null,
+                )
+            } else {
+                view.loadUrl(chapter.url)
+            }
         }
         val image = Json.parseToJsonElement(response.get(25, TimeUnit.SECONDS)).jsonPrimitive.content
+        if (chapter.url.endsWith("/multi/2/fixture")) {
+            check(image == chapter.url.removeSuffix("fixture") + "inline.png")
+        }
         if (chapter.url.contains("/multi/")) {
             return (0..2).map { i -> Page(i, chapter.url, "$image?page=$i") }
         }

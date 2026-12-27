@@ -310,6 +310,7 @@ class ExtensionHost {
                 final encoding = payload['encoding'];
                 return view.loadData(
                   data,
+                  ua: effectiveUa,
                   baseUrl:
                       baseUrl is String && baseUrl.isNotEmpty ? baseUrl : null,
                   mimeType: mimeType is String && mimeType.isNotEmpty
