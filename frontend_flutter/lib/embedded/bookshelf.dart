@@ -768,44 +768,50 @@ class _Shelf extends State<Bookshelf> {
   Future<String?> _exportLibraryList(
     String format, {
     bool classicFormat = true,
+    bool showNotice = true,
   }) async {
-    final normalized = format.trim().toLowerCase();
-    final wasUnlocked = lib.hiddenCategoriesUnlocked;
-    if (wasUnlocked && _hasHiddenCategories) {
-      final confirmed = await confirm(
-        '导出包含隐藏作品的书架？',
-        '隐藏分类已解锁，${normalized.toUpperCase()} 文件可能包含隐藏作品的标题和分类。请妥善保管导出文件。',
+    try {
+      final normalized = format.trim().toLowerCase();
+      final wasUnlocked = lib.hiddenCategoriesUnlocked;
+      if (wasUnlocked && _hasHiddenCategories) {
+        final confirmed = await confirm(
+          '导出包含隐藏作品的书架？',
+          '隐藏分类已解锁，${normalized.toUpperCase()} 文件可能包含隐藏作品的标题和分类。请妥善保管导出文件。',
+        );
+        if (!mounted || !confirmed) return null;
+      }
+      if (lib.hiddenCategoriesUnlocked != wasUnlocked) {
+        notice('导出已取消：隐藏分类状态已变化');
+        return null;
+      }
+      final now = DateTime.now();
+      String pad(int n) => n.toString().padLeft(2, '0');
+      final stamp =
+          '${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}';
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: '导出书架列表（${normalized.toUpperCase()}）',
+        fileName: 'yomihime_library_$stamp.$normalized',
+        type: FileType.custom,
+        allowedExtensions: [normalized],
       );
-      if (!mounted || !confirmed) return null;
-    }
-    if (wasUnlocked && !lib.hiddenCategoriesUnlocked) {
-      notice('导出已取消：隐藏分类已重新锁定');
+      if (!mounted || path == null || path.isEmpty) return null;
+      bool stillAuthorized() => lib.hiddenCategoriesUnlocked == wasUnlocked;
+      final file = normalized == 'json'
+          ? await lib.exportLibraryJson(
+              targetFile: path,
+              stillAuthorized: stillAuthorized,
+            )
+          : await lib.exportLibraryCsv(
+              targetFile: path,
+              classicFormat: classicFormat,
+              stillAuthorized: stillAuthorized,
+            );
+      if (showNotice) notice('已导出书架列表：${file.path}');
+      return file.path;
+    } catch (e) {
+      if (mounted) notice('导出失败：$e');
       return null;
     }
-    final now = DateTime.now();
-    String pad(int n) => n.toString().padLeft(2, '0');
-    final stamp =
-        '${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}';
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: '导出书架列表（${normalized.toUpperCase()}）',
-      fileName: 'yomihime_library_$stamp.$normalized',
-      type: FileType.custom,
-      allowedExtensions: [normalized],
-    );
-    if (!mounted || path == null || path.isEmpty) return null;
-    bool stillAuthorized() => !wasUnlocked || lib.hiddenCategoriesUnlocked;
-    final file = normalized == 'json'
-        ? await lib.exportLibraryJson(
-            targetFile: path,
-            stillAuthorized: stillAuthorized,
-          )
-        : await lib.exportLibraryCsv(
-            targetFile: path,
-            classicFormat: classicFormat,
-            stillAuthorized: stillAuthorized,
-          );
-    notice('已导出书架列表：${file.path}');
-    return file.path;
   }
   Future<void> _clearAllSessionsAction() => run(() async {
         if (!await confirm(

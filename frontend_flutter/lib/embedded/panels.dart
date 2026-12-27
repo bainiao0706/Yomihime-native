@@ -337,8 +337,9 @@ class _TrackerMetaEditorState extends State<_TrackerMetaEditor> {
             parseTrackerChapterProgress(widget.service, _progressCtrl.text);
         final currentProgress =
             widget.library.serviceTrackProgress(widget.bookId, widget.service);
+        final progressChanged = (desiredProgress - currentProgress).abs() >= 1e-9;
         var allowRollback = false;
-        if (desiredProgress < currentProgress) {
+        if (progressChanged && desiredProgress < currentProgress) {
           final confirmed = await showDialog<bool>(
             context: context,
             builder: (ctx) => AlertDialog(
@@ -370,7 +371,7 @@ class _TrackerMetaEditorState extends State<_TrackerMetaEditor> {
           finishDate:
               caps.supportsReadingDates ? _finishCtrl.text.trim() : null,
           private: caps.supportsPrivateTracking ? _private : null,
-          progress: desiredProgress,
+          progress: progressChanged ? desiredProgress : null,
           allowRollback: allowRollback,
         );
         return '已同步 ${caps.label} 记录（进度 ${_formatProgress(saved)} 章）';
@@ -1757,7 +1758,10 @@ extension _Controls on _Shelf {
                     subtitle: const Text('原版 8 字段，另存为 CSV，自动排除锁定隐藏分类'),
                     leading: const Icon(Icons.table_chart_outlined),
                     onTap: () => s.work(() async {
-                          final exported = await _exportLibraryList('csv');
+                          final exported = await _exportLibraryList(
+                            'csv',
+                            showNotice: false,
+                          );
                           return exported == null ? null : '已导出到 $exported';
                         })),
                 ListTile(
@@ -1765,7 +1769,10 @@ extension _Controls on _Shelf {
                     subtitle: const Text('原版 8 字段 JSON 数组，另存为 JSON，自动排除锁定隐藏分类'),
                     leading: const Icon(Icons.data_object_outlined),
                     onTap: () => s.work(() async {
-                          final exported = await _exportLibraryList('json');
+                          final exported = await _exportLibraryList(
+                            'json',
+                            showNotice: false,
+                          );
                           return exported == null ? null : '已导出到 $exported';
                         })),
                 ListTile(
@@ -2231,7 +2238,7 @@ extension _Controls on _Shelf {
         clientId: clientId,
         redirectUri: redirectUri,
         state: oauthState,
-        codeChallenge: pkce?.challenge,
+        codeChallenge: svc == 'mal' ? pkce?.verifier : pkce?.challenge,
         useImplicit: useImplicit,
       );
       if (authUri == null) {
@@ -2351,14 +2358,14 @@ extension _Controls on _Shelf {
               label: const Text('打开系统浏览器授权'),
               onPressed: () => s.work(() async {
                 lib.setTrackerClientId(svc, clientId);
-                final url = clientId.isNotEmpty
+                final url = (caps.supportsImplicitOAuth && clientId.isNotEmpty)
                     ? (lib
                             .buildTrackerAuthorizeUri(
                               svc,
                               clientId: clientId,
                               redirectUri: redirectUri,
                               state: generateOAuthState(),
-                              useImplicit: caps.supportsImplicitOAuth,
+                              useImplicit: true,
                             )
                             ?.toString() ??
                         lib.trackerOAuthUrl(svc))

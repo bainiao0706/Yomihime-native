@@ -1665,6 +1665,14 @@ extension Catalog on Library {
     final tmp = _uniqueTempFile(target.path);
     try {
       await tmp.writeAsBytes(bytes, flush: true);
+      if (stillAuthorized != null && !stillAuthorized()) {
+        throw StateError('导出已取消：隐藏分类状态已变化');
+      }
+      if (expectedUnlocked != null &&
+          expectedUnlocked &&
+          !hiddenCategoriesUnlocked) {
+        throw StateError('导出已取消：隐藏分类已重新锁定');
+      }
       return await _publishExport(tmp, target);
     } catch (_) {
       try {

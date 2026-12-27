@@ -197,6 +197,14 @@ void main() {
     expect(stateErr, isA<FormatException>());
     expect(stateErr.toString(), isNot(contains('LEAK_CODE_99')));
 
+    // Error param with stripped characters (e.g. spaces) must NOT throw RangeError.
+    final errCb = parseOAuthCallback(
+      'http://127.0.0.1:43821/oauth/mal/callback?error=access%20denied%21&state=$state',
+      expectedRedirect: redirect,
+      expectedState: state,
+    );
+    expect(errCb.error, 'accessdenied');
+
     // Auth code exchange: success & 400 expired/rejected.
     final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => srv.close(force: true));
@@ -371,6 +379,12 @@ void main() {
       await lib.pullServiceTrack(id, 'mangabaka');
       expect(lib.serviceTrackProgress(id, 'mangabaka'), 12.5);
       expect(lib.serviceTrack(id, 'mangabaka')?['synced'], 12);
+
+      // Local metadata save & same-media rebind MUST preserve decimal 12.5.
+      lib.updateServiceTrackMeta(id, 'mangabaka', status: 'reading');
+      expect(lib.serviceTrackProgress(id, 'mangabaka'), 12.5);
+      lib.bindServiceTrack(id, 'mangabaka', 777, title: 'Dec Manga Updated');
+      expect(lib.serviceTrackProgress(id, 'mangabaka'), 12.5);
 
       // Rollback without explicit confirmation must throw and NOT write.
       await expectLater(

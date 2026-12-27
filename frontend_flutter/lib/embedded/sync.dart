@@ -318,11 +318,9 @@ bool isTrackerOAuthCallback(String url, Uri expectedRedirect) {
   }
   final err = (queryParams['error'] ?? fragParams['error'] ?? '').trim();
   if (err.isNotEmpty) {
+    final cleaned = err.replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '');
     final safeErr =
-        err.replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '').substring(
-              0,
-              err.length > 48 ? 48 : err.length,
-            );
+        cleaned.length > 48 ? cleaned.substring(0, 48) : cleaned;
     return (
       accessToken: null,
       code: null,
@@ -1430,10 +1428,12 @@ extension LocalSync on Library {
           setOption('lastDavError', '');
           setOption(
               'lastDavSkew', clockSkew ? '检测到远端时间戳超前本机超过 5 分钟，请检查设备时钟' : '');
+          _changed();
           onProgress?.call(1.0, 'done');
           return count;
         } catch (e) {
           setOption('lastDavError', e.toString());
+          _changed();
           rethrow;
         }
       });
@@ -1782,7 +1782,9 @@ extension LocalSync on Library {
         final binding = track(id);
         if (binding == null) throw StateError('尚未绑定');
         final media = binding['media'], target = progress ?? completed(id);
-        if (target < 1) throw StateError('未找到读完的章节编号，请手动指定进度');
+        if (target < 1 && progress == null) {
+          throw StateError('未找到读完的章节编号，请手动指定进度');
+        }
         final hasMeta = _hasStoredMeta(id, 'anilist');
         final meta = serviceTrack(id, 'anilist')!;
         final existing = await _ani(
@@ -2510,19 +2512,33 @@ extension LocalSync on Library {
       }
       _setTrackerAccountState(service, 'loggedIn', username: username);
     } on SocketException {
+      if (secret(trackerSecretKey(service)) != token) {
+        return trackerAccountStatus(service);
+      }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 网络连接失败');
     } on TimeoutException {
+      if (secret(trackerSecretKey(service)) != token) {
+        return trackerAccountStatus(service);
+      }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 验证请求超时');
     } on StateError catch (e) {
+      if (secret(trackerSecretKey(service)) != token) {
+        return trackerAccountStatus(service);
+      }
       final msg = e.message;
-      if (msg.contains('401') || msg.contains('过期') || msg.contains('无效')) {
+      if (msg.contains('HTTP 401') ||
+          msg.contains('令牌无效') ||
+          msg.contains('已过期')) {
         _setTrackerAccountState(service, 'expired', error: '$label 令牌已失效或过期');
       } else {
         _setTrackerAccountState(service, 'networkError', error: msg);
       }
     } catch (_) {
+      if (secret(trackerSecretKey(service)) != token) {
+        return trackerAccountStatus(service);
+      }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 验证失败，请检查网络后重试');
     }
@@ -2606,6 +2622,8 @@ extension LocalSync on Library {
     final payload = <String, dynamic>{
       'media': mediaId,
       'synced': synced,
+      if (service == 'mangabaka' && sameMedia)
+        'syncedProgress': serviceTrackProgress(bookId, service),
       'title': resolvedTitle,
     };
     if (sameMedia && _hasStoredMeta(bookId, service)) {
@@ -2796,6 +2814,8 @@ extension LocalSync on Library {
         jsonEncode({
           'media': current['media'] as int,
           'synced': current['synced'] as int,
+          if (service == 'mangabaka')
+            'syncedProgress': serviceTrackProgress(bookId, service),
           'title': current['title'] as String,
           'status': resolvedStatus,
           'score': resolvedScore,
@@ -3335,6 +3355,9 @@ extension LocalSync on Library {
               throw StateError('Kitsu 无法识别当前账号');
             }
             final userId = '${(meList.first as Map)['id'] ?? ''}'.trim();
+            if (userId.isEmpty) {
+              throw StateError('Kitsu 无法识别当前账号');
+            }
             final entryRes = await _trackerSend(
               service,
               Uri.https('kitsu.io', '/api/edge/library-entries', {
@@ -3583,7 +3606,10 @@ extension LocalSync on Library {
             }
         }
 
-        // Persist locally only after remote succeeded.
+        // Persist locally only after remote succeeded and binding is still intact.
+        if (serviceTrack(bookId, service)?['media'] != mediaId) {
+          throw StateError('追踪绑定已变更');
+        }
         if (service == 'anilist') {
           db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
               [actualProgress.floor(), bookId, mediaId]);
@@ -4138,7 +4164,9 @@ extension LocalSync on Library {
           targets.add(base.replace(pathSegments: [...current, '']));
         }
       }
-      for (final target in targets) {
+      for (var i = 0; i < targets.length; i++) {
+        final target = targets[i];
+        final isFinal = i == targets.length - 1;
         final Reply mk;
         try {
           mk = await exchange(
@@ -4156,9 +4184,18 @@ extension LocalSync on Library {
         if (mk.status == 200 ||
             mk.status == 201 ||
             mk.status == 204 ||
-            mk.status == 301 ||
-            mk.status == 405) {
+            (!isFinal && mk.status == 405)) {
           continue;
+        }
+        if (isFinal && (mk.status == 301 || mk.status == 405)) {
+          // Verify the directory actually exists instead of blindly trusting 301/405.
+          final verify = await exchange(
+            uri,
+            method: 'PROPFIND',
+            headers: {...headers, 'Depth': '0'},
+            limit: 4 * 1024 * 1024,
+          );
+          if (verify.status == 200 || verify.status == 207) continue;
         }
         throw StateError('WebDAV 创建目录失败（HTTP ${mk.status}）');
       }

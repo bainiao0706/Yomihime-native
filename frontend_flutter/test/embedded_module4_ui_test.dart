@@ -266,14 +266,16 @@ void main() {
     };
 
     // 1) No available sources
+    final noSrcDir = Directory.systemTemp.createTempSync('rec_nosrc_');
     final noSrcLib = _FakeRecLibrary(
-      Directory.systemTemp.createTempSync('rec_nosrc_'),
+      noSrcDir,
       fakeSources: const [],
       resultsBySource: const {},
     );
     addTearDown(() async {
       await noSrcLib.host.close();
       noSrcLib.dispose();
+      if (noSrcDir.existsSync()) await noSrcDir.delete(recursive: true);
     });
     await pumpAtSize(
       tester,
@@ -290,8 +292,9 @@ void main() {
     expect(find.text('无可用图源'), findsOneWidget);
 
     // 2) Partial failure preserves succeeded results and shows retry button
+    final partialDir = Directory.systemTemp.createTempSync('rec_part_');
     final partialLib = _FakeRecLibrary(
-      Directory.systemTemp.createTempSync('rec_part_'),
+      partialDir,
       fakeSources: const [
         {'id': 's1', 'name': 'GoodSource', 'lang': 'zh'},
         {'id': 's2', 'name': 'BadSource', 'lang': 'zh'},
@@ -309,6 +312,7 @@ void main() {
     addTearDown(() async {
       await partialLib.host.close();
       partialLib.dispose();
+      if (partialDir.existsSync()) await partialDir.delete(recursive: true);
     });
     await pumpAtSize(
       tester,
@@ -327,9 +331,46 @@ void main() {
     expect(find.text('Seed Manga Match'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
+    // 2b) Partial failure with 0 items from succeeding source still shows retry
+    final partialEmptyDir =
+        Directory.systemTemp.createTempSync('rec_partempty_');
+    final partialEmptyLib = _FakeRecLibrary(
+      partialEmptyDir,
+      fakeSources: const [
+        {'id': 's1', 'name': 'EmptyGood', 'lang': 'zh'},
+        {'id': 's2', 'name': 'BadSource', 'lang': 'zh'},
+      ],
+      resultsBySource: const {
+        's1': (items: [], error: null),
+        's2': (items: [], error: 'HTTP 502'),
+      },
+    );
+    addTearDown(() async {
+      await partialEmptyLib.host.close();
+      partialEmptyLib.dispose();
+      if (partialEmptyDir.existsSync()) {
+        await partialEmptyDir.delete(recursive: true);
+      }
+    });
+    await pumpAtSize(
+      tester,
+      const Size(1280, 800),
+      EmbeddedRecommendationsPage(
+        key: const ValueKey('rec-partial-empty'),
+        library: partialEmptyLib,
+        seedBook: seed,
+        onOpenBook: (_) async {},
+      ),
+    );
+    await tester.tap(find.text('跨源推荐'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('部分图源查询失败（1/2）'), findsOneWidget);
+    expect(find.text('重试失败图源'), findsOneWidget);
+
     // 3) All failed shows error state & retry button
+    final allFailDir = Directory.systemTemp.createTempSync('rec_allfail_');
     final allFailLib = _FakeRecLibrary(
-      Directory.systemTemp.createTempSync('rec_allfail_'),
+      allFailDir,
       fakeSources: const [
         {'id': 's1', 'name': 'FailA', 'lang': 'zh'},
       ],
@@ -340,6 +381,7 @@ void main() {
     addTearDown(() async {
       await allFailLib.host.close();
       allFailLib.dispose();
+      if (allFailDir.existsSync()) await allFailDir.delete(recursive: true);
     });
     await pumpAtSize(
       tester,
@@ -355,6 +397,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('全部图源查询失败'), findsOneWidget);
     expect(find.text('重试全部'), findsOneWidget);
+
+    // 4) Truly empty (all succeed with 0 items)
+    final emptyDir = Directory.systemTemp.createTempSync('rec_empty_');
+    final emptyLib = _FakeRecLibrary(
+      emptyDir,
+      fakeSources: const [
+        {'id': 's1', 'name': 'QuietSource', 'lang': 'zh'},
+      ],
+      resultsBySource: const {
+        's1': (items: [], error: null),
+      },
+    );
+    addTearDown(() async {
+      await emptyLib.host.close();
+      emptyLib.dispose();
+      if (emptyDir.existsSync()) await emptyDir.delete(recursive: true);
+    });
+    await pumpAtSize(
+      tester,
+      const Size(1280, 800),
+      EmbeddedRecommendationsPage(
+        key: const ValueKey('rec-empty'),
+        library: emptyLib,
+        seedBook: seed,
+        onOpenBook: (_) async {},
+      ),
+    );
+    await tester.tap(find.text('跨源推荐'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无推荐结果'), findsOneWidget);
   });
 
   test('B14 checkAllRepoUpdates checks without downloading or installing plugins',

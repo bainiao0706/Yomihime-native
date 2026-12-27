@@ -1318,7 +1318,7 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
         title: const Text('如何估算更新日期？'),
         content: const Text(
           '日历取历史章节上传间隔（至少 1 天，上限 180 天）的中位数，加到最近一章的上传日期，得到预计更新日期。\n\n'
-          '• 样本不足：有效上传日期少于 2 个不同日期时暂不生成估算，会单独列在「样本不足」分组。\n'
+          '• 样本不足：相邻章节上传间隔均不足 1 天（24 小时）或有效上传记录不足以计算间隔时暂不生成估算，会单独列在「样本不足」分组。\n'
           '• 已逾期：已过预计日期且尚未检测到新章节，并不代表图源延更。\n'
           '• 实际更新时间以图源为准，可右键作品选择「立即检查更新」。',
         ),
@@ -1537,7 +1537,7 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
                     child: const Text('今天'),
                   ),
                   ChoiceChip(
-                      label: Text('全部 (${books.length})'),
+                      label: Text('本月 (${filtered.length})'),
                       selected: day == null && !_dueOnly,
                       onSelected: (_) => setState(() {
                             _selected = null;
@@ -1720,6 +1720,7 @@ typedef _RecResult = ({
   List<JsonMap> items,
   List<({String id, String name, String error})> failedSources,
   int totalSources,
+  bool cancelled,
 });
 
 class _EmbeddedRecommendationsPageState
@@ -1776,7 +1777,8 @@ class _EmbeddedRecommendationsPageState
       return (
         items: existing,
         failedSources: const <({String id, String name, String error})>[],
-        totalSources: 0,
+        totalSources: allIds.length,
+        cancelled: false,
       );
     }
     final known = {
@@ -1798,13 +1800,22 @@ class _EmbeddedRecommendationsPageState
         generation != _generation ||
         (prefs.appLockEnabled && !prefs.appUnlocked);
     for (final query in ranker.queries) {
+      if (cancelled()) {
+        return (
+          items: existing,
+          failedSources: const <({String id, String name, String error})>[],
+          totalSources: allIds.length,
+          cancelled: true,
+        );
+      }
       await for (final group in lib.globalSearchStream(query,
           sourceIds: ids, isCancelled: cancelled)) {
         if (cancelled()) {
           return (
             items: existing,
             failedSources: const <({String id, String name, String error})>[],
-            totalSources: ids.length,
+            totalSources: allIds.length,
+            cancelled: true,
           );
         }
         final source = group.source['id'] as String;
@@ -1818,6 +1829,7 @@ class _EmbeddedRecommendationsPageState
           );
           continue;
         }
+        failedBySource.remove(source);
         for (final item in group.items) {
           final url = item['url'] as String? ?? '';
           if (url.isEmpty || (source == seed['source'] && url == seed['url'])) {
@@ -1856,11 +1868,20 @@ class _EmbeddedRecommendationsPageState
             ? fav
             : a['book']['title'].toString().compareTo(b['book']['title']);
       });
+    if (cancelled()) {
+      return (
+        items: existing,
+        failedSources: const <({String id, String name, String error})>[],
+        totalSources: allIds.length,
+        cancelled: true,
+      );
+    }
     _cachedOnlineItems = merged;
     return (
       items: merged,
       failedSources: failedBySource.values.toList(),
-      totalSources: ids.length,
+      totalSources: allIds.length,
+      cancelled: false,
     );
   }
 
@@ -1912,6 +1933,7 @@ class _EmbeddedRecommendationsPageState
         items: const <JsonMap>[],
         failedSources: const <({String id, String name, String error})>[],
         totalSources: 0,
+        cancelled: false,
       ));
       return;
     }
@@ -1928,6 +1950,7 @@ class _EmbeddedRecommendationsPageState
               items: list,
               failedSources: const <({String id, String name, String error})>[],
               totalSources: list.length,
+              cancelled: false,
             ),
           );
     }
@@ -1978,7 +2001,19 @@ class _EmbeddedRecommendationsPageState
                 failedSources:
                     const <({String id, String name, String error})>[],
                 totalSources: 0,
+                cancelled: false,
               );
+          if (result.cancelled) {
+            return classicEmptyState(
+              context,
+              icon: Icons.pause_circle_outline_rounded,
+              title: '查询已取消',
+              subtitle: '页面已切换或应用已锁定，可点击重试重新加载。',
+              actionLabel: '重新加载',
+              actionIcon: Icons.refresh,
+              onAction: () => setState(_load),
+            );
+          }
           final items = result.items;
           final failed = result.failedSources;
           final total = result.totalSources;
@@ -2005,6 +2040,20 @@ class _EmbeddedRecommendationsPageState
               actionLabel: '重试全部',
               actionIcon: Icons.refresh,
               onAction: () => setState(_load),
+            );
+          }
+          if (items.isEmpty && failed.isNotEmpty) {
+            return classicEmptyState(
+              context,
+              icon: Icons.warning_amber_rounded,
+              title: '部分图源查询失败（${failed.length}/$total）',
+              subtitle:
+                  '其余图源暂未返回相关作品。失败图源：${failed.map((f) => f.name).join('、')}',
+              actionLabel: '重试失败图源',
+              actionIcon: Icons.refresh,
+              onAction: () => setState(() => _load(
+                    retrySourceIds: failed.map((f) => f.id).toList(),
+                  )),
             );
           }
           if (items.isEmpty) {
@@ -2190,6 +2239,7 @@ class _EmbeddedSyncBackupPageState extends State<EmbeddedSyncBackupPage> {
     final fn = primary ?? widget.onOpenServicesDialog;
     if (fn != null) {
       await fn();
+      if (mounted) setState(() {});
     } else if (widget.onNotice != null) {
       widget.onNotice!('请从书架「更多」或「设置」打开完整同步面板');
     }
