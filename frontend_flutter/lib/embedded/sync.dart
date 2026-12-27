@@ -10,6 +10,29 @@ const kTrackerServices = <String>[
   'mangabaka',
 ];
 
+const remoteTrackDeletionServices = {
+  'anilist',
+  'mal',
+  'kitsu',
+  'shikimori',
+  'mangabaka',
+};
+
+String trackerTokenFromInput(String input) {
+  final raw = input.trim();
+  if (!raw.contains('://')) return raw;
+  try {
+    final uri = Uri.parse(raw);
+    final token = (uri.queryParameters['access_token'] ??
+            Uri.splitQueryString(uri.fragment)['access_token'])
+        ?.trim();
+    if (token != null && token.isNotEmpty) return token;
+  } on FormatException {
+    // Do not echo a callback URL in an error message.
+  }
+  throw const FormatException('回调地址不含访问令牌。请使用已授权的访问令牌，不能直接使用授权码。');
+}
+
 String trackerLabel(String service) => switch (service) {
       'anilist' => 'AniList',
       'bangumi' => 'Bangumi',
@@ -37,7 +60,7 @@ String _trackerOAuthUrl(String service) {
 
 String trackerOAuthUrl(String service) => _trackerOAuthUrl(service);
 
-const _koPolicies = {'ask', 'keep_local', 'use_remote'};
+const _koPolicies = {'ask', 'keep_local', 'use_remote', 'disabled'};
 const _koChecksumModes = {'filename', 'content'};
 const _trackerStatuses = {
   'reading',
@@ -873,12 +896,14 @@ extension LocalSync on Library {
     DateTime Function()? now,
     void Function(double progress, String stage)? onProgress,
     bool forceOverwrite = false,
+    bool restoreOnly = false,
   }) =>
       _syncLock.synchronized(() async {
         final clockNow = _clockNow(now);
         final nowUs = clockNow.microsecondsSinceEpoch;
         setOption('lastDavAttempt', clockNow.toString());
         try {
+          if (restoreOnly && forceOverwrite) throw ArgumentError('不能同时恢复和覆盖远端');
           final folder = checkedEndpoint(option('dav'));
           if (folder.hasQuery) {
             throw const FormatException('请填写现有 WebDAV 文件夹');
@@ -908,11 +933,12 @@ extension LocalSync on Library {
           var clockSkew = false;
           if (remote.status == 200) {
             final tag = remote.etag?.trim();
-            if (tag == null ||
-                !RegExp(r'^"[^"\x00-\x20\x7f]*"$').hasMatch(tag)) {
+            if (!restoreOnly &&
+                (tag == null ||
+                    !RegExp(r'^"[^"\x00-\x20\x7f]*"$').hasMatch(tag))) {
               throw StateError('WebDAV 未返回强 ETag，已停止以保护远端文件');
             }
-            headers['If-Match'] = tag;
+            if (!restoreOnly) headers['If-Match'] = tag!;
             onProgress?.call(0.6, 'merging');
             if (!forceOverwrite) {
               final dynamic decoded;
@@ -961,6 +987,13 @@ extension LocalSync on Library {
             throw StateError('WebDAV 服务器拒绝访问或为只读（HTTP ${remote.status}）');
           } else {
             throw StateError('读取同步文件失败 HTTP ${remote.status}');
+          }
+          if (restoreOnly) {
+            if (pending == null) throw StateError('远端没有可恢复的同步文件');
+            count = merge(pending);
+            setOption('lastDavError', '');
+            onProgress?.call(1.0, 'done');
+            return count;
           }
           onProgress?.call(0.85, 'uploading');
           final outgoing =
@@ -1782,6 +1815,104 @@ extension LocalSync on Library {
     db.execute('DELETE FROM options WHERE key=?', ['track.$service.$bookId']);
     _changed();
   }
+
+  /// Only called after explicit remote deletion confirmation. The expected
+  /// media ID prevents a delayed dialog from removing a replacement binding.
+  Future<void> deleteRemoteTrackAndUnbind(int bookId, String service,
+          {required int expectedMedia, required bool Function() authorized}) =>
+      _syncLock.synchronized(() async {
+        if (!remoteTrackDeletionServices.contains(service)) {
+          throw UnsupportedError('该平台仅支持本地解绑');
+        }
+        final secretKey = service == 'anilist' ? 'ani' : 'tracker.$service';
+        final token = secret(secretKey);
+        if (token.isEmpty) throw StateError('请先配置访问令牌');
+        void checkBinding() {
+          if (!authorized() ||
+              isBookHidden(bookId) ||
+              secret(secretKey) != token ||
+              serviceTrack(bookId, service)?['media'] != expectedMedia) {
+            throw StateError('账号、绑定或锁定状态已变化，请重新确认');
+          }
+        }
+
+        checkBinding();
+        if (service == 'anilist') {
+          final data = await _ani(
+              r'query ($id:Int){Media(id:$id,type:MANGA){mediaListEntry{id}}}',
+              {'id': expectedMedia});
+          final entry = data['Media']?['mediaListEntry'];
+          final id = entry is Map ? _asPositiveInt(entry['id']) : null;
+          if (id == null) throw StateError('未找到对应追踪记录');
+          checkBinding();
+          final result = await _ani(
+              r'mutation ($id:Int){DeleteMediaListEntry(id:$id){deleted}}',
+              {'id': id});
+          if (result['DeleteMediaListEntry']?['deleted'] != true) {
+            throw StateError('AniList 未确认删除');
+          }
+        } else {
+          final headers = {
+            'Authorization': 'Bearer $token',
+            'User-Agent': 'Yomihime',
+            if (service == 'kitsu') 'Accept': 'application/vnd.api+json',
+          };
+          Future<dynamic> get(Uri url) async => _decodeTrackerJson(
+              await _trackerSend(service, url, headers: headers), service);
+          int singleId(dynamic list) {
+            if (list is List && list.length == 1 && list.single is Map) {
+              final id = _asPositiveInt(list.single['id']);
+              if (id != null) return id;
+            }
+            throw StateError('无法唯一定位追踪记录，已停止删除');
+          }
+
+          final Uri url;
+          switch (service) {
+            case 'mal':
+              url = Uri.https('api.myanimelist.net',
+                  '/v2/manga/$expectedMedia/my_list_status');
+            case 'mangabaka':
+              url = Uri.https(
+                  'api.mangabaka.org', '/v1/my/library/$expectedMedia');
+            case 'kitsu':
+              final me = await get(Uri.https(
+                  'kitsu.io', '/api/edge/users', {'filter[self]': 'true'}));
+              final user = singleId(me['data']);
+              final entries =
+                  await get(Uri.https('kitsu.io', '/api/edge/library-entries', {
+                'filter[userId]': '$user',
+                'filter[mangaId]': '$expectedMedia',
+              }));
+              final entry = singleId(entries['data']);
+              url = Uri.https('kitsu.io', '/api/edge/library-entries/$entry');
+            case 'shikimori':
+              final me =
+                  await get(Uri.https('shikimori.one', '/api/users/whoami'));
+              final user = singleId([me]);
+              final entries =
+                  await get(Uri.https('shikimori.one', '/api/v2/user_rates', {
+                'user_id': '$user',
+                'target_id': '$expectedMedia',
+                'target_type': 'Manga',
+              }));
+              final entry = singleId(entries);
+              url = Uri.https('shikimori.one', '/api/v2/user_rates/$entry');
+            default:
+              throw UnsupportedError('该平台仅支持本地解绑');
+          }
+          checkBinding();
+          final res = await _trackerSend(service, url,
+              method: 'DELETE', headers: headers);
+          if (res.status != 200 && res.status != 204) {
+            throw StateError('平台尚未确认删除');
+          }
+        }
+        if (serviceTrack(bookId, service)?['media'] == expectedMedia &&
+            secret(secretKey) == token) {
+          unbindServiceTrack(bookId, service);
+        }
+      });
 
   void updateServiceTrackMeta(
     int bookId,
@@ -2691,6 +2822,35 @@ extension LocalSync on Library {
     setOption('ko.policy', policy);
   }
 
+  String get koBackwardPolicy {
+    final raw = option('ko.backward', 'keep_local');
+    return _koPolicies.contains(raw) ? raw : 'keep_local';
+  }
+
+  void setKoBackwardPolicy(String policy) {
+    if (!_koPolicies.contains(policy)) {
+      throw ArgumentError.value(policy, 'policy', '不支持的 KOReader 冲突策略');
+    }
+    setOption('ko.backward', policy);
+  }
+
+  double? get koPercentageTolerance {
+    final n = double.tryParse(option('ko.percentage'));
+    return n != null && n >= 0 && n <= 1 ? n : null;
+  }
+
+  void setKoPercentageTolerance(double? value) {
+    if (value != null && (!value.isFinite || value < 0 || value > 1)) {
+      throw ArgumentError.value(value, 'value', '容差须在 0 到 1 之间');
+    }
+    setOption('ko.percentage', value?.toString() ?? '');
+    _changed();
+  }
+
+  String get koToleranceLabel => koPercentageTolerance == null
+      ? '$koTolerance 页'
+      : '${(koPercentageTolerance! * 100).toStringAsFixed(1)}%';
+
   String get koChecksumMode {
     final raw = option('ko.checksum', 'filename');
     return _koChecksumModes.contains(raw) ? raw : 'filename';
@@ -2801,20 +2961,28 @@ extension LocalSync on Library {
         final fresh =
             rows('SELECT page FROM chapters WHERE id=?', [chapter['id']])
                 .single['page'] as int;
-        if (next <= fresh) return '本机进度更靠前或一致';
-        if ((next - fresh) <= koTolerance) {
+        if (next == fresh) return '本机进度更靠前或一致';
+        final policy = next > fresh ? koPolicy : koBackwardPolicy;
+        if (policy == 'disabled') return '该方向的进度同步已关闭';
+        final delta = (next - fresh).abs();
+        final ratio = koPercentageTolerance;
+        if (ratio == null ? delta <= koTolerance : delta / total <= ratio) {
           return '进度差异在容差范围内，已跳过';
         }
-        final policy = koPolicy;
         if (policy == 'keep_local') {
           return '已按策略保留本机进度';
         }
         if (policy == 'ask') {
-          final confirmed = confirmOverwrite != null &&
-              await confirmOverwrite(fresh, next);
+          final confirmed =
+              confirmOverwrite != null && await confirmOverwrite(fresh, next);
           if (!confirmed) {
             return '已取消同步，保留本机进度';
           }
+        }
+        if (rows('SELECT page FROM chapters WHERE id=?', [chapter['id']])
+                .firstOrNull?['page'] !=
+            fresh) {
+          return '阅读进度已变化，请重新同步';
         }
         progress(chapter['id'], next, total, finished: next == total);
         _changed();
@@ -2898,10 +3066,13 @@ extension LocalSync on Library {
               for (final b in books) {
                 if (_disposed) return;
                 final id = b['id'] as int;
-                if (!includedInUpdates(id) || isBookHidden(id)) continue;
+                if (!shouldUpdateBook(id)) continue;
                 try {
-                  await add(b);
-                } catch (_) {
+                  await updateBook(b);
+                } catch (error) {
+                  if (!_disposed) {
+                    recordUpdateError(b['title'], error.toString(), bookId: id);
+                  }
                   taskFailed = true;
                   errors.add('更新 ${b["title"]} 失败');
                 }

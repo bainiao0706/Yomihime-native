@@ -498,6 +498,24 @@ void main() {
     final msgApplied = await lib.koSync(lib.chapters(idA).single, push: false);
     expect(msgApplied, '已同步到第 5 页');
     expect(lib.chapters(idA).single['page'], 5);
+
+    remotePage = 1;
+    await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(lib.chapters(idA).single['page'], 5);
+    lib.setKoBackwardPolicy('use_remote');
+    lib.setKoPercentageTolerance(0.2);
+    await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(lib.chapters(idA).single['page'], 5);
+    lib.setKoPercentageTolerance(0.15);
+    await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(lib.chapters(idA).single['page'], 1);
+    expect(() => lib.setKoPercentageTolerance(double.nan), throwsArgumentError);
+    lib.setKoPolicy('disabled');
+    remotePage = 10;
+    await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(lib.chapters(idA).single['page'], 1);
+    lib.setKoPercentageTolerance(null);
+    expect(lib.koTolerance, 3);
   });
 
   test('WebDAV syncDav reports progress stages and forceOverwrite skips remote merge while keeping backup & If-Match', () async {

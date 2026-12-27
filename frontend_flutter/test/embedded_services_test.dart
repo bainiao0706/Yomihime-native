@@ -178,6 +178,9 @@ void main() {
     });
     lib.configure(
         'dav', 'http://127.0.0.1:${srv.port}/dav', 'reader', 'password');
+    expect(await lib.syncDav(restoreOnly: true), 1);
+    expect(writes, 0);
+    expect(lib.books, hasLength(1));
     expect(await lib.syncDav(), 1);
     await expectLater(lib.syncDav(), throwsStateError);
     expect(writes, 2);
@@ -307,8 +310,17 @@ void main() {
     for (final (tab, label) in [(0, '分类与筛选'), (3, '图源仓库'), (4, '同步、备份与定时任务')]) {
       await t.pumpWidget(MaterialApp(home: Bookshelf(tab: tab, library: lib)));
       await t.pumpAndSettle();
+      if (tab == 3) {
+        await t.tap(find.text('插件'));
+        await t.pumpAndSettle();
+      }
       await t.tap(tab == 3 ? find.text(label) : find.byTooltip(label));
       await t.pumpAndSettle();
+      if (tab == 4) {
+        expect(find.text('备份、同步与追踪'), findsOneWidget);
+        await t.tap(find.byTooltip('打开完整服务面板'));
+        await t.pumpAndSettle();
+      }
       expect(find.byType(Dialog), findsOneWidget);
       expect(t.takeException(), isNull);
       await t.tap(find.byTooltip('关闭'));

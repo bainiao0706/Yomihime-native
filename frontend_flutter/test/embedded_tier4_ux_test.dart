@@ -54,7 +54,8 @@ void main() {
         home: SizedBox(width: 1200, height: 800, child: child),
       );
 
-  testWidgets('Tab 0 shows continue reading strip when history exists and hides while searching',
+  testWidgets(
+      'Tab 0 shows continue reading strip when history exists and hides while searching',
       (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -84,7 +85,8 @@ void main() {
     expect(find.text('继续阅读'), findsNothing);
   });
 
-  testWidgets('Density toggle cycles ui.density standard -> comfortable -> compact',
+  testWidgets(
+      'Density toggle cycles ui.density standard -> comfortable -> compact',
       (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -132,7 +134,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('搜索页面、操作、漫画或图源…'), findsOneWidget);
-    expect(find.text('离线与同步'), findsOneWidget);
+    expect(find.text('更多'), findsOneWidget);
     expect(find.text('Beta Adventure'), findsWidgets);
     expect(find.text('Gamma Mystery'), findsWidgets);
   });

@@ -258,14 +258,12 @@ class _SuwayomiStatsPageState extends State<SuwayomiStatsPage> {
                           padding: const EdgeInsets.only(top: 8, left: 4),
                           child: Text(
                             '阅读活动与下载数仅统计已加载的可见记录。',
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
-                                ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant,
-                                ),
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                    ),
                           ),
                         ),
                       const SizedBox(height: 12),
@@ -404,12 +402,7 @@ class _SuwayomiStatsPageState extends State<SuwayomiStatsPage> {
           final kpiItems = [
             ('总藏书', '$total', Icons.library_books_outlined, colors.primary),
             ('未读章节', '$unread', Icons.bookmarks_outlined, colors.secondary),
-            (
-              '已下载章节',
-              downloadLabel,
-              Icons.download_outlined,
-              colors.tertiary
-            ),
+            ('已下载章节', downloadLabel, Icons.download_outlined, colors.tertiary),
             (
               '连载中',
               '${publication['ONGOING'] ?? 0}',
@@ -474,11 +467,11 @@ class _SuwayomiStatsPageState extends State<SuwayomiStatsPage> {
                                 .textTheme
                                 .headlineSmall
                                 ?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
                           const SizedBox(height: 2),
                           Text(
@@ -582,6 +575,12 @@ DateTime _calendarDay(DateTime date) =>
     DateTime.utc(date.year, date.month, date.day);
 
 String _dateKey(DateTime day) => day.toIso8601String().split('T').first;
+
+Widget readingActivityCard(List<SuwayomiChapter> history, {DateTime? now}) {
+  final today = _calendarDay(now ?? DateTime.now());
+  return _ReadingActivityCard(
+      activity: _ReadingActivity.fromHistory(history, today), today: today);
+}
 
 class _ReadingActivity {
   const _ReadingActivity({

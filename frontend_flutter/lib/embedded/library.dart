@@ -161,10 +161,12 @@ class DownloadTask {
 }
 
 class Library extends ChangeNotifier {
+  final bool Function(bool manual)? shouldSyncProgress;
   Library(this.home,
       {String? bundle,
       ExtensionHost? host,
       this.downloadTemplate,
+      this.shouldSyncProgress,
       this.onDownloaded}) {
     home.createSync(recursive: true);
     db = openSqliteDatabase(p.join(home.path, 'library.sqlite3'));
@@ -286,6 +288,14 @@ class Library extends ChangeNotifier {
     _changed();
   }
 
+  int get retentionMode => autoDeleteReadOffline
+      ? (int.tryParse(option('dl.retention')) ?? 1).clamp(1, 3)
+      : 0;
+  void setRetentionMode(int mode) {
+    setOption('dl.retention', mode.clamp(1, 3).toString());
+    setAutoDeleteReadOffline(mode > 0);
+  }
+
   bool get autoDeleteReadOffline => option('dl.autoDeleteRead') == '1';
   void setAutoDeleteReadOffline(bool value) {
     setOption('dl.autoDeleteRead', value ? '1' : '0');
@@ -315,9 +325,20 @@ class Library extends ChangeNotifier {
       final ch = list[i];
       if (ch['active'] != 1) continue;
       if (((ch['finished'] as int?) ?? 0) != 0) continue;
-      enqueueDownload(book, ch);
-      queued++;
+      if (_enqueueSingle(book, ch)) queued++;
     }
+    if (queued > 0) {
+      _changed();
+      if (!_downloadsPaused) unawaited(_drainDownloadQueue());
+    }
+  }
+
+  int get gridColumns =>
+      (int.tryParse(option('ui.gridColumns')) ?? 0).clamp(0, 10);
+
+  void setGridColumns(int columns) {
+    setOption('ui.gridColumns', columns.clamp(0, 10).toString());
+    _changed();
   }
 
   bool get downloadedOnly => option('ui.downloadedOnly') == '1';
@@ -622,6 +643,11 @@ class Library extends ChangeNotifier {
       throw StateError('无法唯一定位原作品，请在书架中手动刷新');
     }
     await add(matches.single);
+    clearUpdateError(entry);
+  }
+
+  void clearUpdateError(JsonMap entry) {
+    final id = entry['bookId'];
     final records = _storedErrors;
     records.removeWhere((e) =>
         e['time'] == entry['time'] &&
@@ -688,12 +714,16 @@ class Library extends ChangeNotifier {
     }
   }
 
-  int enqueueUnreadDownloads(int bookId, {int? limit}) {
-    final bookRow = rows('SELECT * FROM books WHERE id=?', [bookId]).firstOrNull;
+  int enqueueUnreadDownloads(int bookId, {int? limit}) =>
+      enqueueBookDownloads(bookId, unreadOnly: true, limit: limit);
+
+  int enqueueBookDownloads(int bookId, {bool unreadOnly = false, int? limit}) {
+    final bookRow =
+        rows('SELECT * FROM books WHERE id=?', [bookId]).firstOrNull;
     if (bookRow == null || bookRow['source'] == 'local') return 0;
     final candidates = <JsonMap>[];
     for (final ch in chapters(bookId)) {
-      if (ch['active'] != 1 || ((ch['finished'] as int?) ?? 0) != 0) continue;
+      if (ch['active'] != 1 || (unreadOnly && ch['finished'] == 1)) continue;
       if (_isOfflineComplete(ch['offline'] as String?)) continue;
       final int id = ch['id'] as int;
       if (downloads.containsKey(id)) continue;
@@ -785,6 +815,11 @@ class Library extends ChangeNotifier {
     final task = _downloadQueue.removeAt(index);
     _downloadQueue.insert(target, task);
     _changed();
+  }
+
+  void moveDownloadToEnd(int chapterId) {
+    if (!downloadQueue.any((t) => t.chapterId == chapterId)) return;
+    reorderDownload(chapterId, _downloadQueue.length);
   }
 
   void moveDownloadToTop(int chapterId) {
@@ -1175,6 +1210,14 @@ class Library extends ChangeNotifier {
     return _isManagedOfflineDir(relocated) ? relocated : null;
   }
 
+  Directory? offlineDirectory(int chapterId) {
+    final entry = rows(
+        'SELECT offline FROM chapters WHERE id=? AND book IN ($visibleBookIdsSql)',
+        [chapterId]).firstOrNull;
+    final dir = _resolveOfflineDir(entry?['offline'] as String?);
+    return dir == null ? null : Directory(dir);
+  }
+
   int? _readValidOfflineCount(String dir) {
     final cbz = p.join(dir, 'chapter.cbz');
     if (File(cbz).existsSync()) {
@@ -1413,6 +1456,7 @@ class Library extends ChangeNotifier {
     required bool deduplicateBooks,
     required String query,
     required bool unfinishedOnly,
+    required bool startedOnly,
     required bool notInLibraryOnly,
     required bool unreadOnly,
     required bool bookmarkedOnly,
@@ -1446,6 +1490,9 @@ class Library extends ChangeNotifier {
           "(lower(b.title) LIKE ? ESCAPE '\\' OR lower(c.name) LIKE ? ESCAPE '\\')");
       args.add(pattern);
       args.add(pattern);
+    }
+    if (startedOnly) {
+      conditions.add('(c.finished=1 OR c.visited>0 OR c.page>1)');
     }
     if (unfinishedOnly) {
       conditions.add('c.finished!=1');
@@ -1490,6 +1537,7 @@ class Library extends ChangeNotifier {
     bool deduplicateBooks = false,
     String query = '',
     bool unfinishedOnly = false,
+    bool startedOnly = false,
     bool notInLibraryOnly = false,
     bool unreadOnly = false,
     bool bookmarkedOnly = false,
@@ -1504,6 +1552,7 @@ class Library extends ChangeNotifier {
       deduplicateBooks: deduplicateBooks,
       query: query,
       unfinishedOnly: unfinishedOnly,
+      startedOnly: startedOnly,
       notInLibraryOnly: notInLibraryOnly,
       unreadOnly: unreadOnly,
       bookmarkedOnly: bookmarkedOnly,
@@ -1540,6 +1589,7 @@ class Library extends ChangeNotifier {
     bool deduplicateBooks = false,
     String query = '',
     bool unfinishedOnly = false,
+    bool startedOnly = false,
     bool notInLibraryOnly = false,
     bool unreadOnly = false,
     bool bookmarkedOnly = false,
@@ -1552,6 +1602,7 @@ class Library extends ChangeNotifier {
       deduplicateBooks: deduplicateBooks,
       query: query,
       unfinishedOnly: unfinishedOnly,
+      startedOnly: startedOnly,
       notInLibraryOnly: notInLibraryOnly,
       unreadOnly: unreadOnly,
       bookmarkedOnly: bookmarkedOnly,
@@ -1667,9 +1718,16 @@ class Library extends ChangeNotifier {
     clearHistory(bookIds: visible);
   }
 
-  void favorite(int id, bool value) => _transaction(() => db.execute(
-      'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
-      [value ? 1 : 0, value ? 0 : 1, id]));
+  void favorite(int id, bool value) => batchFavorite([id], value);
+  void _assignDefaultCategory(int id) {
+    final name = defaultCategory;
+    if (name.isEmpty || !categories.contains(name) || labels(id).isNotEmpty) {
+      return;
+    }
+    db.execute('INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
+        [id, name]);
+  }
+
   void batchFavorite(Iterable<int> bookIds, bool value) {
     final ids = bookIds.toSet().toList();
     if (ids.isEmpty) return;
@@ -1677,6 +1735,11 @@ class Library extends ChangeNotifier {
     final unfav = value ? 0 : 1;
     _transaction(() {
       for (final id in ids) {
+        if (value &&
+            rows('SELECT id FROM books WHERE id=? AND favorite=0', [id])
+                .isNotEmpty) {
+          _assignDefaultCategory(id);
+        }
         db.execute('UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
             [fav, unfav, id]);
       }
@@ -1705,6 +1768,38 @@ class Library extends ChangeNotifier {
     });
   }
 
+  Future<void> _syncFinished(Iterable<int> ids, {required bool manual}) async {
+    if (_disposed || shouldSyncProgress?.call(manual) != true) return;
+    final books = <int>{};
+    for (final id in ids) {
+      final b = rows(
+          'SELECT book FROM chapters WHERE id=? AND book IN ($visibleBookIdsSql)',
+          [id]).firstOrNull?['book'];
+      if (b is int) books.add(b);
+    }
+    for (final id in books) {
+      for (final svc in kTrackerServices) {
+        if (_disposed ||
+            shouldSyncProgress?.call(manual) != true ||
+            isBookHidden(id)) {
+          return;
+        }
+        try {
+          final binding = serviceTrack(id, svc);
+          if (binding == null ||
+              completed(id) <= (binding['synced'] as int? ?? 0)) {
+            continue;
+          }
+          await pushServiceTrack(id, svc);
+        } catch (_) {
+          if (!_disposed) {
+            setOption('taskStatus', '${trackerLabel(svc)} 进度同步失败，请检查账号设置');
+          }
+        }
+      }
+    }
+  }
+
   void markChaptersRead(Iterable<int> chapterIds, bool read) {
     final ids = chapterIds.toSet().toList();
     if (ids.isEmpty) return;
@@ -1719,6 +1814,14 @@ class Library extends ChangeNotifier {
             [id, now]);
       }
     });
+    if (read) {
+      unawaited(_syncFinished(ids, manual: true));
+      if (option('dl.deleteManual') == '1') {
+        for (final id in ids) {
+          scheduleAutoDeleteIfEligible(id, manual: true);
+        }
+      }
+    }
   }
 
   void markChaptersBelow(int bookId, int chapterId, bool read) {
@@ -1736,8 +1839,12 @@ class Library extends ChangeNotifier {
       (_activeChapterIds[chapterId] ?? 0) > 0 ||
       (_activeChapterReads[chapterId] ?? 0) > 0;
 
-  bool _isAutoDeleteEligible(int chapterId) {
-    if (_disposed || !autoDeleteReadOffline) return false;
+  final _manualDeletes = <int>{};
+  bool _isAutoDeleteEligible(int chapterId, {bool manual = false}) {
+    if (_disposed ||
+        !(manual ? option('dl.deleteManual') == '1' : autoDeleteReadOffline)) {
+      return false;
+    }
     final ch = rows(
       'SELECT offline, bookmark, finished FROM chapters WHERE id=?',
       [chapterId],
@@ -1776,13 +1883,17 @@ class Library extends ChangeNotifier {
     }
   }
 
-  void scheduleAutoDeleteIfEligible(int chapterId) {
-    if (_disposed || !autoDeleteReadOffline) return;
+  void scheduleAutoDeleteIfEligible(int chapterId, {bool manual = false}) {
+    if (_disposed ||
+        !(manual ? option('dl.deleteManual') == '1' : autoDeleteReadOffline)) {
+      return;
+    }
     if (_isChapterBusy(chapterId)) {
+      if (manual) _manualDeletes.add(chapterId);
       _pendingAutoDelete.add(chapterId);
       return;
     }
-    if (_isAutoDeleteEligible(chapterId)) {
+    if (_isAutoDeleteEligible(chapterId, manual: manual)) {
       unawaited(deleteOffline(chapterId));
     }
   }
@@ -1792,7 +1903,8 @@ class Library extends ChangeNotifier {
     if (!_pendingAutoDelete.contains(chapterId)) return;
     if (_isChapterBusy(chapterId)) return;
     _pendingAutoDelete.remove(chapterId);
-    if (_isAutoDeleteEligible(chapterId)) {
+    final manual = _manualDeletes.remove(chapterId);
+    if (_isAutoDeleteEligible(chapterId, manual: manual)) {
       unawaited(deleteOffline(chapterId));
     }
   }
@@ -1806,6 +1918,10 @@ class Library extends ChangeNotifier {
       });
   void progress(int chapter, int page, int total, {bool finished = false}) {
     if (total < 1 || page < 1 || page > total) return;
+    final newlyFinished = finished &&
+        shouldSyncProgress != null &&
+        rows('SELECT id FROM chapters WHERE id=? AND finished=0', [chapter])
+            .isNotEmpty;
     final now = _now;
     db.execute('BEGIN IMMEDIATE');
     try {
@@ -1826,7 +1942,23 @@ class Library extends ChangeNotifier {
       rethrow;
     }
     if (!_disposed && finished) {
-      scheduleAutoDeleteIfEligible(chapter);
+      if (newlyFinished) {
+        unawaited(_syncFinished([chapter], manual: false));
+      }
+      final mode = retentionMode;
+      if (mode == 1) {
+        scheduleAutoDeleteIfEligible(chapter);
+      } else if (mode > 1) {
+        final b = rows('SELECT book FROM chapters WHERE id=?', [chapter])
+            .firstOrNull?['book'];
+        if (b is int) {
+          final list = chapters(b);
+          final index = list.indexWhere((c) => c['id'] == chapter);
+          if (index >= mode - 1) {
+            scheduleAutoDeleteIfEligible(list[index - mode + 1]['id']);
+          }
+        }
+      }
     }
   }
 
@@ -1911,6 +2043,8 @@ class Library extends ChangeNotifier {
                 }
               }
               for (final s in result) {
+                setOption('source.nsfw.${s['id']}',
+                    entry?['nsfw'] == true || entry?['nsfw'] == 1 ? '1' : '0');
                 db.execute('INSERT INTO sources VALUES(?,?,?,?)',
                     [s['id'], s['name'], s['lang'], jar]);
               }
@@ -2303,6 +2437,74 @@ class Library extends ChangeNotifier {
     });
   }
 
+  bool updatePreference(String key) => option('updates.$key') == '1';
+
+  bool shouldUpdateBook(int id) {
+    if (isBookHidden(id) || !includedInUpdates(id)) return false;
+    if (updatePreference('excludeCompleted') &&
+        const [2, 4].contains(bookMeta(id)['status'])) {
+      return false;
+    }
+    final list = chapters(id);
+    if (updatePreference('excludeUnread') &&
+        list.any((c) => c['finished'] == 0)) {
+      return false;
+    }
+    if (updatePreference('excludeNotStarted') &&
+        !list.any((c) => c['finished'] == 1 || c['visited'] > 0)) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<int> updateBook(JsonMap book) async {
+    final id = book['id'] as int;
+    final before = chapters(id);
+    final existing = rows('SELECT id FROM chapters WHERE book=?', [id])
+        .map((r) => r['id'])
+        .toSet();
+    // A background refresh must not restore a book removed during the request.
+    final updatedId = await add(book, favorite: false);
+    if (_disposed ||
+        updatedId != id ||
+        isBookHidden(id) ||
+        this.book(id)['favorite'] != 1) {
+      return 0;
+    }
+    final added =
+        chapters(id).where((c) => !existing.contains(c['id'])).toList();
+    if (added.isEmpty ||
+        book['source'] == 'local' ||
+        !updatePreference('autoDownload') ||
+        (updatePreference('skipUnread') &&
+            before.any((c) => c['finished'] != 1))) {
+      return added.length;
+    }
+    final numbers = before
+        .map((c) => c['number'])
+        .whereType<num>()
+        .where((n) => n > 0)
+        .toSet();
+    final limit = int.tryParse(option('updates.limit')) ?? 0;
+    var queued = 0;
+    for (final c in added.reversed) {
+      final number = c['number'];
+      if (updatePreference('ignoreReuploads') &&
+          number is num &&
+          number > 0 &&
+          !numbers.add(number)) {
+        continue;
+      }
+      if (_enqueueSingle(book, c)) queued++;
+      if (limit > 0 && queued >= limit) break;
+    }
+    if (queued > 0) {
+      _changed();
+      if (!_downloadsPaused) unawaited(_drainDownloadQueue());
+    }
+    return added.length;
+  }
+
   Future<int> importLocal(String path) {
     final absolute = p.normalize(p.absolute(path));
     return add({
@@ -2325,7 +2527,7 @@ class Library extends ChangeNotifier {
     if (items.isEmpty) throw StateError('没有找到章节，保留原有目录');
     return _transaction(() {
       final existed = rows(
-        'SELECT id FROM books WHERE source=? AND url=?',
+        'SELECT id FROM books WHERE source=? AND url=? AND favorite=1',
         [source, url],
       ).isNotEmpty;
       final fav = favorite ? 1 : 0;
@@ -2337,13 +2539,7 @@ class Library extends ChangeNotifier {
           rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
               .single['id'];
       if (!existed && favorite) {
-        final defCat = defaultCategory;
-        if (defCat.isNotEmpty && categories.contains(defCat)) {
-          db.execute(
-            'INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
-            [id, defCat],
-          );
-        }
+        _assignDefaultCategory(id);
       }
       db.execute('UPDATE chapters SET active=0 WHERE book=?', [id]);
       final time = _now;

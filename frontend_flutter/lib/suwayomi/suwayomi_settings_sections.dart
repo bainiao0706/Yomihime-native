@@ -1,3 +1,4 @@
+import 'package:pica_comic/embedded/library.dart' show Library, Catalog;
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -15,6 +16,47 @@ import 'suwayomi_server_settings_page.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_tracker_page.dart';
 import 'suwayomi_win_notify.dart';
+
+class EmbeddedSettingsBridge {
+  static Library? library;
+  static VoidCallback? openDownloadSettings;
+  static VoidCallback? openSyncAndBackup;
+  static VoidCallback? openTrackers;
+  static VoidCallback? openKoSync;
+  static VoidCallback? openSearchSources;
+  static VoidCallback? openRepositories;
+  static VoidCallback? openCookieManager;
+  static VoidCallback? openDataStorage;
+  static VoidCallback? clearImageCache;
+  static VoidCallback? cleanupUnusedJars;
+  static VoidCallback? clearAllSessions;
+}
+
+const String _kEmbeddedSettingsBridgeHint = '请从书架「更多」或「设置」面板操作';
+
+void invokeEmbeddedSettingsBridge(
+  BuildContext context,
+  VoidCallback? callback, {
+  void Function(String message)? notify,
+}) {
+  if (callback != null) {
+    callback();
+    return;
+  }
+  if (notify != null) {
+    notify(_kEmbeddedSettingsBridgeHint);
+    return;
+  }
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final scaffold = Scaffold.maybeOf(context);
+  if (messenger != null &&
+      scaffold != null &&
+      ScaffoldMessenger.maybeOf(scaffold.context) == messenger) {
+    messenger.showSnackBar(
+      const SnackBar(content: Text(_kEmbeddedSettingsBridgeHint)),
+    );
+  }
+}
 
 PageRouteBuilder<void> _slideRoute(Widget page) => PageRouteBuilder<void>(
       pageBuilder: (context, animation, secondaryAnimation) => page,
@@ -505,20 +547,18 @@ class _SuwayomiAppearanceExtraSectionState
               MyApp.updater?.call();
             },
           ),
-          if (!isEmbedded) ...[
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('详情页全景封面'),
-              value: service.panoramaCover,
-              onChanged: service.setPanoramaCover,
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('紧凑桌面卡片密度'),
-              value: service.compactCardDensity,
-              onChanged: service.setCompactCardDensity,
-            ),
-          ],
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('详情页全景封面'),
+            value: service.panoramaCover,
+            onChanged: service.setPanoramaCover,
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('紧凑桌面卡片密度'),
+            value: service.compactCardDensity,
+            onChanged: service.setCompactCardDensity,
+          ),
         ],
       ),
       const SizedBox(height: 12),
@@ -541,9 +581,7 @@ class _SuwayomiAppearanceExtraSectionState
           leading: const _SettingsIconBadge(icon: Icons.rocket_launch_outlined),
           title: const Text('重新查看首次引导'),
           subtitle: Text(
-            isEmbedded
-                ? '重新打开外观、引擎与阅读偏好引导向导'
-                : '重新打开外观、连接与阅读偏好引导向导',
+            isEmbedded ? '重新打开外观、引擎与阅读偏好引导向导' : '重新打开外观、连接与阅读偏好引导向导',
           ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(context, rootNavigator: true).push(
@@ -567,11 +605,13 @@ class _SuwayomiLibraryBrowseSettingsSectionState
     extends _SettingsSectionState<SuwayomiLibraryBrowseSettingsSection> {
   @override
   Widget build(BuildContext context) {
+    final isEmbedded = service.isEmbeddedMode;
     final categories = {
       for (final c in service.categories)
         if (service.showHiddenLocked || !c.isHidden) c.id: c
     };
     final defaultCategoryId = service.libraryDefaultCategoryId;
+    final library = EmbeddedSettingsBridge.library;
     return section([
       _SettingsCard(
         title: '浏览与书架行为',
@@ -615,28 +655,74 @@ class _SuwayomiLibraryBrowseSettingsSectionState
             value: service.showContinueReadingStrip,
             onChanged: service.setShowContinueReadingStrip,
           ),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('添加到书架的默认分类'),
-            trailing: DropdownButton<int?>(
-              value: categories.containsKey(defaultCategoryId)
-                  ? defaultCategoryId
-                  : null,
-              underline: const SizedBox.shrink(),
-              items: [
-                const DropdownMenuItem<int?>(
-                  value: null,
-                  child: Text('默认'),
-                ),
-                for (final category in categories.values)
-                  DropdownMenuItem<int?>(
-                    value: category.id,
-                    child: Text(category.name),
+          if (isEmbedded && library != null)
+            ListenableBuilder(
+                listenable: library,
+                builder: (_, __) {
+                  final names = library.orderedCategories
+                      .where((name) =>
+                          library.hiddenCategoriesUnlocked ||
+                          library.categoryMeta(name)['isHidden'] != true)
+                      .toList();
+                  return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('添加到书架的默认分类'),
+                      trailing: DropdownButton<String>(
+                          value: names.contains(library.defaultCategory)
+                              ? library.defaultCategory
+                              : '',
+                          items: [
+                            const DropdownMenuItem(
+                                value: '', child: Text('默认')),
+                            for (final name in names)
+                              DropdownMenuItem(value: name, child: Text(name))
+                          ],
+                          onChanged: (v) {
+                            if (v != null) library.setDefaultCategory(v);
+                          }));
+                }),
+          if (isEmbedded && library != null)
+            ListenableBuilder(
+                listenable: library,
+                builder: (_, __) => ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('书架网格列数'),
+                    trailing: DropdownButton<int>(
+                        value: library.gridColumns,
+                        items: [
+                          const DropdownMenuItem(value: 0, child: Text('自动')),
+                          for (var i = 1; i <= 10; i++)
+                            DropdownMenuItem(value: i, child: Text('$i 列'))
+                        ],
+                        onChanged: (value) {
+                          if (value != null) {
+                            library.setGridColumns(value);
+                          }
+                        }))),
+          if (!isEmbedded)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('添加到书架的默认分类'),
+              trailing: DropdownButton<int?>(
+                value: categories.containsKey(defaultCategoryId)
+                    ? defaultCategoryId
+                    : null,
+                underline: const SizedBox.shrink(),
+                items: [
+                  const DropdownMenuItem<int?>(
+                    value: null,
+                    child: Text('默认'),
                   ),
-              ],
-              onChanged: (value) => service.setLibraryDefaultCategoryId(value),
+                  for (final category in categories.values)
+                    DropdownMenuItem<int?>(
+                      value: category.id,
+                      child: Text(category.name),
+                    ),
+                ],
+                onChanged: (value) =>
+                    service.setLibraryDefaultCategoryId(value),
+              ),
             ),
-          ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('添加到书架时自动拉取章节与元数据'),
@@ -651,6 +737,41 @@ class _SuwayomiLibraryBrowseSettingsSectionState
           ),
         ],
       ),
+      if (isEmbedded) ...[
+        const SizedBox(height: 12),
+        _SettingsActionCard(
+          icon: Icons.travel_explore_outlined,
+          title: '聚合搜索与图源范围',
+          subtitle: '管理参与搜索与浏览的内置图源及语言筛选',
+          onTap: () => invokeEmbeddedSettingsBridge(
+            context,
+            EmbeddedSettingsBridge.openSearchSources,
+            notify: notify,
+          ),
+        ),
+        const SizedBox(height: 12),
+        _SettingsActionCard(
+          icon: Icons.extension_outlined,
+          title: '扩展仓库管理',
+          subtitle: '添加、刷新或移除扩展仓库索引',
+          onTap: () => invokeEmbeddedSettingsBridge(
+            context,
+            EmbeddedSettingsBridge.openRepositories,
+            notify: notify,
+          ),
+        ),
+        const SizedBox(height: 12),
+        _SettingsActionCard(
+          icon: Icons.cookie_outlined,
+          title: '图源 Cookie 与登录态',
+          subtitle: '查看、导入或清理各图源的本地 Cookie',
+          onTap: () => invokeEmbeddedSettingsBridge(
+            context,
+            EmbeddedSettingsBridge.openCookieManager,
+            notify: notify,
+          ),
+        ),
+      ],
     ]);
   }
 }
@@ -669,20 +790,43 @@ class _SuwayomiTrackingSettingsSectionState
   Widget build(BuildContext context) {
     final isEmbedded = service.isEmbeddedMode;
     final enabled = !busy && !isEmbedded && service.status.connected;
-    void openTrackers() => Navigator.of(context).push(
-          _slideRoute(const SuwayomiTrackersSettingsPage()),
+    void openTrackers() {
+      if (isEmbedded) {
+        invokeEmbeddedSettingsBridge(
+          context,
+          EmbeddedSettingsBridge.openTrackers,
+          notify: notify,
         );
+        return;
+      }
+      Navigator.of(context).push(
+        _slideRoute(const SuwayomiTrackersSettingsPage()),
+      );
+    }
+
+    void openKoSync() {
+      if (isEmbedded) {
+        invokeEmbeddedSettingsBridge(
+          context,
+          EmbeddedSettingsBridge.openKoSync,
+          notify: notify,
+        );
+        return;
+      }
+      Navigator.of(context).push(
+        _slideRoute(const SuwayomiKoSyncPage()),
+      );
+    }
 
     return section([
       _SettingsActionCard(
         icon: Icons.track_changes_outlined,
         title: '追踪器账号',
-        subtitle: isEmbedded
-            ? '嵌入式模式下旧版后端追踪器入口不可用，请使用内置书架追踪设置'
-            : '登录第三方追踪平台，同步阅读进度与评分',
-        onTap: enabled ? openTrackers : null,
+        subtitle:
+            isEmbedded ? '管理内置书架第三方追踪平台，同步阅读进度与评分' : '登录第三方追踪平台，同步阅读进度与评分',
+        onTap: isEmbedded || enabled ? openTrackers : null,
         trailing: FilledButton.tonal(
-          onPressed: enabled ? openTrackers : null,
+          onPressed: isEmbedded || enabled ? openTrackers : null,
           child: const Text('管理账号'),
         ),
       ),
@@ -715,14 +859,8 @@ class _SuwayomiTrackingSettingsSectionState
       _SettingsActionCard(
         icon: Icons.sync_outlined,
         title: 'KOReader 同步',
-        subtitle: isEmbedded
-            ? '嵌入式模式下旧版后端同步入口不可用，请使用内置书架同步设置'
-            : '管理同步账号与阅读进度同步策略',
-        onTap: enabled
-            ? () => Navigator.of(context).push(
-                  _slideRoute(const SuwayomiKoSyncPage()),
-                )
-            : null,
+        subtitle: isEmbedded ? '打开内置书架 KOReader 同步账号与策略设置' : '管理同步账号与阅读进度同步策略',
+        onTap: isEmbedded || enabled ? openKoSync : null,
       ),
     ]);
   }
@@ -772,125 +910,168 @@ class _SuwayomiDownloadUpdateSettingsSectionState
         children: [
           Text(
               isEmbedded
-                  ? '当前为嵌入式本地引擎模式，下载目录与任务由内置引擎管理（旧版 Suwayomi 后端入口已停用）'
+                  ? '下载目录、CBZ 格式与离线队列由嵌入式本地引擎管理，可点击下方按钮打开完整下载设置。'
                   : (path.isEmpty ? '未连接后端' : path),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   )),
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.tonalIcon(
-                icon: const Icon(Icons.folder_open, size: 18),
-                label: const Text('打开下载目录'),
-                onPressed:
-                    busy || path.isEmpty ? null : _openDownloadsDirectory,
-              ),
-              OutlinedButton.icon(
-                icon: const Icon(Icons.edit_outlined, size: 18),
-                label: const Text('修改目录'),
-                onPressed: enabled ? _pickDownloadsDirectory : null,
-              ),
-              if (service.backendDownloadsPath.isNotEmpty)
-                TextButton(
-                  onPressed: enabled
-                      ? () => run(
-                          '恢复默认目录失败',
-                          () =>
-                              service.updateDownloadSettings(downloadsPath: ''))
-                      : null,
-                  child: const Text('恢复默认'),
+          if (isEmbedded)
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.tune_outlined, size: 18),
+                  label: const Text('打开下载设置'),
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openDownloadSettings,
+                    notify: notify,
+                  ),
                 ),
-            ],
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('下载为 CBZ 压缩包'),
-            subtitle: const Text('关闭时按文件夹保存图片'),
-            value: service.backendDownloadAsCbz,
-            onChanged: enabled
-                ? (value) => run('更新设置失败',
-                    () => service.updateDownloadSettings(downloadAsCbz: value))
-                : null,
-          ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.storage_outlined, size: 18),
+                  label: const Text('数据与存储'),
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openDataStorage,
+                    notify: notify,
+                  ),
+                ),
+              ],
+            )
+          else ...[
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.folder_open, size: 18),
+                  label: const Text('打开下载目录'),
+                  onPressed:
+                      busy || path.isEmpty ? null : _openDownloadsDirectory,
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  label: const Text('修改目录'),
+                  onPressed: enabled ? _pickDownloadsDirectory : null,
+                ),
+                if (service.backendDownloadsPath.isNotEmpty)
+                  TextButton(
+                    onPressed: enabled
+                        ? () => run(
+                            '恢复默认目录失败',
+                            () => service.updateDownloadSettings(
+                                downloadsPath: ''))
+                        : null,
+                    child: const Text('恢复默认'),
+                  ),
+              ],
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('下载为 CBZ 压缩包'),
+              subtitle: const Text('关闭时按文件夹保存图片'),
+              value: service.backendDownloadAsCbz,
+              onChanged: enabled
+                  ? (value) => run(
+                      '更新设置失败',
+                      () =>
+                          service.updateDownloadSettings(downloadAsCbz: value))
+                  : null,
+            ),
+          ],
         ],
       ),
       const SizedBox(height: 12),
       _DownloadPathRulesCard(service: service, notify: notify),
       const SizedBox(height: 12),
-      _SettingsCard(
-        title: '下载自动化',
-        icon: Icons.downloading_outlined,
-        children: [
-          Text('读完自动删除已下载章节', style: Theme.of(context).textTheme.bodyMedium),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final (value, label) in const [
-                (0, '关闭'),
-                (1, '读完当前话即删'),
-                (2, '保留最近 1 话'),
-                (3, '保留最近 2 话'),
-              ])
-                ChoiceChip(
-                  label: Text(label),
-                  selected: service.downloadAutoDeleteMode == value,
-                  onSelected: (_) => service.setDownloadAutoDeleteMode(value),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('手动标记为已读后删除'),
-            value: service.downloadDeleteOnManualRead,
-            onChanged: (value) => service.setDownloadDeleteOnManualRead(value),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('允许删除添加了书签的章节'),
-            value: service.downloadAllowDeleteBookmarked,
-            onChanged: (value) =>
-                service.setDownloadAllowDeleteBookmarked(value),
-          ),
-          const SizedBox(height: 8),
-          Text('阅读时预先下载下一话', style: Theme.of(context).textTheme.bodyMedium),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final (value, label) in const [
-                (0, '关闭'),
-                (1, '1 话'),
-                (2, '2 话'),
-                (3, '3 话'),
-                (5, '5 话'),
-              ])
-                ChoiceChip(
-                  label: Text(label),
-                  selected: service.downloadReadAheadCount == value,
-                  onSelected: (_) => service.setDownloadReadAheadCount(value),
-                ),
-            ],
-          ),
-        ],
-      ),
-      if (!isEmbedded) ...[
-        const SizedBox(height: 12),
+      if (isEmbedded)
         _SettingsActionCard(
-          icon: Icons.tune_outlined,
-          title: '更新策略与缓存清理',
-          subtitle: '并发下载、自动更新与缓存清理',
-          onTap: () => Navigator.of(context).push(
-            _slideRoute(const SuwayomiServerSettingsPage()),
-          ),
+            title: '下载自动化',
+            subtitle: '阅读预下载、读完清理、保留最近章节与书签保护',
+            icon: Icons.downloading_outlined,
+            onTap: () => invokeEmbeddedSettingsBridge(
+                context, EmbeddedSettingsBridge.openDownloadSettings,
+                notify: notify))
+      else
+        _SettingsCard(
+          title: '下载自动化',
+          icon: Icons.downloading_outlined,
+          children: [
+            Text('读完自动删除已下载章节', style: Theme.of(context).textTheme.bodyMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final (value, label) in const [
+                  (0, '关闭'),
+                  (1, '读完当前话即删'),
+                  (2, '保留最近 1 话'),
+                  (3, '保留最近 2 话'),
+                ])
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: service.downloadAutoDeleteMode == value,
+                    onSelected: (_) => service.setDownloadAutoDeleteMode(value),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('手动标记为已读后删除'),
+              value: service.downloadDeleteOnManualRead,
+              onChanged: (value) =>
+                  service.setDownloadDeleteOnManualRead(value),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('允许删除添加了书签的章节'),
+              value: service.downloadAllowDeleteBookmarked,
+              onChanged: (value) =>
+                  service.setDownloadAllowDeleteBookmarked(value),
+            ),
+            const SizedBox(height: 8),
+            Text('阅读时预先下载下一话', style: Theme.of(context).textTheme.bodyMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final (value, label) in const [
+                  (0, '关闭'),
+                  (1, '1 话'),
+                  (2, '2 话'),
+                  (3, '3 话'),
+                  (5, '5 话'),
+                ])
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: service.downloadReadAheadCount == value,
+                    onSelected: (_) => service.setDownloadReadAheadCount(value),
+                  ),
+              ],
+            ),
+          ],
         ),
-      ],
+      const SizedBox(height: 12),
+      _SettingsActionCard(
+        icon: Icons.tune_outlined,
+        title: '更新策略与缓存清理',
+        subtitle: isEmbedded ? '管理自动更新与定时任务' : '并发下载、自动更新与缓存清理',
+        onTap: isEmbedded
+            ? () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openSyncAndBackup,
+                  notify: notify,
+                )
+            : () => Navigator.of(context).push(
+                  _slideRoute(const SuwayomiServerSettingsPage()),
+                ),
+      ),
       if (Platform.isWindows) ...[
         const SizedBox(height: 12),
         _SettingsCard(
@@ -996,8 +1177,7 @@ class _SettingsActionCard extends StatelessWidget {
       shape: _settingsCardShape(context),
       clipBehavior: Clip.antiAlias,
       child: ListTile(
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
         leading: _SettingsIconBadge(icon: icon),
         title: Text(title),
         subtitle: Text(subtitle),
@@ -1100,9 +1280,7 @@ class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
           contentPadding: EdgeInsets.zero,
           title: const Text('按来源/网站创建子文件夹'),
           subtitle: Text(
-            usingCustom
-                ? '已使用自定义路径模板，此开关暂被模板覆盖'
-                : '关闭后不再按图源名称创建一级目录',
+            usingCustom ? '已使用自定义路径模板，此开关暂被模板覆盖' : '关闭后不再按图源名称创建一级目录',
           ),
           value: s.downloadCreateSourceFolder,
           onChanged: usingCustom || _saving
@@ -1113,9 +1291,7 @@ class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
           contentPadding: EdgeInsets.zero,
           title: const Text('按漫画名创建子文件夹'),
           subtitle: Text(
-            usingCustom
-                ? '已使用自定义路径模板，此开关暂被模板覆盖'
-                : '关闭后将自动在章节名前拼接漫画名，防止重名覆盖',
+            usingCustom ? '已使用自定义路径模板，此开关暂被模板覆盖' : '关闭后将自动在章节名前拼接漫画名，防止重名覆盖',
           ),
           value: s.downloadCreateMangaFolder,
           onChanged: usingCustom || _saving

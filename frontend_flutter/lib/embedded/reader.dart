@@ -176,6 +176,9 @@ class EmbeddedReadingData extends ReadingData {
         _pages.remove(_pages.keys.first);
       }
       if (!_isPrivate) {
+        if (chId != null && library.readAheadCount > 0) {
+          library.triggerReadAhead(book, chId);
+        }
         try {
           TranslationStore().recordChapterPageCount(
             sourceKey,

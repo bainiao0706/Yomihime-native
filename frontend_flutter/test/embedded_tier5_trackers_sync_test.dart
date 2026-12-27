@@ -139,7 +139,97 @@ void main() {
     expect(trackerLabel('custom'), 'custom');
   });
 
-  test('bindServiceTrack / serviceTrack / unbindServiceTrack persistence and AniList delegation', () {
+  test(
+      'tracker callback saves only the access token and never treats codes as tokens',
+      () {
+    expect(
+        trackerTokenFromInput('app://auth#access_token=tok%2Ben&expires_in=1'),
+        'tok+en');
+    expect(trackerTokenFromInput('https://example.org/auth?access_token=abc'),
+        'abc');
+    expect(() => trackerTokenFromInput('app://auth?code=123'),
+        throwsFormatException);
+    expect(trackerTokenFromInput(' plain '), 'plain');
+    expect(trackerTokenFromInput(''), '');
+  });
+
+  test(
+      'remote unbind checks authorization, preserves failed bindings and deletes the correct entry',
+      () async {
+    final id = addBook();
+    final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => srv.close(force: true));
+    final target = Uri.parse('http://127.0.0.1:${srv.port}');
+    final writes = <String>[];
+    var fail = true;
+    srv.listen((req) async {
+      final body = await utf8.decoder.bind(req).join();
+      if (req.method == 'DELETE') {
+        writes.add(req.uri.path);
+        req.response.statusCode = fail ? 403 : 204;
+      } else if (req.method == 'POST') {
+        final data = jsonDecode(body);
+        if (data['query'].contains('DeleteMediaListEntry')) {
+          writes.add('ani/${data["variables"]["id"]}');
+          req.response
+              .write('{"data":{"DeleteMediaListEntry":{"deleted":true}}}');
+        } else {
+          req.response.write('{"data":{"Media":{"mediaListEntry":{"id":91}}}}');
+        }
+      } else {
+        req.response.write(switch (req.uri.path) {
+          '/api/edge/users' => '{"data":[{"id":"21"}]}',
+          '/api/edge/library-entries' => '{"data":[{"id":"93"}]}',
+          '/api/users/whoami' => '{"id":21}',
+          '/api/v2/user_rates' => '[{"id":94}]',
+          _ => '{}'
+        });
+      }
+      await req.response.close();
+    });
+    await _withRedirect({
+      for (final host in [
+        'api.myanimelist.net',
+        'graphql.anilist.co',
+        'kitsu.io',
+        'shikimori.one',
+        'api.mangabaka.org'
+      ])
+        host: target,
+    }, () async {
+      for (final svc in remoteTrackDeletionServices) {
+        lib.setSecret(svc == 'anilist' ? 'ani' : 'tracker.$svc', 'test');
+        lib.bindServiceTrack(id, svc, 42);
+      }
+      Future<void> remove(String svc, {bool unlocked = true, int media = 42}) =>
+          lib.deleteRemoteTrackAndUnbind(id, svc,
+              expectedMedia: media, authorized: () => unlocked);
+      await expectLater(remove('mal', unlocked: false), throwsStateError);
+      await expectLater(remove('mal', media: 43), throwsStateError);
+      expect(writes, isEmpty);
+      await expectLater(remove('mal'), throwsStateError);
+      expect(lib.serviceTrack(id, 'mal')?['media'], 42);
+      fail = false;
+      writes.clear();
+      for (final svc in remoteTrackDeletionServices) {
+        await remove(svc);
+        expect(lib.serviceTrack(id, svc), isNull);
+      }
+      expect(
+          writes,
+          unorderedEquals([
+            'ani/91',
+            '/v2/manga/42/my_list_status',
+            '/api/edge/library-entries/93',
+            '/api/v2/user_rates/94',
+            '/v1/my/library/42'
+          ]));
+    });
+  });
+
+  test(
+      'bindServiceTrack / serviceTrack / unbindServiceTrack persistence and AniList delegation',
+      () {
     final id = addBook();
 
     // AniList delegates to tracks table.

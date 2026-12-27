@@ -1049,8 +1049,13 @@ class _SettingsPageState extends State<SettingsPage> {
   static const int _downloadUpdateIndex = 14;
   static const List<int> _visibleCategoryIndices = [
     5,
+    15,
     2,
+    14,
+    16,
+    17,
     18,
+    19,
     20,
     3,
     4,

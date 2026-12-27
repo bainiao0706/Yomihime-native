@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'suwayomi_client.dart';
 import 'suwayomi_service.dart';
+import 'suwayomi_settings_sections.dart'
+    show EmbeddedSettingsBridge, invokeEmbeddedSettingsBridge;
 import 'suwayomi_webdav_sync.dart';
 
 Future<String?> _pickDirectory(String title, String current) async {
@@ -80,9 +82,8 @@ Future<String> clearChapterPageCacheWithSummary({
       final clearedPages =
           (res['clearCachedImages'] as Map<String, dynamic>?)?['cachedPages'] ==
               true;
-      backendSummary = clearedPages
-          ? '后端：已清除'
-          : '后端：清除失败（后端未返回 cachedPages=true）';
+      backendSummary =
+          clearedPages ? '后端：已清除' : '后端：清除失败（后端未返回 cachedPages=true）';
     } catch (e) {
       backendSummary = '后端：清除失败（$e）';
     }
@@ -166,7 +167,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       }
     }
     _savedFields = values;
-    if (_scannedPaths != (_service.effectiveDownloadsPath, _appDataPath)) {
+    if (_scannedPaths != (_activeDownloadsPath, _appDataPath)) {
       _scanStorageSizes();
     }
     setState(() {});
@@ -257,20 +258,35 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
     return total;
   }
 
+  String get _activeDownloadsPath {
+    if (!_service.isEmbeddedMode) return _service.effectiveDownloadsPath;
+    final library = EmbeddedSettingsBridge.library;
+    if (library == null) return '';
+    return library.customDownloadDir.isEmpty
+        ? p.join(library.home.path, 'offline')
+        : library.customDownloadDir;
+  }
+
   Future<void> _scanStorageSizes() async {
     if (!mounted) return;
     final scanId = ++_scanId;
-    _scannedPaths = (_service.effectiveDownloadsPath, _appDataPath);
+    _scannedPaths = (_activeDownloadsPath, _appDataPath);
     setState(() => _scanning = true);
     try {
-      final downloadsPath = _service.effectiveDownloadsPath;
-      final backupsPath = _service.autoBackupsDir;
-      final cacheDirs = [
-        p.join(_service.effectiveServerRootDir, 'cache'),
-        p.join(_service.effectiveServerRootDir, 'thumbnails'),
-        p.join(_appDataPath, 'cache'),
-        SuwayomiClient.imageCacheDirPath,
-      ];
+      final downloadsPath = _activeDownloadsPath;
+      final home = EmbeddedSettingsBridge.library?.home.path ??
+          p.join(_appDataPath, 'embedded-v1');
+      final backupsPath = _service.isEmbeddedMode
+          ? p.join(home, 'backups')
+          : _service.autoBackupsDir;
+      final cacheDirs = _service.isEmbeddedMode
+          ? [p.join(home, 'cache'), p.join(home, 'http-cache')]
+          : [
+              p.join(_service.effectiveServerRootDir, 'cache'),
+              p.join(_service.effectiveServerRootDir, 'thumbnails'),
+              p.join(_appDataPath, 'cache'),
+              SuwayomiClient.imageCacheDirPath,
+            ];
       final results = await Future.wait([
         _computeDirSize(downloadsPath),
         _computeDirSize(backupsPath),
@@ -592,7 +608,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isEmbedded = _service.isEmbeddedMode;
-    final downloadsPath = _service.effectiveDownloadsPath;
+    final downloadsPath = _activeDownloadsPath;
     final total = _downloadsBytes + _backupsBytes + _imageCacheBytes;
 
     return _SectionCard(
@@ -665,10 +681,8 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         const SizedBox(height: 16),
         _PathRow(
           label: '下载目录',
-          path: isEmbedded
-              ? '当前为嵌入式本地引擎模式，离线章节与备份请前往书架「离线与同步」面板管理（旧版 Suwayomi 下载目录已停用）'
-              : (downloadsPath.isEmpty ? '未配置' : downloadsPath),
-          onOpen: _busy || isEmbedded
+          path: downloadsPath.isEmpty ? '未配置' : downloadsPath,
+          onOpen: _busy || downloadsPath.isEmpty
               ? null
               : () => _openDirectory(downloadsPath, '下载目录'),
           onChange: _busy || isEmbedded
@@ -682,6 +696,33 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
                     ),
                   ),
         ),
+        if (isEmbedded) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openDataStorage,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.storage_outlined, size: 18),
+                label: const Text('打开数据与存储面板'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openDownloadSettings,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.folder_outlined, size: 18),
+                label: const Text('打开下载设置'),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: 10),
         _PathRow(
           label: '数据目录',
@@ -695,6 +736,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
 
   Widget _buildBackupCard(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final isEmbedded = _service.isEmbeddedMode;
     final connected = _service.status.connected;
     final canAct = connected && !_busy;
     const backupOptions = [
@@ -708,27 +750,53 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       title: '备份与还原',
       icon: Icons.backup_outlined,
       children: [
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            FilledButton.icon(
-              onPressed: canAct ? _createManualBackup : null,
-              icon: const Icon(Icons.download_outlined, size: 18),
-              label: const Text('创建备份'),
-            ),
-            OutlinedButton.icon(
-              onPressed: canAct ? _restoreLocalBackup : null,
-              icon: const Icon(Icons.restore_outlined, size: 18),
-              label: const Text('还原备份'),
-            ),
-            FilledButton.tonalIcon(
-              onPressed: canAct ? _runAutoBackupNow : null,
-              icon: const Icon(Icons.backup_outlined, size: 18),
-              label: const Text('立即自动备份'),
-            ),
-          ],
-        ),
+        if (isEmbedded)
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openSyncAndBackup,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.sync_outlined, size: 18),
+                label: const Text('打开同步与备份'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.openDataStorage,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.storage_outlined, size: 18),
+                label: const Text('管理本地数据'),
+              ),
+            ],
+          )
+        else
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: canAct ? _createManualBackup : null,
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: const Text('创建备份'),
+              ),
+              OutlinedButton.icon(
+                onPressed: canAct ? _restoreLocalBackup : null,
+                icon: const Icon(Icons.restore_outlined, size: 18),
+                label: const Text('还原备份'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: canAct ? _runAutoBackupNow : null,
+                icon: const Icon(Icons.backup_outlined, size: 18),
+                label: const Text('立即自动备份'),
+              ),
+            ],
+          ),
         const SizedBox(height: 14),
         Text('自动备份频率', style: textTheme.labelLarge),
         const SizedBox(height: 8),
@@ -755,33 +823,71 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   }
 
   Widget _buildCacheCard() {
+    final isEmbedded = _service.isEmbeddedMode;
     final canAct = _service.status.connected && !_busy;
 
     return _SectionCard(
       title: '缓存管理',
       icon: Icons.cleaning_services_outlined,
       children: [
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              onPressed: canAct ? _clearChapterPageCache : null,
-              icon: const Icon(Icons.cleaning_services_outlined, size: 18),
-              label: const Text('清除章节页面缓存'),
-            ),
-            OutlinedButton.icon(
-              onPressed: canAct ? _clearThumbnailCache : null,
-              icon: const Icon(Icons.image_not_supported_outlined, size: 18),
-              label: const Text('清除封面与缩略图缓存'),
-            ),
-          ],
-        ),
+        if (isEmbedded)
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.clearImageCache,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.image_not_supported_outlined, size: 18),
+                label: const Text('清除图片缓存'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.cleanupUnusedJars,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                label: const Text('清理未使用扩展 JAR'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => invokeEmbeddedSettingsBridge(
+                  context,
+                  EmbeddedSettingsBridge.clearAllSessions,
+                  notify: _showNotice,
+                ),
+                icon: const Icon(Icons.logout_outlined, size: 18),
+                label: const Text('清除全部会话'),
+              ),
+            ],
+          )
+        else
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: canAct ? _clearChapterPageCache : null,
+                icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                label: const Text('清除章节页面缓存'),
+              ),
+              OutlinedButton.icon(
+                onPressed: canAct ? _clearThumbnailCache : null,
+                icon: const Icon(Icons.image_not_supported_outlined, size: 18),
+                label: const Text('清除封面与缩略图缓存'),
+              ),
+            ],
+          ),
         const SizedBox(height: 8),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('启动时清除章节缓存'),
-          subtitle: const Text('每次启动并连接后端时自动清理已缓存的章节页面图片'),
+          subtitle: Text(
+            isEmbedded ? '每次启动后清理内置书架的图片与封面缓存' : '每次启动并连接后端时自动清理已缓存的章节页面图片',
+          ),
           value: _service.clearChapterCacheOnStart,
           onChanged: _busy ? null : _service.setClearChapterCacheOnStart,
         ),
@@ -797,36 +903,68 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       children: [
         Text(
           isEmbedded
-              ? '当前为嵌入式本地引擎模式，旧版 Suwayomi CSV/JSON 导出已停用，请前往书架「离线与同步」面板管理备份与离线内容。'
+              ? '在嵌入式模式下，请通过内置书架的「同步与备份」面板导出或迁移书架数据。'
               : '仅导出当前可见的书架条目，会自动排除隐藏/锁定分类中的漫画。',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              onPressed: _busy || isEmbedded
-                  ? null
-                  : () => _exportLibrary('csv'),
-              icon: const Icon(Icons.table_chart_outlined, size: 18),
-              label: const Text('导出 CSV'),
+        if (isEmbedded)
+          FilledButton.tonalIcon(
+            onPressed: () => invokeEmbeddedSettingsBridge(
+              context,
+              EmbeddedSettingsBridge.openSyncAndBackup,
+              notify: _showNotice,
             ),
-            OutlinedButton.icon(
-              onPressed: _busy || isEmbedded
-                  ? null
-                  : () => _exportLibrary('json'),
-              icon: const Icon(Icons.data_object_outlined, size: 18),
-              label: const Text('导出 JSON'),
-            ),
-          ],
-        ),
+            icon: const Icon(Icons.file_download_outlined, size: 18),
+            label: const Text('打开同步与备份导出'),
+          )
+        else
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _exportLibrary('csv'),
+                icon: const Icon(Icons.table_chart_outlined, size: 18),
+                label: const Text('导出 CSV'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _exportLibrary('json'),
+                icon: const Icon(Icons.data_object_outlined, size: 18),
+                label: const Text('导出 JSON'),
+              ),
+            ],
+          ),
       ],
     );
   }
 
   Widget _buildWebDavCard(BuildContext context) {
+    final isEmbedded = _service.isEmbeddedMode;
+    if (isEmbedded) {
+      return _SectionCard(
+        title: '云同步与备份',
+        icon: Icons.cloud_sync_outlined,
+        children: [
+          Text(
+            '嵌入式本地引擎的云端同步与备份恢复已统一整合至内置书架「同步与备份」面板。',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+          ),
+          const SizedBox(height: 10),
+          FilledButton.tonalIcon(
+            onPressed: () => invokeEmbeddedSettingsBridge(
+              context,
+              EmbeddedSettingsBridge.openSyncAndBackup,
+              notify: _showNotice,
+            ),
+            icon: const Icon(Icons.cloud_sync_outlined, size: 18),
+            label: const Text('打开同步与备份面板'),
+          ),
+        ],
+      );
+    }
     final textTheme = Theme.of(context).textTheme;
     final syncing = _service.webdavSyncing;
     final controlsDisabled = _busy || syncing;

@@ -88,14 +88,17 @@ extension _SourceControls on _Shelf {
     );
   }
 
-  Future<void> repositories() async {
+  Future<void> repositories() => panel('图源仓库', _repositoryContent());
+
+  _Content _repositoryContent() {
+    String repoUrl = '';
     String term = '';
     String? selected;
     var items = <JsonMap>[];
     String langFilter = '全部';
     String statusFilter = '全部';
     int limit = 40;
-    await panel('图源仓库', (s) {
+    return (s) {
       final langSet = <String>{};
       for (final entry in items) {
         if (!lib.showNsfw && _isNsfwEntry(entry)) continue;
@@ -150,15 +153,30 @@ extension _SourceControls on _Shelf {
             s.update();
           },
         ),
-        ListTile(
-            leading: const Icon(Icons.add),
-            title: const Text('添加仓库'),
-            onTap: () => s.work(() async {
-                  final url = await prompt('仓库索引地址',
-                      help: 'HTTPS 目录、index.min.json 或 repo.json');
-                  if (url == null || url.isEmpty) return null;
-                  return open(lib.addRepo(url));
-                })),
+        if (s.widget.inline)
+          TextFormField(
+              initialValue: repoUrl,
+              onChanged: (v) => repoUrl = v.trim(),
+              decoration: InputDecoration(
+                  labelText: '仓库索引地址',
+                  hintText: 'HTTPS 目录、index.min.json 或 repo.json',
+                  suffixIcon: IconButton(
+                      tooltip: '添加仓库',
+                      icon: const Icon(Icons.add),
+                      onPressed: () => s.work(() async {
+                            if (repoUrl.isEmpty) return '请输入仓库索引地址';
+                            return open(lib.addRepo(repoUrl));
+                          }))))
+        else
+          ListTile(
+              leading: const Icon(Icons.add),
+              title: const Text('添加仓库'),
+              onTap: () => s.work(() async {
+                    final url = await prompt('仓库索引地址',
+                        help: 'HTTPS 目录、index.min.json 或 repo.json');
+                    if (url == null || url.isEmpty) return null;
+                    return open(lib.addRepo(url));
+                  })),
         ListTile(
             leading: const Icon(Icons.system_update_alt),
             title: const Text('检查并更新全部'),
@@ -244,8 +262,8 @@ extension _SourceControls on _Shelf {
               key: ValueKey(('repo-lang', selected, langFilter)),
               isExpanded: true,
               initialValue: langFilter,
-              decoration: const InputDecoration(
-                  labelText: '语言筛选', isDense: true),
+              decoration:
+                  const InputDecoration(labelText: '语言筛选', isDense: true),
               items: [
                 for (final lang in languages)
                   DropdownMenuItem(
@@ -271,6 +289,33 @@ extension _SourceControls on _Shelf {
                   })
           ]),
           const SizedBox(height: 4),
+          if (filtered.any(lib.upgrade))
+            TextButton.icon(
+                icon: const Icon(Icons.system_update_alt),
+                label: Text('全部更新 (${filtered.where(lib.upgrade).length})'),
+                onPressed: () => s.work(() async {
+                      final updates = filtered.where(lib.upgrade).toList();
+                      if (!await confirm('更新所选范围内的插件？',
+                          '将从当前仓库安装 ${updates.length} 个更新。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
+                        return null;
+                      }
+                      var count = 0;
+                      final failures = <String>[];
+                      for (final e in updates) {
+                        if (!mounted ||
+                            !s.mounted ||
+                            (prefs.appLockEnabled && !prefs.appUnlocked)) {
+                          break;
+                        }
+                        try {
+                          await lib.installEntry(e);
+                          count++;
+                        } catch (error) {
+                          failures.add('${e["name"]}：$error');
+                        }
+                      }
+                      return '已更新 $count 个插件，失败 ${failures.length} 个 ${failures.firstOrNull ?? ""}';
+                    })),
           Text('匹配 ${filtered.length} / ${items.length} 个插件',
               style: Theme.of(context).textTheme.bodySmall),
           if (filtered.isEmpty)
@@ -328,7 +373,7 @@ extension _SourceControls on _Shelf {
                 child: const Text('显示更多'))
         ]
       ];
-    });
+    };
   }
 
   Widget optionControl(
@@ -364,9 +409,7 @@ extension _SourceControls on _Shelf {
             initialValue: value?.toString() ?? '',
             obscureText: sensitive,
             decoration: InputDecoration(
-                labelText: name,
-                helperText: summary,
-                helperMaxLines: 3),
+                labelText: name, helperText: summary, helperMaxLines: 3),
             onChanged: change);
       case 'bool':
         return SwitchListTile(
@@ -381,9 +424,7 @@ extension _SourceControls on _Shelf {
             isExpanded: true,
             initialValue: n >= 0 && n < labels.length ? n : null,
             decoration: InputDecoration(
-                labelText: name,
-                helperText: summary,
-                helperMaxLines: 3),
+                labelText: name, helperText: summary, helperMaxLines: 3),
             items: [
               for (var i = 0; i < labels.length && i < values.length; i++)
                 DropdownMenuItem(
@@ -394,8 +435,7 @@ extension _SourceControls on _Shelf {
               if (i != null) change(values[i]);
             });
       case 'multi':
-        final current =
-            value is List ? List.of(value) : const <dynamic>[];
+        final current = value is List ? List.of(value) : const <dynamic>[];
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _heading(name),
           if (summary != null)
@@ -471,9 +511,8 @@ extension _SourceControls on _Shelf {
           j++;
         }
         if (groupedChildren.isNotEmpty) {
-          final changedCount = groupedChildren
-              .where((c) => draft.containsKey(c['key']))
-              .length;
+          final changedCount =
+              groupedChildren.where((c) => draft.containsKey(c['key'])).length;
           final subtitleText = changedCount > 0
               ? '共 ${groupedChildren.length} 项 · 已修改 $changedCount'
               : '共 ${groupedChildren.length} 项';
@@ -497,13 +536,13 @@ extension _SourceControls on _Shelf {
     return widgets;
   }
 
-  Future<void> filters() async {
+  Future<bool> filters() async {
     final id = source!;
     final fields = <JsonMap>[];
     await run(() async {
       fields.addAll(await lib.options(id));
     });
-    if (!mounted || id != source) return;
+    if (!mounted || id != source) return false;
     final draft = JsonMap.from(criteria);
     bool apply = false;
     await panel(
@@ -513,7 +552,7 @@ extension _SourceControls on _Shelf {
                 TextButton(
                     onPressed: () {
                       criteria = {};
-                      latest = false;
+
                       apply = true;
                       s.close();
                     },
@@ -522,7 +561,7 @@ extension _SourceControls on _Shelf {
                 FilledButton(
                     onPressed: () {
                       criteria = draft;
-                      latest = false;
+
                       apply = true;
                       s.close();
                     },
@@ -531,7 +570,7 @@ extension _SourceControls on _Shelf {
               if (fields.isEmpty) const Text('没有可用的筛选项'),
               ..._buildFilterWidgets(fields, draft, s),
             ]);
-    if (apply && mounted && id == source) await search();
+    return apply && mounted && id == source;
   }
 
   Future<void> preferences() async {
@@ -553,8 +592,8 @@ extension _SourceControls on _Shelf {
                   AbsorbPointer(
                       absorbing: item['enabled'] != true,
                       child: Column(children: [
-                        optionControl(
-                            item, draft[item['key']] ?? item['value'], (v) {
+                        optionControl(item, draft[item['key']] ?? item['value'],
+                            (v) {
                           draft[item['key']] = v;
                           s.update();
                         }),
@@ -910,8 +949,9 @@ extension _SourceControls on _Shelf {
   }
 
   Future<void> cookieManagerPanel({String? sourceId}) async {
-    final initialFilter =
-        (sourceId != null && sourceId.trim().isNotEmpty) ? sourceId.trim() : null;
+    final initialFilter = (sourceId != null && sourceId.trim().isNotEmpty)
+        ? sourceId.trim()
+        : null;
     bool onlySelectedSource = initialFilter != null;
 
     await panel('Cookie 管理', (s) {
@@ -936,7 +976,9 @@ extension _SourceControls on _Shelf {
         if (!key.startsWith('secret.session.')) continue;
         final id = key.substring('secret.session.'.length);
         if (id.isEmpty) continue;
-        if (onlySelectedSource && initialFilter != null && id != initialFilter) {
+        if (onlySelectedSource &&
+            initialFilter != null &&
+            id != initialFilter) {
           continue;
         }
         final name = sourceNames[id] ?? '$id（已卸载）';
@@ -975,7 +1017,8 @@ extension _SourceControls on _Shelf {
         final cookies = lib.parseCookieHeader(raw);
         if (cookies.isEmpty) return '未解析到有效的 Cookie';
         final site = await lib.site(targetId);
-        await lib.setSession(targetId, {'url': site['url'], 'cookies': cookies});
+        await lib
+            .setSession(targetId, {'url': site['url'], 'cookies': cookies});
         return '已为 ${sourceNames[targetId] ?? targetId} 导入 ${cookies.length} 个 Cookie';
       }
 
@@ -984,8 +1027,8 @@ extension _SourceControls on _Shelf {
         await lib.setSession(targetId, null);
         lib.setOption('profile.$targetId',
             DateTime.now().microsecondsSinceEpoch.toString());
-        final oldDir =
-            Directory(p.join(lib.home.path, 'webview', '$targetId-$oldProfile'));
+        final oldDir = Directory(
+            p.join(lib.home.path, 'webview', '$targetId-$oldProfile'));
         if (await oldDir.exists()) {
           try {
             await oldDir.delete(recursive: true);
@@ -996,8 +1039,8 @@ extension _SourceControls on _Shelf {
       }
 
       Future<String?> deleteSourceSession(String targetId, String label) async {
-        if (!await confirm('清除 $label 的 Cookie？',
-            '将移除此图源保存的会话，并在下次登录时使用新的浏览器配置。')) {
+        if (!await confirm(
+            '清除 $label 的 Cookie？', '将移除此图源保存的会话，并在下次登录时使用新的浏览器配置。')) {
           return null;
         }
         await clearSessionAndProfile(targetId);
@@ -1010,41 +1053,45 @@ extension _SourceControls on _Shelf {
           entries.fold<int>(0, (sum, e) => sum + e.cookies.length);
 
       return [
-        Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          if (initialFilter != null)
-            FilterChip(
-              label: Text(
-                  onlySelectedSource ? '仅当前图源' : '全部图源'),
-              selected: onlySelectedSource,
-              onSelected: (v) {
-                onlySelectedSource = v;
-                s.update();
-              },
-            ),
-          if (activeTargetId != null && sourceNames.containsKey(activeTargetId))
-            OutlinedButton.icon(
-              icon: const Icon(Icons.add_box_outlined, size: 18),
-              label: const Text('手动粘贴 Cookie'),
-              onPressed: () =>
-                  s.work(() => importCookieForSource(activeTargetId)),
-            ),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: errorScheme.error,
-              foregroundColor: errorScheme.onError,
-            ),
-            icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-            label: const Text('清除全部图源 Cookie'),
-            onPressed: () => s.work(() async {
-              if (!await confirm('清除全部图源 Cookie？',
-                  '将删除所有图源保存的会话与 Cookie，并轮换全部图源的浏览器配置。此操作无法撤销。')) {
-                return null;
-              }
-              final count = await lib.clearAllSessions();
-              return '已清除 $count 个图源的 Cookie/会话';
-            }),
-          ),
-        ]),
+        Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (initialFilter != null)
+                FilterChip(
+                  label: Text(onlySelectedSource ? '仅当前图源' : '全部图源'),
+                  selected: onlySelectedSource,
+                  onSelected: (v) {
+                    onlySelectedSource = v;
+                    s.update();
+                  },
+                ),
+              if (activeTargetId != null &&
+                  sourceNames.containsKey(activeTargetId))
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.add_box_outlined, size: 18),
+                  label: const Text('手动粘贴 Cookie'),
+                  onPressed: () =>
+                      s.work(() => importCookieForSource(activeTargetId)),
+                ),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: errorScheme.error,
+                  foregroundColor: errorScheme.onError,
+                ),
+                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                label: const Text('清除全部图源 Cookie'),
+                onPressed: () => s.work(() async {
+                  if (!await confirm('清除全部图源 Cookie？',
+                      '将删除所有图源保存的会话与 Cookie，并轮换全部图源的浏览器配置。此操作无法撤销。')) {
+                    return null;
+                  }
+                  final count = await lib.clearAllSessions();
+                  return '已清除 $count 个图源的 Cookie/会话';
+                }),
+              ),
+            ]),
         const SizedBox(height: 8),
         Text('共 ${entries.length} 个图源会话 · $totalCookies 条 Cookie',
             style: Theme.of(context).textTheme.bodySmall),
@@ -1098,8 +1145,7 @@ extension _SourceControls on _Shelf {
                     ].join(' · ');
                     return ListTile(
                       dense: true,
-                      contentPadding:
-                          const EdgeInsets.only(left: 16, right: 4),
+                      contentPadding: const EdgeInsets.only(left: 16, right: 4),
                       title: Text(cName.isEmpty ? '(未命名)' : cName),
                       subtitle: Text(sub,
                           maxLines: 2, overflow: TextOverflow.ellipsis),
@@ -1135,7 +1181,7 @@ extension _SourceControls on _Shelf {
     final hidden = lib.hiddenSources;
     final available = [
       for (final src in lib.sources)
-        if (!hidden.contains(src['id'])) src
+        if (!hidden.contains(src['id']) && classicSourceEnabled(lib, src)) src
     ];
     final byId = <String, JsonMap>{
       for (final src in available) src['id'].toString(): src
@@ -1344,7 +1390,8 @@ extension _SourceControls on _Shelf {
             lib.home.path, 'webview', '$id-${lib.option("profile.$id", "0")}'));
         await folder.create(recursive: true);
         final uaCfg = lib.host.userAgentProvider?.call();
-        final cleanUa = (uaCfg?.ua ?? '').replaceAll(RegExp(r'[\r\n]'), '').trim();
+        final cleanUa =
+            (uaCfg?.ua ?? '').replaceAll(RegExp(r'[\r\n]'), '').trim();
         final infoUa = info['ua'] as String? ?? '';
         final effectiveUa = (uaCfg != null && uaCfg.force && cleanUa.isNotEmpty)
             ? cleanUa
@@ -1586,7 +1633,8 @@ extension _SourceControls on _Shelf {
                                           const Icon(Icons.chevron_right),
                                         ],
                                       ),
-                                      onTap: () => _migrationCandidatesDialog(b),
+                                      onTap: () =>
+                                          _migrationCandidatesDialog(b),
                                     );
                                   },
                                 ),
@@ -2092,8 +2140,7 @@ extension _SourceControls on _Shelf {
                           if (ctx.mounted) {
                             setDialogState(() {
                               migrating = false;
-                              errorText =
-                                  '迁移失败，已自动回滚并保留原书及追踪器绑定：$e';
+                              errorText = '迁移失败，已自动回滚并保留原书及追踪器绑定：$e';
                             });
                           }
                         }

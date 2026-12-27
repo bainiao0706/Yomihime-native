@@ -11,6 +11,8 @@ import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
 import 'suwayomi_models.dart';
 import 'suwayomi_service.dart';
+import 'suwayomi_settings_sections.dart'
+    show EmbeddedSettingsBridge, invokeEmbeddedSettingsBridge;
 
 const _kCfIntervalOptions = <(int, String)>[
   (0, '不限速 (0 ms)'),
@@ -433,7 +435,32 @@ class _SuwayomiPrivacySettingsPageState
             value: _service.incognitoMode,
             onChanged: _service.setIncognitoMode,
           ),
-          if (!isEmbedded)
+          if (isEmbedded) ...[
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cookie_outlined),
+              title: const Text('管理图源 Cookie 与登录态'),
+              subtitle: const Text('查看或清理本地图源 Cookie'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openCookieManager,
+                notify: _notify,
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.logout_outlined),
+              title: const Text('清除全部登录会话'),
+              subtitle: const Text('退出所有图源与扩展的本地登录状态'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearAllSessions,
+                notify: _notify,
+              ),
+            ),
+          ] else
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.visibility_off_outlined),
@@ -643,11 +670,14 @@ class _SuwayomiAdvancedSettingsPageState
       builder: (_) => _UserAgentDialog(initialValue: _service.customUserAgent),
     );
     if (result == null) return;
+    if (_service.isEmbeddedMode) {
+      EmbeddedSettingsBridge.library
+          ?.setCustomUserAgent(result, force: _service.forceOverrideUserAgent);
+    }
     await _service.setCustomUserAgent(result);
     if (!mounted) return;
-    final base = result.trim().isEmpty
-        ? '已恢复系统默认 User-Agent'
-        : '已更新默认 User-Agent';
+    final base =
+        result.trim().isEmpty ? '已恢复系统默认 User-Agent' : '已更新默认 User-Agent';
     if (_service.isEmbeddedMode) {
       _notify('$base（嵌入式模式：已本地保存并生效）');
     } else if (!_service.status.connected) {
@@ -660,9 +690,8 @@ class _SuwayomiAdvancedSettingsPageState
   }
 
   String _userAgentSubtitle() {
-    final ua = _service.customUserAgent.isEmpty
-        ? '系统默认'
-        : _service.customUserAgent;
+    final ua =
+        _service.customUserAgent.isEmpty ? '系统默认' : _service.customUserAgent;
     final syncStatus = _service.isEmbeddedMode
         ? '嵌入式模式：已全局生效（本地请求与 WebView）'
         : !_service.status.connected
@@ -928,7 +957,13 @@ class _SuwayomiAdvancedSettingsPageState
             title: const Text('强制覆盖插件自带 User-Agent'),
             subtitle: const Text('开启后，插件硬编码的 User-Agent 请求头也会被全局设置替换'),
             value: _service.forceOverrideUserAgent,
-            onChanged: _service.setForceOverrideUserAgent,
+            onChanged: (value) {
+              if (_service.isEmbeddedMode) {
+                final lib = EmbeddedSettingsBridge.library;
+                lib?.setCustomUserAgent(lib.customUserAgent, force: value);
+              }
+              _service.setForceOverrideUserAgent(value);
+            },
           ),
         ],
       ),
@@ -942,9 +977,12 @@ class _SuwayomiAdvancedSettingsPageState
             title: const Text('降低 Cloudflare 触发（保守请求模式）'),
             subtitle: Text(_cloudflarePolicyStatus()),
             value: _service.cloudflareConservativeMode,
-            onChanged: (value) => _service.setCloudflarePolicy(
-              conservativeMode: value,
-            ),
+            onChanged: (value) {
+              if (_service.isEmbeddedMode) {
+                EmbeddedSettingsBridge.library?.setConservativeRequests(value);
+              }
+              _service.setCloudflarePolicy(conservativeMode: value);
+            },
           ),
           ListTile(
             contentPadding: EdgeInsets.zero,
@@ -1035,6 +1073,75 @@ class _SuwayomiAdvancedSettingsPageState
           ),
         ],
       ),
+      if (isEmbedded) ...[
+        const SizedBox(height: 12),
+        _SectionCard(
+          title: '嵌入式引擎维护',
+          icon: Icons.handyman_outlined,
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cookie_outlined),
+              title: const Text('图源 Cookie 管理'),
+              subtitle: const Text('管理本地图源的 Cookie 与 WebView 登录状态'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openCookieManager,
+                notify: _notify,
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.extension_outlined),
+              title: const Text('扩展仓库管理'),
+              subtitle: const Text('维护内置扩展仓库索引与图源更新'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openRepositories,
+                notify: _notify,
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cleaning_services_outlined),
+              title: const Text('清理未使用扩展 JAR'),
+              subtitle: const Text('删除未被当前扩展列表引用的本地 JAR 文件'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.cleanupUnusedJars,
+                notify: _notify,
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.image_not_supported_outlined),
+              title: const Text('清除图片缓存'),
+              subtitle: const Text('清理本地磁盘与内存中的封面与页面缓存'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearImageCache,
+                notify: _notify,
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.logout_outlined),
+              title: const Text('清除全部会话'),
+              subtitle: const Text('重置所有图源保存的会话与登录态'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearAllSessions,
+                notify: _notify,
+              ),
+            ),
+          ],
+        ),
+      ],
       const SizedBox(height: 12),
       _SectionCard(
         title: '下载与开发者工具',
@@ -1055,8 +1162,7 @@ class _SuwayomiAdvancedSettingsPageState
             onChanged: _service.setIncludeChapterUrlHash,
           ),
           const SizedBox(height: 8),
-          Text('日志级别',
-              style: Theme.of(context).textTheme.bodyMedium),
+          Text('日志级别', style: Theme.of(context).textTheme.bodyMedium),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -1454,9 +1560,8 @@ class _ManualCloudflareVerifyDialogState
                 onChanged: (value) {
                   setState(() {
                     _selectedSourceId = value;
-                    final match = widget.sources
-                        .where((s) => s.id == value)
-                        .firstOrNull;
+                    final match =
+                        widget.sources.where((s) => s.id == value).firstOrNull;
                     if (match?.loginUrl != null) {
                       _urlCtrl.text = match!.loginUrl!;
                     }

@@ -1,3 +1,4 @@
+import 'package:pica_comic/embedded/classic_ui.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,6 +21,9 @@ class _FakeExtensionHost extends ExtensionHost {
   _FakeExtensionHost(super.home);
 
   int coverRequests = 0;
+  int searches = 0;
+  List<JsonMap> searchResults = [];
+  List<JsonMap> latestChapters = [];
 
   @override
   Future<dynamic> request(
@@ -31,6 +35,13 @@ class _FakeExtensionHost extends ExtensionHost {
     JsonMap? Function()? session,
   }) async {
     final op = message['op'];
+    if (op == 'filters') return <JsonMap>[];
+    if (op == 'site') return <String, dynamic>{'latest': true};
+    if (op == 'chapters') return latestChapters;
+    if (op == 'search') {
+      searches++;
+      return <String, dynamic>{'items': searchResults, 'more': false};
+    }
     if (op == 'image') {
       coverRequests++;
       return base64Encode(_tinyPngBytes);
@@ -108,7 +119,19 @@ void main() {
     lib.db.execute(
       '''INSERT INTO chapters(book, url, name, ordinal, added, active, page, total, visited, finished, bookmark, offline)
          VALUES(?,?,?,?,?,1,?,?,?,?,?,?)''',
-      [bookId, url, name, ordinal, ts, page, total, visited, finished, bookmark, offline],
+      [
+        bookId,
+        url,
+        name,
+        ordinal,
+        ts,
+        page,
+        total,
+        visited,
+        finished,
+        bookmark,
+        offline
+      ],
     );
     final chId = lib.db.lastInsertRowId;
     if (number != null || scanlator.isNotEmpty) {
@@ -139,7 +162,8 @@ void main() {
     );
   }
 
-  Widget wrapBookshelf(int tab, {ValueChanged<int>? onSelectTab}) => MaterialApp(
+  Widget wrapBookshelf(int tab, {ValueChanged<int>? onSelectTab}) =>
+      MaterialApp(
         home: Bookshelf(tab: tab, library: lib, onSelectTab: onSelectTab),
       );
 
@@ -227,20 +251,28 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('history context menu changes the selected chapter only', (tester) async {
+  testWidgets('history context menu changes the selected chapter only',
+      (tester) async {
     await setViewport(tester, const Size(1280, 800));
     seedSampleLibrary();
     await tester.pumpWidget(wrapBookshelf(2));
+    await pumpRealIo(tester);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Beta History Only'), buttons: kSecondaryMouseButton,
-        kind: PointerDeviceKind.mouse);
+    await tester.tap(find.text('Beta History Only'),
+        buttons: kSecondaryMouseButton, kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加书签'));
     await tester.pumpAndSettle();
-    expect(lib.recent(history:true).singleWhere(
-        (c) => c['title'] == 'Beta History Only')['bookmark'], 1);
-    expect(lib.recent(history:true).singleWhere(
-        (c) => c['title'] == 'Alpha Manga')['bookmark'], 0);
+    expect(
+        lib
+            .recent(history: true)
+            .singleWhere((c) => c['title'] == 'Beta History Only')['bookmark'],
+        1);
+    expect(
+        lib
+            .recent(history: true)
+            .singleWhere((c) => c['title'] == 'Alpha Manga')['bookmark'],
+        0);
   });
 
   testWidgets('global shortcuts honor tab order, lock and source lookup',
@@ -267,6 +299,7 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
       await tester.pumpAndSettle();
     }
+
     await shortcut(LogicalKeyboardKey.tab);
     expect(picked, [3]);
     prefs.appLockEnabled = true;
@@ -276,14 +309,17 @@ void main() {
     prefs.appUnlocked = true;
     await shortcut(LogicalKeyboardKey.keyK);
     expect(find.byType(Dialog), findsOneWidget);
-    await tester.enterText(find.descendant(of: find.byType(Dialog),
-        matching: find.byType(TextField)), '测试图源');
+    await tester.enterText(
+        find.descendant(
+            of: find.byType(Dialog), matching: find.byType(TextField)),
+        '测试图源');
     await tester.pumpAndSettle();
     expect(find.text('图源'), findsOneWidget);
   });
 
   for (final size in const [Size(800, 600), Size(1280, 800)]) {
-    testWidgets('Tab 0/1/2 render without RenderFlex overflow at ${size.width.toInt()}x${size.height.toInt()}',
+    testWidgets(
+        'Tab 0/1/2 render without RenderFlex overflow at ${size.width.toInt()}x${size.height.toInt()}',
         (tester) async {
       await setViewport(tester, size);
       seedSampleLibrary();
@@ -356,6 +392,7 @@ void main() {
     lib.recordUpdateError('Alpha Manga', 'network error');
 
     await tester.pumpWidget(wrapBookshelf(1));
+    await pumpRealIo(tester);
     await tester.pumpAndSettle();
 
     expect(find.text('今天'), findsOneWidget);
@@ -383,9 +420,11 @@ void main() {
     await setViewport(tester, const Size(1280, 800));
     seedSampleLibrary();
     await tester.pumpWidget(wrapBookshelf(2));
+    await pumpRealIo(tester);
     await tester.pumpAndSettle();
     for (final label in ['历史多选', '全选', '批量加入书架']) {
-      await tester.tap(find.text(label));
+      await tester
+          .tap(label == '历史多选' ? find.byTooltip(label) : find.text(label));
       await tester.pumpAndSettle();
     }
     expect(lib.books.map((b) => b['title']), contains('Beta History Only'));
@@ -398,6 +437,7 @@ void main() {
     seedSampleLibrary();
 
     await tester.pumpWidget(wrapBookshelf(2));
+    await pumpRealIo(tester);
     await tester.pumpAndSettle();
 
     expect(find.text('Alpha Manga'), findsOneWidget);
@@ -419,6 +459,9 @@ void main() {
 
     await tester.tap(find.widgetWithText(ChoiceChip, '不在书架'));
     await tester.pumpAndSettle();
+    expect(find.text('没有匹配的历史记录'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ChoiceChip, '未读完'));
+    await tester.pumpAndSettle();
     expect(find.text('Beta History Only'), findsOneWidget);
     expect(find.text('Alpha Manga'), findsNothing);
 
@@ -427,7 +470,45 @@ void main() {
     expect(find.text('Beta History Only'), findsNothing);
   });
 
-  testWidgets('Book detail shows duplicate badge, scanlator filter, PDF/refresh/copy actions, and chapter multi-select',
+  test('book browser links resolve relative paths and refuse non-web schemes',
+      () {
+    expect(
+        classicBookUri('/m/2', base: 'https://example.org/source')?.toString(),
+        'https://example.org/m/2');
+    expect(classicBookUri('file:///C:/local'), isNull);
+    expect(classicBookUri('javascript:alert(1)', base: 'https://example.org'),
+        isNull);
+    expect(classicBookUri('https://user:pass@example.org'), isNull);
+  });
+
+  testWidgets(
+      'cross-source recommendations require opt in and never auto-add search hits',
+      (tester) async {
+    await setViewport(tester, const Size(1280, 800));
+    seedSampleLibrary();
+    fakeHost.searchResults = [
+      {'url': 'https://example.com/manga/alpha', 'title': 'Duplicate seed'},
+      {'url': '/next', 'title': 'Alpha Manga Next', 'id': 1, 'favorite': 1},
+    ];
+    await tester.pumpWidget(wrapBookshelf(0));
+    await pumpRealIo(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(ClassicMangaCard).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('相关推荐'));
+    await tester.pumpAndSettle();
+    expect(fakeHost.searches, 0);
+    await tester.tap(find.text('跨源推荐'));
+    await pumpRealIo(tester);
+    await tester.pumpAndSettle();
+    expect(fakeHost.searches, greaterThan(0));
+    expect(find.text('Alpha Manga Next'), findsOneWidget);
+    expect(find.text('Duplicate seed'), findsNothing);
+    expect(lib.rows("SELECT id FROM books WHERE url='/next'"), isEmpty);
+  });
+
+  testWidgets(
+      'Book detail shows duplicate badge, scanlator filter, PDF/refresh/copy actions, and chapter multi-select',
       (tester) async {
     await setViewport(tester, const Size(1280, 800));
     seedSampleLibrary();
@@ -452,15 +533,15 @@ void main() {
     await pumpRealIo(tester);
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Alpha Manga').last);
+    await tester.tap(find.byType(ClassicMangaCard).first);
     await tester.pumpAndSettle();
 
     // Duplicate badge shown for chapter number 2 group.
     expect(find.text('重复'), findsNWidgets(2));
-    expect(find.byTooltip('导出为 PDF'), findsOneWidget);
-    expect(find.byTooltip('刷新封面'), findsOneWidget);
-    expect(find.byTooltip('相关推荐'), findsOneWidget);
-    expect(find.byTooltip('在浏览器打开原网页'), findsOneWidget);
+    expect(find.byTooltip('更多'), findsWidgets);
+    expect(find.byTooltip('更多操作'), findsOneWidget);
+    expect(find.text('相关推荐'), findsOneWidget);
+    expect(find.byTooltip('网页验证 / 浏览器'), findsOneWidget);
     expect(find.byTooltip('复制标题'), findsOneWidget);
 
     // Copy title
@@ -470,13 +551,20 @@ void main() {
 
     // Refresh cover hits host
     final beforeCovers = fakeHost.coverRequests;
-    await tester.tap(find.byTooltip('刷新封面'));
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('刷新封面'));
     await pumpRealIo(tester, rounds: 10);
     await tester.pumpAndSettle();
     expect(fakeHost.coverRequests, greaterThan(beforeCovers));
 
     // Export PDF creates a file
-    await tester.tap(find.byTooltip('导出为 PDF'));
+    await tester.ensureVisible(find.text('第 1 话').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('第 1 话').last,
+        buttons: kSecondaryMouseButton, kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导出为 PDF'));
     await pumpRealIo(tester, rounds: 10);
     await tester.pumpAndSettle();
     final exportsDir = Directory(p.join(root.path, 'exports'));
@@ -505,12 +593,217 @@ void main() {
     await tester.tap(find.text('第 1 话').last);
     await tester.pumpAndSettle();
     expect(find.text('已选 1 话'), findsOneWidget);
-    await tester.tap(find.text('标为已读'));
+    await tester.tap(find.descendant(
+        of: find.byType(AppBar), matching: find.byTooltip('标记已读')));
     await tester.pumpAndSettle();
     final ch1 = lib
         .chapters(lib.books.firstWhere((b) => b['title'] == 'Alpha Manga')['id']
             as int)
         .firstWhere((c) => c['name'] == '第 1 话');
     expect(ch1['finished'], 1);
+  });
+
+  testWidgets('Ctrl+K moves the selection and activates the highlighted page',
+      (tester) async {
+    final picked = <int>[];
+    await tester.pumpWidget(wrapBookshelf(0, onSelectTab: picked.add));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('快捷切换 (Ctrl+K)'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(picked, [1]);
+  });
+
+  testWidgets(
+      'source tabs, pinning and applying or cancelling filters issue one search at most',
+      (tester) async {
+    registerOnlineSource('s', '测试图源');
+    await tester.pumpWidget(wrapBookshelf(3));
+    await tester.pumpAndSettle();
+    for (final title in ['图源', '已置顶', '插件', '迁移']) {
+      expect(find.widgetWithText(Tab, title), findsOneWidget);
+    }
+    await tester.tap(find.byTooltip('置顶图源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('已置顶'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试图源'));
+    await pumpRealIo(tester);
+    await tester.pumpAndSettle();
+    expect(fakeHost.searches, 1);
+    for (final action in ['关闭', '应用筛选']) {
+      await tester.tap(find.byTooltip('筛选条件'));
+      await pumpRealIo(tester);
+      await tester.pumpAndSettle();
+      await tester
+          .tap(action == '关闭' ? find.byTooltip('关闭') : find.text(action));
+      await pumpRealIo(tester);
+      await tester.pumpAndSettle();
+      expect(fakeHost.searches, action == '关闭' ? 1 : 2);
+    }
+  });
+
+  testWidgets('updates and history open detail routes, without opening reader',
+      (tester) async {
+    seedSampleLibrary();
+    for (final tab in [1, 2]) {
+      await tester.pumpWidget(wrapBookshelf(tab));
+      await pumpRealIo(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Alpha Manga').first);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('章节多选'), findsOneWidget);
+      expect(find.byType(BottomSheet), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('章节多选'), findsNothing);
+    }
+  });
+
+  testWidgets('classic shelf menu ignores a selection made after locking',
+      (tester) async {
+    final prefs = SuwayomiService.instance;
+    final saved = (prefs.appLockEnabled, prefs.appUnlocked);
+    addTearDown(() {
+      prefs.appLockEnabled = saved.$1;
+      prefs.appUnlocked = saved.$2;
+    });
+    seedSampleLibrary();
+    await tester.pumpWidget(wrapBookshelf(0));
+    await pumpRealIo(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(ClassicMangaCard).first,
+        buttons: kSecondaryMouseButton, kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(find.text('下载未读 (5 话)'), findsOneWidget);
+    prefs.appLockEnabled = true;
+    prefs.appUnlocked = false;
+    await tester.tap(find.text('全部标为已读'));
+    await tester.pumpAndSettle();
+    expect(
+        lib.chapters(lib.books.single['id']).every((ch) => ch['finished'] == 0),
+        isTrue);
+  });
+
+  testWidgets(
+      'stats, calendar, errors and download pages work with a populated library',
+      (tester) async {
+    seedSampleLibrary();
+    lib.recordUpdateError('Alpha Manga', 'timeout',
+        bookId: lib.books.single['id']);
+    lib.pauseDownloads();
+    lib.enqueueUnreadDownloads(lib.books.single['id']);
+    await setViewport(tester, const Size(1000, 850));
+    await tester.pumpWidget(wrapBookshelf(4));
+    await tester.pumpAndSettle();
+    for (final (link, title) in const [
+      ('下载队列', '搜索漫画或章节'),
+      ('已下载漫画', '漫画操作'),
+      ('阅读统计', '阅读活跃度与连续打卡'),
+      ('更新日历', '预计更新'),
+      ('更新错误', '清除记录'),
+      ('下载与更新设置', '自定义全局 User-Agent')
+    ]) {
+      await tester.ensureVisible(find.text(link).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(link).first);
+      await pumpRealIo(tester);
+      await tester.pumpAndSettle();
+      if (link == '已下载漫画' || link == '更新错误') {
+        expect(find.byTooltip(title), findsOneWidget);
+      } else {
+        expect(find.text(title), findsWidgets);
+      }
+      if (link == '更新错误') {
+        await tester.tap(find.byTooltip(title));
+        await tester.pumpAndSettle();
+        expect(lib.updateErrors, isEmpty);
+      }
+      if (link == '更新日历') {
+        await tester.tap(find.text('最近更新'));
+        await tester.pumpAndSettle();
+        await pumpRealIo(tester);
+        expect(find.text('Alpha Manga'), findsWidgets);
+      }
+      if (link == '下载队列') {
+        final first = lib.downloadQueue.first;
+        await tester.tap(find.byTooltip('移到队尾').first);
+        await tester.pumpAndSettle();
+        expect(lib.downloadQueue.last.chapterId, first.chapterId);
+      }
+      expect(tester.takeException(), isNull, reason: link);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('four shelf filter tabs change display and grouping',
+      (tester) async {
+    seedSampleLibrary();
+    await tester.pumpWidget(wrapBookshelf(0));
+    await pumpRealIo(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('分类与筛选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '显示'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '纯封面'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '分组'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '按追踪状态'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('查看书架'));
+    await tester.pumpAndSettle();
+    expect(find.text('未追踪'), findsOneWidget);
+    expect(
+        tester
+            .widget<ClassicMangaCard>(find.byType(ClassicMangaCard))
+            .showTitleOverlay,
+        isFalse);
+  });
+
+  test('chapter update policy, duplicate reuploads and queue cap', () async {
+    seedSampleLibrary();
+    final b = lib.books.single;
+    final id = b['id'] as int;
+    lib.setOption('updates.excludeUnread', '1');
+    expect(lib.shouldUpdateBook(id), isFalse);
+    lib.setOption('updates.excludeUnread', '0');
+    expect(lib.shouldUpdateBook(id), isTrue);
+    lib.pauseDownloads();
+    lib.setOption('updates.autoDownload', '1');
+    lib.setOption('updates.ignoreReuploads', '1');
+    lib.setOption('updates.limit', '1');
+    fakeHost.latestChapters = [
+      ...lib.chapters(id),
+      for (final n in [2, 3, 4]) {'url': 'new-$n', 'name': '新增 $n', 'number': n}
+    ];
+    expect(await lib.updateBook(b), 3);
+    expect(lib.downloadQueue.single.chapterName, '新增 4');
+    expect(await lib.updateBook(b), 0);
+    expect(lib.downloadQueue, hasLength(1));
+  });
+
+  test('retention mode protects current chapter and bookmarks', () async {
+    seedSampleLibrary();
+    final chapters = lib.chapters(lib.books.single['id']);
+    final first = chapters.first['id'] as int;
+    final second = chapters[1]['id'] as int;
+    lib.setRetentionMode(2);
+    lib.progress(first, 10, 10, finished: true);
+    expect(lib.offlineDirectory(first), isNotNull);
+    lib.bookmark(first, true);
+    lib.progress(second, 10, 10, finished: true);
+    expect(lib.offlineDirectory(first), isNotNull);
+    lib.bookmark(first, false);
+    lib.progress(second, 10, 10, finished: true);
+    for (var i = 0; i < 30 && lib.offlineDirectory(first) != null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(lib.offlineDirectory(first), isNull);
   });
 }

@@ -84,7 +84,7 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     }
-    expect(find.text('无痕阅读'), findsOneWidget);
+    expect(find.text('无痕模式'), findsOneWidget);
   });
   test(
       'compressed backup restores bookmark, history and page without overwriting',

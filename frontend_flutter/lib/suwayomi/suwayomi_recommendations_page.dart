@@ -113,6 +113,25 @@ class _Similarity {
   }
 }
 
+/// The embedded library uses the same title, author and genre ranking rules.
+class RecommendationRanker {
+  RecommendationRanker(SuwayomiManga seed) : _similarity = _Similarity(seed);
+  final _Similarity _similarity;
+  Iterable<String> get queries => _similarity.queries;
+  ({String reason, int score}) rate(SuwayomiManga item) {
+    final source = SuwayomiSource(
+        id: item.sourceId,
+        name: item.sourceName,
+        displayName: item.sourceName,
+        lang: '',
+        iconUrl: '',
+        supportsLatest: false,
+        isNsfw: false);
+    final result = _similarity.rate(item, source);
+    return (reason: result.reason, score: result.score);
+  }
+}
+
 class SuwayomiRecommendationsPage extends StatefulWidget {
   const SuwayomiRecommendationsPage({
     super.key,
@@ -480,72 +499,75 @@ class _RecommendationCard extends StatelessWidget {
             ? null
             : (details) => onSecondaryTapUp!(details.globalPosition),
         child: InkWell(
-        onTap: onTap,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (url != null &&
-                      (url.isScheme('http') || url.isScheme('https')) &&
-                      url.host.isNotEmpty)
-                    Image.network(
-                      url.toString(),
-                      key: ValueKey(url.toString()),
-                      cacheWidth: (tileWidth * MediaQuery.devicePixelRatioOf(context))
-                          .round().clamp(120, 720),
-                      gaplessPlayback: true,
-                      filterQuality: FilterQuality.medium,
-                      headers: server != null &&
-                              (server.isScheme('http') ||
-                                  server.isScheme('https')) &&
-                              url.origin == server.origin
-                          ? client.authHeaders()
-                          : null,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) => placeholder,
-                    )
-                  else
-                    placeholder,
-                  if (manga.inLibrary)
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      left: 8,
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: _pill(context, '已在书架',
-                            colors.surfaceContainerHigh, colors.onSurface),
+          onTap: onTap,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (url != null &&
+                        (url.isScheme('http') || url.isScheme('https')) &&
+                        url.host.isNotEmpty)
+                      Image.network(
+                        url.toString(),
+                        key: ValueKey(url.toString()),
+                        cacheWidth:
+                            (tileWidth * MediaQuery.devicePixelRatioOf(context))
+                                .round()
+                                .clamp(120, 720),
+                        gaplessPlayback: true,
+                        filterQuality: FilterQuality.medium,
+                        headers: server != null &&
+                                (server.isScheme('http') ||
+                                    server.isScheme('https')) &&
+                                url.origin == server.origin
+                            ? client.authHeaders()
+                            : null,
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stackTrace) =>
+                            placeholder,
+                      )
+                    else
+                      placeholder,
+                    if (manga.inLibrary)
+                      Positioned(
+                        top: 8,
+                        right: 8,
+                        left: 8,
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: _pill(context, '已在书架',
+                              colors.surfaceContainerHigh, colors.onSurface),
+                        ),
                       ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      manga.title,
+                      style: theme.textTheme.titleSmall,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                ],
+                    const SizedBox(height: 6),
+                    _pill(context, name, colors.surfaceContainerHighest,
+                        colors.onSurfaceVariant),
+                    const SizedBox(height: 4),
+                    _pill(context, result.reason, colors.secondaryContainer,
+                        colors.onSecondaryContainer),
+                  ],
+                ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    manga.title,
-                    style: theme.textTheme.titleSmall,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 6),
-                  _pill(context, name, colors.surfaceContainerHighest,
-                      colors.onSurfaceVariant),
-                  const SizedBox(height: 4),
-                  _pill(context, result.reason, colors.secondaryContainer,
-                      colors.onSecondaryContainer),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
       ),
     );
   }

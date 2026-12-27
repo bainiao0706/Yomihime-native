@@ -1153,6 +1153,14 @@ extension Catalog on Library {
       }
       return groups.entries.toList();
     }
+    if (key == 'tracked') {
+      for (final b in bookList) {
+        final tracked = kTrackerServices
+            .any((svc) => serviceTrack(b['id'] as int, svc) != null);
+        (groups[tracked ? '已追踪' : '未追踪'] ??= []).add(b);
+      }
+      return groups.entries.toList();
+    }
     if (key == 'status' || key == '状态') {
       final stats = _loadChapterStatsByBook();
       int asSafeInt(Object? v) =>
