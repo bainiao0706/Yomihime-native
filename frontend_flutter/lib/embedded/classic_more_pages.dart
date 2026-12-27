@@ -1291,9 +1291,67 @@ class EmbeddedUpdateCalendarPage extends StatefulWidget {
 }
 
 class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
+  late DateTime _month;
   DateTime? _selected;
   bool _dueOnly = false;
   bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _month = DateTime(now.year, now.month);
+  }
+
+  void _shiftMonth(int delta) {
+    setState(() {
+      _month = DateTime(_month.year, _month.month + delta);
+      _selected = null;
+      _dueOnly = false;
+    });
+  }
+
+  void _showHelp() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('如何估算更新日期？'),
+        content: const Text(
+          '日历取历史章节上传间隔（至少 1 天，上限 180 天）的中位数，加到最近一章的上传日期，得到预计更新日期。\n\n'
+          '• 样本不足：有效上传日期少于 2 个不同日期时暂不生成估算，会单独列在「样本不足」分组。\n'
+          '• 已逾期：已过预计日期且尚未检测到新章节，并不代表图源延更。\n'
+          '• 实际更新时间以图源为准，可右键作品选择「立即检查更新」。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showBookMenu(Offset globalPosition, JsonMap book) async {
+    final choice = await showClassicContextMenu(context, globalPosition, const [
+      SuwayomiMenuItem(
+        value: 'open',
+        label: '打开详情',
+        icon: Icons.menu_book_rounded,
+      ),
+      SuwayomiMenuItem(
+        value: 'refresh',
+        label: '立即检查更新',
+        icon: Icons.refresh_rounded,
+      ),
+    ]);
+    if (!mounted || choice == null) return;
+    if (choice == 'open') {
+      await widget.onOpenBook(book['id'] as int);
+    } else if (choice == 'refresh') {
+      await _update(book);
+    }
+  }
 
   Future<void> _update([JsonMap? book]) async {
     if (_busy) return;
@@ -1322,6 +1380,11 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
               title: const Text('更新日历'),
               actions: [
                 IconButton(
+                  tooltip: '如何估算更新日期？',
+                  onPressed: _showHelp,
+                  icon: const Icon(Icons.help_outline_rounded),
+                ),
+                IconButton(
                     tooltip: '更新书架',
                     onPressed: _busy ? null : () => _update(),
                     icon: const Icon(Icons.refresh)),
@@ -1333,8 +1396,51 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
               builder: (_, __) =>
                   TabBarView(children: [_forecast(), _recent()]))));
 
+  Widget _buildSectionHeader(
+      BuildContext context, String label, int count, Color color) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 14, 4, 6),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: color,
+                ),
+          ),
+          const SizedBox(width: 8),
+          classicMetaPill(context, '$count 本'),
+          const SizedBox(width: 10),
+          const Expanded(child: Divider(height: 1)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildForecastTile(
+      BuildContext context, JsonMap book, String subtitle) {
+    return GestureDetector(
+      onSecondaryTapUp: (d) => _showBookMenu(d.globalPosition, book),
+      child: ListTile(
+        leading:
+            classicCoverThumb(context, widget.library, book, width: 42, height: 54),
+        title: Text(book['title'].toString(),
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(subtitle),
+        trailing: IconButton(
+          tooltip: '刷新目录',
+          onPressed: _busy ? null : () => _update(book),
+          icon: const Icon(Icons.refresh),
+        ),
+        onTap: () => widget.onOpenBook(book['id'] as int),
+      ),
+    );
+  }
+
   Widget _forecast() {
     final lib = widget.library;
+    final cs = Theme.of(context).colorScheme;
     final today = DateUtils.dateOnly(DateTime.now());
     final books = lib.rows(
         "SELECT * FROM books WHERE favorite=1 AND source!='local' AND id IN (${lib.visibleBookIdsSql}) ORDER BY title");
@@ -1346,75 +1452,145 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
         (a.estimate.nextDate?.millisecondsSinceEpoch ?? 9223372036854775807)
             .compareTo(b.estimate.nextDate?.millisecondsSinceEpoch ??
                 9223372036854775807));
-    final day = _selected;
-    final filtered = estimates.where((e) {
-      final date = e.estimate.nextDate;
-      if (_dueOnly) {
-        return date != null && !DateUtils.dateOnly(date).isAfter(today);
-      }
-      return day == null || DateUtils.isSameDay(date, day);
-    }).toList();
-    final days = <DateTime, int>{};
+
+    final isCurrentMonth = DateUtils.isSameMonth(_month, today);
+    final monthDays = <DateTime, int>{};
     for (final e in estimates) {
-      final date = e.estimate.nextDate;
-      if (date != null) {
-        days.update(DateUtils.dateOnly(date), (n) => n + 1, ifAbsent: () => 1);
+      final raw = e.estimate.nextDate;
+      if (raw == null) continue;
+      final d = DateUtils.dateOnly(raw);
+      if (DateUtils.isSameMonth(d, _month)) {
+        monthDays.update(d, (n) => n + 1, ifAbsent: () => 1);
       }
     }
+    final monthDayList = monthDays.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final monthTotal = monthDays.values.fold<int>(0, (a, b) => a + b);
+
+    final day = _selected;
+    final filtered = estimates.where((e) {
+      final raw = e.estimate.nextDate;
+      if (_dueOnly) {
+        return raw != null && !DateUtils.dateOnly(raw).isAfter(today);
+      }
+      if (day != null) {
+        return raw != null && DateUtils.isSameDay(raw, day);
+      }
+      if (raw == null) return true;
+      final d = DateUtils.dateOnly(raw);
+      return DateUtils.isSameMonth(d, _month) ||
+          (isCurrentMonth && d.isBefore(today));
+    }).toList();
+
+    final overdue = [
+      for (final e in filtered)
+        if (e.estimate.nextDate != null &&
+            DateUtils.dateOnly(e.estimate.nextDate!).isBefore(today))
+          e
+    ];
+    final upcoming = [
+      for (final e in filtered)
+        if (e.estimate.nextDate != null &&
+            !DateUtils.dateOnly(e.estimate.nextDate!).isBefore(today))
+          e
+    ];
+    final insufficient = [
+      for (final e in filtered)
+        if (e.estimate.nextDate == null) e
+    ];
+    final monthLabel =
+        '${_month.year} 年 ${_month.month.toString().padLeft(2, '0')} 月';
+
     return Center(
         child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 820),
             child: ListView(padding: const EdgeInsets.all(16), children: [
               if (_busy) const LinearProgressIndicator(),
-              Wrap(spacing: 8, children: [
-                ChoiceChip(
-                    label: Text('全部 (${books.length})'),
-                    selected: day == null && !_dueOnly,
-                    onSelected: (_) => setState(() {
-                          _selected = null;
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  IconButton(
+                    tooltip: '上个月',
+                    onPressed: () => _shiftMonth(-1),
+                    icon: const Icon(Icons.chevron_left_rounded),
+                  ),
+                  Text(
+                    '$monthLabel（$monthTotal 本）',
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  IconButton(
+                    tooltip: '下个月',
+                    onPressed: () => _shiftMonth(1),
+                    icon: const Icon(Icons.chevron_right_rounded),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _month = DateTime(today.year, today.month);
+                      _selected = null;
+                      _dueOnly = false;
+                    }),
+                    child: const Text('今天'),
+                  ),
+                  ChoiceChip(
+                      label: Text('全部 (${books.length})'),
+                      selected: day == null && !_dueOnly,
+                      onSelected: (_) => setState(() {
+                            _selected = null;
+                            _dueOnly = false;
+                          })),
+                  ChoiceChip(
+                      label: const Text('仅看已到期'),
+                      selected: _dueOnly,
+                      onSelected: (v) => setState(() {
+                            _selected = null;
+                            _dueOnly = v;
+                          })),
+                ],
+              ),
+              if (monthDayList.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final e in monthDayList)
+                      FilterChip(
+                        label: Text(
+                            '${e.key.month}/${e.key.day} · ${e.value} 本'),
+                        selected: day != null && DateUtils.isSameDay(day, e.key),
+                        onSelected: (selected) => setState(() {
+                          _selected = selected ? e.key : null;
                           _dueOnly = false;
-                        })),
-                ChoiceChip(
-                    label: const Text('仅看已到期'),
-                    selected: _dueOnly,
-                    onSelected: (v) => setState(() {
-                          _selected = null;
-                          _dueOnly = v;
-                        })),
-              ]),
-              CalendarDatePicker(
-                  initialDate: day ?? today,
-                  firstDate: DateTime(1970),
-                  lastDate: DateTime(today.year + 5),
-                  currentDate: today,
-                  onDateChanged: (date) => setState(() {
-                        _selected = date;
-                        _dueOnly = false;
-                      })),
-              Wrap(spacing: 6, children: [
-                for (final e in days.entries)
-                  if (DateUtils.isSameMonth(e.key, day ?? today))
-                    ActionChip(
-                        label: Text('${e.key.day} 日 · ${e.value} 本'),
-                        onPressed: () => setState(() {
-                              _selected = e.key;
-                              _dueOnly = false;
-                            }))
-              ]),
+                        }),
+                      ),
+                  ],
+                ),
+              ],
               if (filtered.isEmpty)
                 const Padding(
                     padding: EdgeInsets.all(20), child: Text('暂无符合条件的作品')),
-              for (final e in filtered)
-                ListTile(
-                    leading: classicCoverThumb(context, lib, e.book,
-                        width: 42, height: 54),
-                    title: Text(e.book['title']),
-                    subtitle: Text(e.estimate.label),
-                    trailing: IconButton(
-                        tooltip: '刷新目录',
-                        onPressed: _busy ? null : () => _update(e.book),
-                        icon: const Icon(Icons.refresh)),
-                    onTap: () => widget.onOpenBook(e.book['id'])),
+              if (overdue.isNotEmpty) ...[
+                _buildSectionHeader(context, '已逾期', overdue.length, cs.error),
+                for (final e in overdue)
+                  _buildForecastTile(context, e.book, e.estimate.label),
+              ],
+              if (upcoming.isNotEmpty) ...[
+                _buildSectionHeader(
+                    context, '即将更新', upcoming.length, cs.primary),
+                for (final e in upcoming)
+                  _buildForecastTile(context, e.book, e.estimate.label),
+              ],
+              if (insufficient.isNotEmpty) ...[
+                _buildSectionHeader(
+                    context, '样本不足', insufficient.length, cs.onSurfaceVariant),
+                for (final e in insufficient)
+                  _buildForecastTile(context, e.book, e.estimate.label),
+              ],
             ])));
   }
 
@@ -1470,40 +1646,47 @@ class _CalendarState extends State<EmbeddedUpdateCalendarPage> {
                       context,
                       children: [
                         for (final item in grouped[date]!)
-                          ListTile(
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 6,
+                          GestureDetector(
+                            onSecondaryTapUp: (d) => _showBookMenu(
+                              d.globalPosition,
+                              (item['book'] as JsonMap?) ??
+                                  library.book(item['bookId'] as int),
                             ),
-                            leading: classicCoverThumb(
-                              context,
-                              library,
-                              (item['book'] as JsonMap?) ?? item,
-                              width: 42,
-                              height: 58,
-                              radius: 8,
-                            ),
-                            title: Text(
-                              (item['title'] ?? '').toString(),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 6,
                               ),
-                            ),
-                            subtitle: Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Text(
-                                '新增 ${item['chapters'] ?? 1} 话',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: cs.onSurfaceVariant,
+                              leading: classicCoverThumb(
+                                context,
+                                library,
+                                (item['book'] as JsonMap?) ?? item,
+                                width: 42,
+                                height: 58,
+                                radius: 8,
+                              ),
+                              title: Text(
+                                (item['title'] ?? '').toString(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Text(
+                                  '新增 ${item['chapters'] ?? 1} 话',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              trailing: const Icon(Icons.chevron_right_rounded),
+                              onTap: () => onOpenBook(item['bookId'] as int),
                             ),
-                            trailing: const Icon(Icons.chevron_right_rounded),
-                            onTap: () => onOpenBook(item['bookId'] as int),
                           ),
                       ],
                     ),
@@ -1533,10 +1716,17 @@ class EmbeddedRecommendationsPage extends StatefulWidget {
       _EmbeddedRecommendationsPageState();
 }
 
+typedef _RecResult = ({
+  List<JsonMap> items,
+  List<({String id, String name, String error})> failedSources,
+  int totalSources,
+});
+
 class _EmbeddedRecommendationsPageState
     extends State<EmbeddedRecommendationsPage> {
-  Future<List<JsonMap>>? _future;
+  Future<_RecResult>? _future;
   JsonMap? _activeSeed;
+  List<JsonMap> _cachedOnlineItems = const [];
 
   @override
   void initState() {
@@ -1564,21 +1754,44 @@ class _EmbeddedRecommendationsPageState
       categoryIds: const [],
       note: '');
 
-  Future<List<JsonMap>> _searchOnline(JsonMap seed, int generation) async {
+  Future<_RecResult> _searchOnline(
+    JsonMap seed,
+    int generation, {
+    List<String>? onlySourceIds,
+    List<JsonMap> existing = const [],
+  }) async {
     final lib = widget.library;
     final ranker =
         RecommendationRanker(_asManga({...seed, ...lib.bookMeta(seed['id'])}));
     final hidden = lib.hiddenSources;
-    final ids = [
+    final allIds = [
       for (final source in lib.sources)
         if (!hidden.contains(source['id']) && classicSourceEnabled(lib, source))
           source['id'] as String
     ];
+    final ids = onlySourceIds != null
+        ? allIds.where(onlySourceIds.contains).toList()
+        : allIds;
+    if (ids.isEmpty) {
+      return (
+        items: existing,
+        failedSources: const <({String id, String name, String error})>[],
+        totalSources: 0,
+      );
+    }
     final known = {
       for (final b in lib.rows('SELECT * FROM books'))
         (b['source'], b['url']): b
     };
-    final results = <(String, String), JsonMap>{};
+    final results = <(String, String), JsonMap>{
+      for (final entry in existing)
+        if (entry['book'] is JsonMap)
+          (
+            (entry['book'] as JsonMap)['source']?.toString() ?? '',
+            (entry['book'] as JsonMap)['url']?.toString() ?? '',
+          ): entry,
+    };
+    final failedBySource = <String, ({String id, String name, String error})>{};
     final prefs = SuwayomiService.instance;
     bool cancelled() =>
         !mounted ||
@@ -1587,8 +1800,24 @@ class _EmbeddedRecommendationsPageState
     for (final query in ranker.queries) {
       await for (final group in lib.globalSearchStream(query,
           sourceIds: ids, isCancelled: cancelled)) {
-        if (cancelled()) return [];
+        if (cancelled()) {
+          return (
+            items: existing,
+            failedSources: const <({String id, String name, String error})>[],
+            totalSources: ids.length,
+          );
+        }
         final source = group.source['id'] as String;
+        final sourceName =
+            (group.source['name'] ?? group.source['lang'] ?? source).toString();
+        if (group.error != null && group.error!.trim().isNotEmpty) {
+          failedBySource[source] = (
+            id: source,
+            name: sourceName,
+            error: group.error!.trim(),
+          );
+          continue;
+        }
         for (final item in group.items) {
           final url = item['url'] as String? ?? '';
           if (url.isEmpty || (source == seed['source'] && url == seed['url'])) {
@@ -1617,7 +1846,7 @@ class _EmbeddedRecommendationsPageState
         }
       }
     }
-    return results.values.toList()
+    final merged = results.values.toList()
       ..sort((a, b) {
         final score = (b['score'] as int).compareTo(a['score']);
         if (score != 0) return score;
@@ -1627,6 +1856,12 @@ class _EmbeddedRecommendationsPageState
             ? fav
             : a['book']['title'].toString().compareTo(b['book']['title']);
       });
+    _cachedOnlineItems = merged;
+    return (
+      items: merged,
+      failedSources: failedBySource.values.toList(),
+      totalSources: ids.length,
+    );
   }
 
   Future<void> _openCandidate(JsonMap book, {bool toggle = false}) async {
@@ -1660,7 +1895,7 @@ class _EmbeddedRecommendationsPageState
     }
   }
 
-  void _load() {
+  void _load({List<String>? retrySourceIds}) {
     JsonMap? seed = widget.seedBook;
     if (seed == null) {
       final visible = widget.library.rows(
@@ -1669,16 +1904,39 @@ class _EmbeddedRecommendationsPageState
     }
     _activeSeed = seed;
     _generation++;
-    _future = seed == null
-        ? Future.value(const <JsonMap>[])
-        : _online
-            ? _searchOnline(seed, _generation)
-            : widget.library.recommendations(seed, limit: 24);
+    if (retrySourceIds == null) {
+      _cachedOnlineItems = const [];
+    }
+    if (seed == null) {
+      _future = Future.value((
+        items: const <JsonMap>[],
+        failedSources: const <({String id, String name, String error})>[],
+        totalSources: 0,
+      ));
+      return;
+    }
+    if (_online) {
+      _future = _searchOnline(
+        seed,
+        _generation,
+        onlySourceIds: retrySourceIds,
+        existing: retrySourceIds == null ? const [] : _cachedOnlineItems,
+      );
+    } else {
+      _future = widget.library.recommendations(seed, limit: 24).then(
+            (list) => (
+              items: list,
+              failedSources: const <({String id, String name, String error})>[],
+              totalSources: list.length,
+            ),
+          );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final seedTitle = (_activeSeed?['title'] ?? '').toString();
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         actions: [
@@ -1697,7 +1955,7 @@ class _EmbeddedRecommendationsPageState
         ],
         title: Text(seedTitle.isEmpty ? '相关推荐' : '推荐 · $seedTitle'),
       ),
-      body: FutureBuilder<List<JsonMap>>(
+      body: FutureBuilder<_RecResult>(
         future: _future,
         builder: (context, snap) {
           if (snap.connectionState == ConnectionState.waiting) {
@@ -1709,9 +1967,46 @@ class _EmbeddedRecommendationsPageState
               icon: Icons.error_outline_rounded,
               title: '加载推荐失败',
               subtitle: '${snap.error}',
+              actionLabel: '重试',
+              actionIcon: Icons.refresh,
+              onAction: () => setState(_load),
             );
           }
-          final items = snap.data ?? const <JsonMap>[];
+          final result = snap.data ??
+              (
+                items: const <JsonMap>[],
+                failedSources:
+                    const <({String id, String name, String error})>[],
+                totalSources: 0,
+              );
+          final items = result.items;
+          final failed = result.failedSources;
+          final total = result.totalSources;
+          if (_online && total == 0 && items.isEmpty) {
+            return classicEmptyState(
+              context,
+              icon: Icons.extension_off_outlined,
+              title: '无可用图源',
+              subtitle: '当前没有启用且可见的在线图源，请先在「浏览 → 图源」中启用或安装图源。',
+            );
+          }
+          if (_online &&
+              items.isEmpty &&
+              failed.isNotEmpty &&
+              failed.length >= total) {
+            return classicEmptyState(
+              context,
+              icon: Icons.cloud_off_outlined,
+              title: '全部图源查询失败',
+              subtitle: failed
+                  .map((f) => '${f.name}：${f.error}')
+                  .take(4)
+                  .join('\n'),
+              actionLabel: '重试全部',
+              actionIcon: Icons.refresh,
+              onAction: () => setState(_load),
+            );
+          }
           if (items.isEmpty) {
             return classicEmptyState(
               context,
@@ -1722,69 +2017,109 @@ class _EmbeddedRecommendationsPageState
                   : '添加更多作品和分类后，可根据标题与分类为您生成本地相似推荐。',
             );
           }
-          return GridView.builder(
-            padding: const EdgeInsets.all(16),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 175,
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              childAspectRatio: 0.66,
-            ),
-            itemCount: items.length,
-            itemBuilder: (context, i) {
-              final entry = items[i];
-              final book = entry['book'] as JsonMap? ?? entry;
-              final reason = (entry['reason'] ?? '').toString();
-              return ClassicMangaCard(
-                library: widget.library,
-                book: book,
-                title: (book['title'] ?? '').toString(),
-                categoryTag: reason.isEmpty ? null : reason,
-                isLocal: book['source'] == 'local',
-                inLibrary: book['favorite'] == 1,
-                onTap: () => _openCandidate(book),
-                onSecondaryTapUp: (d) async {
-                  final choice = await showClassicContextMenu(
-                    context,
-                    d.globalPosition,
-                    [
-                      SuwayomiMenuItem(
-                          value: 'favorite',
-                          label: book['favorite'] == 1 ? '移出书架' : '加入书架',
-                          icon: Icons.bookmark_outline),
-                      if (book['source'] != 'local')
-                        const SuwayomiMenuItem(
-                            value: 'browser',
-                            label: '在浏览器打开',
-                            icon: Icons.open_in_browser),
-                      const SuwayomiMenuItem(
-                        value: 'open',
-                        label: '打开详情',
-                        icon: Icons.menu_book_rounded,
+          return Column(
+            children: [
+              if (failed.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: cs.errorContainer.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: cs.error.withValues(alpha: 0.3)),
+                  ),
+                  child: Wrap(
+                    spacing: 10,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Icon(Icons.warning_amber_rounded,
+                          size: 18, color: cs.error),
+                      Text(
+                        '部分图源查询失败（${failed.length}/$total）：${failed.map((f) => f.name).join('、')}，已保留成功结果。',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      const SuwayomiMenuItem(
-                        value: 'copy',
-                        label: '复制标题',
-                        icon: Icons.copy_rounded,
+                      TextButton.icon(
+                        onPressed: () => setState(() => _load(
+                              retrySourceIds:
+                                  failed.map((f) => f.id).toList(),
+                            )),
+                        icon: const Icon(Icons.refresh, size: 16),
+                        label: const Text('重试失败图源'),
                       ),
                     ],
-                  );
-                  if (!context.mounted) return;
-                  if (choice == 'browser') {
-                    await openClassicBookWebsite(context, widget.library, book);
-                  } else if (choice == 'favorite') {
-                    await _openCandidate(book, toggle: true);
-                  } else if (choice == 'open') {
-                    await _openCandidate(book);
-                  } else if (choice == 'copy') {
-                    await copyMangaTitle(
-                      context,
-                      (book['title'] ?? '').toString(),
+                  ),
+                ),
+              Expanded(
+                child: GridView.builder(
+                  padding: const EdgeInsets.all(16),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 175,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 12,
+                    childAspectRatio: 0.66,
+                  ),
+                  itemCount: items.length,
+                  itemBuilder: (context, i) {
+                    final entry = items[i];
+                    final book = entry['book'] as JsonMap? ?? entry;
+                    final reason = (entry['reason'] ?? '').toString();
+                    return ClassicMangaCard(
+                      library: widget.library,
+                      book: book,
+                      title: (book['title'] ?? '').toString(),
+                      categoryTag: reason.isEmpty ? null : reason,
+                      isLocal: book['source'] == 'local',
+                      inLibrary: book['favorite'] == 1,
+                      onTap: () => _openCandidate(book),
+                      onSecondaryTapUp: (d) async {
+                        final choice = await showClassicContextMenu(
+                          context,
+                          d.globalPosition,
+                          [
+                            SuwayomiMenuItem(
+                                value: 'favorite',
+                                label: book['favorite'] == 1 ? '移出书架' : '加入书架',
+                                icon: Icons.bookmark_outline),
+                            if (book['source'] != 'local')
+                              const SuwayomiMenuItem(
+                                  value: 'browser',
+                                  label: '在浏览器打开',
+                                  icon: Icons.open_in_browser),
+                            const SuwayomiMenuItem(
+                              value: 'open',
+                              label: '打开详情',
+                              icon: Icons.menu_book_rounded,
+                            ),
+                            const SuwayomiMenuItem(
+                              value: 'copy',
+                              label: '复制标题',
+                              icon: Icons.copy_rounded,
+                            ),
+                          ],
+                        );
+                        if (!context.mounted) return;
+                        if (choice == 'browser') {
+                          await openClassicBookWebsite(
+                              context, widget.library, book);
+                        } else if (choice == 'favorite') {
+                          await _openCandidate(book, toggle: true);
+                        } else if (choice == 'open') {
+                          await _openCandidate(book);
+                        } else if (choice == 'copy') {
+                          await copyMangaTitle(
+                            context,
+                            (book['title'] ?? '').toString(),
+                          );
+                        }
+                      },
                     );
-                  }
-                },
-              );
-            },
+                  },
+                ),
+              ),
+            ],
           );
         },
       ),

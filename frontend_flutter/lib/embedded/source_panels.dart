@@ -178,9 +178,27 @@ extension _SourceControls on _Shelf {
                     return open(lib.addRepo(url));
                   })),
         ListTile(
+            leading: const Icon(Icons.manage_search_outlined),
+            title: const Text('仅检查更新'),
+            subtitle: const Text('检查全部已添加仓库中的可用更新，不自动下载或安装'),
+            onTap: () => s.work(() async {
+                  final result = await lib.checkAllRepoUpdates();
+                  if (result.errors.isEmpty) {
+                    return result.available == 0
+                        ? '已检查 ${result.checked} 个仓库，暂无可用更新'
+                        : '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新插件';
+                  }
+                  return '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新，失败 ${result.errors.length} 个：${result.errors.first}';
+                })),
+        ListTile(
             leading: const Icon(Icons.system_update_alt),
             title: const Text('检查并更新全部'),
+            subtitle: const Text('下载并安装全部可更新插件（需确认来源可信）'),
             onTap: () => s.work(() async {
+                  if (!await confirm('检查并更新全部仓库的插件？',
+                      '将从所有已添加仓库下载并安装可更新插件。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
+                    return null;
+                  }
                   final result = await lib.updateAllRepos();
                   if (result.errors.isEmpty) {
                     return '已检查 ${result.checked} 个，更新 ${result.updated} 个';

@@ -778,6 +778,34 @@ extension Catalog on Library {
         return deleted;
       });
 
+  Future<({int checked, int available, List<JsonMap> updates, List<String> errors})>
+      checkAllRepoUpdates({String? repoUrl}) async {
+    final targets = repoUrl != null
+        ? repos.where((r) => r['url'] == repoUrl).toList()
+        : repos;
+    var checked = 0;
+    final updates = <JsonMap>[];
+    final errors = <String>[];
+    for (final repo in targets) {
+      final url = repo['url'] as String;
+      checked++;
+      try {
+        final entries = await catalog(url);
+        for (final entry in entries) {
+          if (upgrade(entry)) updates.add(entry);
+        }
+      } catch (e) {
+        errors.add('$url: $e');
+      }
+    }
+    return (
+      checked: checked,
+      available: updates.length,
+      updates: updates,
+      errors: errors,
+    );
+  }
+
   Future<({int checked, int updated, List<String> errors})> updateAllRepos({
     String? repoUrl,
     bool automatic = false,

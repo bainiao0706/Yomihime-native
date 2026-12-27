@@ -493,9 +493,10 @@ class _Shelf extends State<Bookshelf> {
         (!prefs.appLockEnabled || prefs.appUnlocked);
   }
 
-  Future<void> install() => run(() async {
+  Future<void> install({List<String> extensions = const ['jar', 'apk']}) =>
+      run(() async {
         final path = (await FilePicker.platform.pickFiles(
-                type: FileType.custom, allowedExtensions: ['jar', 'apk']))
+                type: FileType.custom, allowedExtensions: extensions))
             ?.files
             .firstOrNull
             ?.path;
@@ -2358,6 +2359,18 @@ class _Shelf extends State<Bookshelf> {
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 children: [
                   Wrap(spacing: 8, runSpacing: 8, children: [
+                    OutlinedButton.icon(
+                        onPressed: busy
+                            ? null
+                            : () => install(extensions: const ['apk']),
+                        icon: const Icon(Icons.android_outlined),
+                        label: const Text('导入 APK')),
+                    OutlinedButton.icon(
+                        onPressed: busy
+                            ? null
+                            : () => install(extensions: const ['jar']),
+                        icon: const Icon(Icons.archive_outlined),
+                        label: const Text('导入 JAR')),
                     OutlinedButton.icon(
                         onPressed: busy ? null : install,
                         icon: const Icon(Icons.extension_outlined),

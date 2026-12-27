@@ -1,0 +1,393 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/embedded/classic_more_pages.dart';
+import 'package:pica_comic/embedded/extension_host.dart' show JsonMap;
+import 'package:pica_comic/embedded/library.dart';
+
+class _FakeRecLibrary extends Library {
+  _FakeRecLibrary(
+    super.home, {
+    required this.fakeSources,
+    required this.resultsBySource,
+  });
+
+  final List<JsonMap> fakeSources;
+  final Map<String, ({List<JsonMap> items, String? error})> resultsBySource;
+
+  @override
+  List<JsonMap> get sources => fakeSources;
+
+  @override
+  Stream<({JsonMap source, List<JsonMap> items, String? error, int index})>
+      globalSearchStream(
+    String query, {
+    List<String>? sourceIds,
+    bool includeHidden = false,
+    Duration perSourceTimeout = const Duration(seconds: 20),
+    bool Function()? isCancelled,
+  }) async* {
+    final targets = sourceIds == null
+        ? fakeSources
+        : fakeSources.where((s) => sourceIds.contains(s['id'])).toList();
+    for (var i = 0; i < targets.length; i++) {
+      final src = targets[i];
+      final res = resultsBySource[src['id'] as String] ??
+          (items: const <JsonMap>[], error: null);
+      yield (source: src, items: res.items, error: res.error, index: i);
+    }
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final prevOverrides = HttpOverrides.current;
+
+  setUpAll(() {
+    HttpOverrides.global = null;
+  });
+
+  tearDownAll(() {
+    HttpOverrides.global = prevOverrides;
+  });
+
+  late Directory dir;
+  late Library lib;
+
+  setUp(() {
+    dir = Directory.systemTemp.createTempSync('embedded_module4_ui_');
+    lib = Library(dir);
+  });
+
+  tearDown(() async {
+    await lib.host.close();
+    lib.dispose();
+    if (dir.existsSync()) {
+      await dir.delete(recursive: true);
+    }
+  });
+
+  Future<void> pumpAtSize(
+    WidgetTester tester,
+    Size size,
+    Widget child,
+  ) async {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MaterialApp(home: child));
+    await tester.pumpAndSettle();
+  }
+
+  void seedCalendarBooks(Library target) {
+    final now = DateTime.now();
+    // Overdue book: 2 chapters 5 days apart, latest 10 days ago -> overdue by 5 days
+    final overdueLatest =
+        now.subtract(const Duration(days: 10)).microsecondsSinceEpoch;
+    final overduePrev =
+        now.subtract(const Duration(days: 15)).microsecondsSinceEpoch;
+    // Upcoming book: 2 chapters 7 days apart, latest 2 days ago -> due in 5 days
+    final upcomingLatest =
+        now.subtract(const Duration(days: 2)).microsecondsSinceEpoch;
+    final upcomingPrev =
+        now.subtract(const Duration(days: 9)).microsecondsSinceEpoch;
+    // Insufficient sample book: only 1 chapter
+    final singleAdded =
+        now.subtract(const Duration(days: 3)).microsecondsSinceEpoch;
+
+    target.merge({
+      'format': 'yomihime/1',
+      'books': [
+        {
+          'source': '42',
+          'title': 'Overdue Comic',
+          'url': '/overdue',
+          'cover': '',
+          'labels': <String>[],
+          'chapters': [
+            {
+              'name': 'Ch 1',
+              'url': '/overdue/1',
+              'ordinal': 0,
+              'added': overduePrev,
+              'page': 1,
+              'total': 1,
+              'visited': 0,
+              'finished': 0,
+              'bookmark': 0,
+              'marked': 0,
+            },
+            {
+              'name': 'Ch 2',
+              'url': '/overdue/2',
+              'ordinal': 1,
+              'added': overdueLatest,
+              'page': 1,
+              'total': 1,
+              'visited': 0,
+              'finished': 0,
+              'bookmark': 0,
+              'marked': 0,
+            },
+          ],
+        },
+        {
+          'source': '42',
+          'title': 'Upcoming Comic',
+          'url': '/upcoming',
+          'cover': '',
+          'labels': <String>[],
+          'chapters': [
+            {
+              'name': 'Ch 1',
+              'url': '/upcoming/1',
+              'ordinal': 0,
+              'added': upcomingPrev,
+              'page': 1,
+              'total': 1,
+              'visited': 0,
+              'finished': 0,
+              'bookmark': 0,
+              'marked': 0,
+            },
+            {
+              'name': 'Ch 2',
+              'url': '/upcoming/2',
+              'ordinal': 1,
+              'added': upcomingLatest,
+              'page': 1,
+              'total': 1,
+              'visited': 0,
+              'finished': 0,
+              'bookmark': 0,
+              'marked': 0,
+            },
+          ],
+        },
+        {
+          'source': '42',
+          'title': 'Single Chapter Comic',
+          'url': '/single',
+          'cover': '',
+          'labels': <String>[],
+          'chapters': [
+            {
+              'name': 'Ch 1',
+              'url': '/single/1',
+              'ordinal': 0,
+              'added': singleAdded,
+              'page': 1,
+              'total': 1,
+              'visited': 0,
+              'finished': 0,
+              'bookmark': 0,
+              'marked': 0,
+            },
+          ],
+        },
+      ],
+    });
+    for (final row in target.rows('SELECT id, url, added FROM chapters')) {
+      target.db.execute(
+        'INSERT OR REPLACE INTO chapter_meta(chapter, uploaded) VALUES(?, ?)',
+        [row['id'], row['added']],
+      );
+    }
+  }
+
+  for (final size in const [Size(800, 600), Size(1280, 800)]) {
+    testWidgets(
+      'A10/B10/B15 UpdateCalendar renders help, month switch, groups at ${size.width.toInt()}x${size.height.toInt()}',
+      (tester) async {
+        seedCalendarBooks(lib);
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedUpdateCalendarPage(
+            library: lib,
+            onOpenBook: (_) async {},
+            onUpdate: () async {},
+          ),
+        );
+
+        expect(find.text('已逾期'), findsOneWidget);
+        expect(find.text('样本不足'), findsOneWidget);
+        expect(find.text('今天'), findsOneWidget);
+
+        // Open A10 help dialog and verify median explanation.
+        await tester.tap(find.byTooltip('如何估算更新日期？'));
+        await tester.pumpAndSettle();
+        expect(find.text('如何估算更新日期？'), findsOneWidget);
+        expect(find.textContaining('中位数'), findsOneWidget);
+        await tester.tap(find.text('知道了'));
+        await tester.pumpAndSettle();
+
+        // Month switcher navigation works without overflow.
+        await tester.tap(find.byTooltip('下个月'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('今天'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'B15 SyncBackupPage renders cleanly with weekly intervals at ${size.width.toInt()}x${size.height.toInt()}',
+      (tester) async {
+        lib.setOption('interval.backup', '168');
+        lib.setOption('interval.dav', '168');
+        await pumpAtSize(
+          tester,
+          size,
+          EmbeddedSyncBackupPage(library: lib),
+        );
+        await tester.scrollUntilVisible(
+          find.textContaining('每周（168 小时）'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.textContaining('每周（168 小时）'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('B11 Recommendations distinguishes noAvailableSources, partialFailure, allFailed, and empty',
+      (tester) async {
+    final seed = <String, dynamic>{
+      'id': 1,
+      'source': 'src_seed',
+      'url': '/seed',
+      'title': 'Seed Manga',
+      'favorite': 1,
+    };
+
+    // 1) No available sources
+    final noSrcLib = _FakeRecLibrary(
+      Directory.systemTemp.createTempSync('rec_nosrc_'),
+      fakeSources: const [],
+      resultsBySource: const {},
+    );
+    addTearDown(() async {
+      await noSrcLib.host.close();
+      noSrcLib.dispose();
+    });
+    await pumpAtSize(
+      tester,
+      const Size(1280, 800),
+      EmbeddedRecommendationsPage(
+        key: const ValueKey('rec-nosrc'),
+        library: noSrcLib,
+        seedBook: seed,
+        onOpenBook: (_) async {},
+      ),
+    );
+    await tester.tap(find.text('跨源推荐'));
+    await tester.pumpAndSettle();
+    expect(find.text('无可用图源'), findsOneWidget);
+
+    // 2) Partial failure preserves succeeded results and shows retry button
+    final partialLib = _FakeRecLibrary(
+      Directory.systemTemp.createTempSync('rec_part_'),
+      fakeSources: const [
+        {'id': 's1', 'name': 'GoodSource', 'lang': 'zh'},
+        {'id': 's2', 'name': 'BadSource', 'lang': 'zh'},
+      ],
+      resultsBySource: const {
+        's1': (
+          items: [
+            {'title': 'Seed Manga Match', 'url': '/match1', 'cover': ''},
+          ],
+          error: null,
+        ),
+        's2': (items: [], error: 'HTTP 503'),
+      },
+    );
+    addTearDown(() async {
+      await partialLib.host.close();
+      partialLib.dispose();
+    });
+    await pumpAtSize(
+      tester,
+      const Size(800, 600),
+      EmbeddedRecommendationsPage(
+        key: const ValueKey('rec-partial'),
+        library: partialLib,
+        seedBook: seed,
+        onOpenBook: (_) async {},
+      ),
+    );
+    await tester.tap(find.text('跨源推荐'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('部分图源查询失败（1/2）'), findsOneWidget);
+    expect(find.text('重试失败图源'), findsOneWidget);
+    expect(find.text('Seed Manga Match'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 3) All failed shows error state & retry button
+    final allFailLib = _FakeRecLibrary(
+      Directory.systemTemp.createTempSync('rec_allfail_'),
+      fakeSources: const [
+        {'id': 's1', 'name': 'FailA', 'lang': 'zh'},
+      ],
+      resultsBySource: const {
+        's1': (items: [], error: 'timeout'),
+      },
+    );
+    addTearDown(() async {
+      await allFailLib.host.close();
+      allFailLib.dispose();
+    });
+    await pumpAtSize(
+      tester,
+      const Size(1280, 800),
+      EmbeddedRecommendationsPage(
+        key: const ValueKey('rec-allfail'),
+        library: allFailLib,
+        seedBook: seed,
+        onOpenBook: (_) async {},
+      ),
+    );
+    await tester.tap(find.text('跨源推荐'));
+    await tester.pumpAndSettle();
+    expect(find.text('全部图源查询失败'), findsOneWidget);
+    expect(find.text('重试全部'), findsOneWidget);
+  });
+
+  test('B14 checkAllRepoUpdates checks without downloading or installing plugins',
+      () async {
+    final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => srv.close(force: true));
+    var apkDownloads = 0;
+    srv.listen((req) async {
+      if (req.uri.path.endsWith('/index.min.json')) {
+        req.response.write(jsonEncode([
+          {
+            'name': 'Demo',
+            'pkg': 'eu.kanade.tachiyomi.extension.zh.demo',
+            'apk': 'demo.apk',
+            'lang': 'zh',
+            'code': 2,
+            'version': '1.2',
+            'sources': [
+              {'id': '123', 'name': 'Demo', 'lang': 'zh'}
+            ]
+          }
+        ]));
+      } else {
+        apkDownloads++;
+        req.response.statusCode = 404;
+      }
+      await req.response.close();
+    });
+
+    lib.addRepo('http://127.0.0.1:${srv.port}/index.min.json');
+    final check = await lib.checkAllRepoUpdates();
+    expect(check.checked, 1);
+    expect(check.errors, isEmpty);
+    expect(apkDownloads, 0);
+  }, skip: !Platform.isWindows);
+}
