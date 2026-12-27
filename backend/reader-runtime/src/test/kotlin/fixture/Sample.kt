@@ -7,6 +7,10 @@ import android.webkit.WebViewClient
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
+import org.chromium.support_lib_boundary.WebViewProviderFactoryBoundaryInterface
+import org.chromium.support_lib_boundary.util.BoundaryInterfaceReflectionUtil
+import org.chromium.support_lib_boundary.util.Features
+import org.chromium.support_lib_glue.SupportLibReflectionUtil
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
@@ -41,6 +45,15 @@ class Sample : HttpSource() {
         })
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         if (!chapter.url.endsWith("/fixture")) return listOf(Page(0, chapter.url, chapter.url))
+        // Mirror extension feature discovery before using the page-finished fallback.
+        val factory = BoundaryInterfaceReflectionUtil.castToSuppLibClass(
+            WebViewProviderFactoryBoundaryInterface::class.java,
+            SupportLibReflectionUtil.createWebViewProviderFactory(),
+        )
+        val features = checkNotNull(factory).supportedFeatures
+        check(Features.JS_INJECTION_IN_FRAME_AND_WORLD !in features)
+        check(Features.WEB_MESSAGE_LISTENER !in features)
+        check(Features.USER_AGENT_METADATA in features)
         val response = CompletableFuture<String>()
         Handler(Looper.getMainLooper()).post {
             val view = WebView(Injekt.get<Application>())

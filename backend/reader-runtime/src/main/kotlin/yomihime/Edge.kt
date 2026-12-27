@@ -11,6 +11,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebViewProvider
 import kotlinx.serialization.json.*
+import org.chromium.support_lib_glue.SupportLibWebViewChromiumFactory
 import xyz.nulldev.androidcompat.webkit.KcefWebSettings
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
@@ -95,6 +96,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         }
         check(ready.await(4, TimeUnit.SECONDS)) { "Android Looper failed" }
         val handler = Handler(Looper.getMainLooper())
+        SupportLibWebViewChromiumFactory.setUseWebView2(true)
         WebView.setProviderFactory { view ->
             val id = sequence.incrementAndGet()
             val settings = KcefWebSettings()

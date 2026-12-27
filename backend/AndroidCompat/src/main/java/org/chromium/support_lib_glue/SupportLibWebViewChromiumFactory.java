@@ -31,6 +31,12 @@ import java.util.function.Consumer;
 public class SupportLibWebViewChromiumFactory implements WebViewProviderFactoryBoundaryInterface {
     // SupportLibWebkitToCompatConverterAdapter
     private final InvocationHandler mCompatConverterAdapter;
+    private static volatile boolean useWebView2;
+
+    public static void setUseWebView2(boolean enabled) {
+        useWebView2 = enabled;
+    }
+
     private static final String[] sWebViewSupportedFeatures =
             new String[] {
                 Features.USER_AGENT_METADATA,
@@ -83,7 +89,10 @@ public class SupportLibWebViewChromiumFactory implements WebViewProviderFactoryB
 
     @Override
     public String[] getSupportedFeatures() {
-        return sWebViewSupportedFeatures;
+        // WebView2 shares KcefWebSettings, but cannot use the KCEF-only
+        // SupportLibWebViewChromium view adapter or its isolated worlds.
+        if (useWebView2) return new String[] {Features.USER_AGENT_METADATA};
+        return sWebViewSupportedFeatures.clone();
     }
 
     @Override
