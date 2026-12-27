@@ -397,10 +397,12 @@ void main() {
 
     expect(find.text('今天'), findsOneWidget);
     expect(find.text('昨天'), findsOneWidget);
-    expect(find.text('更新日历'), findsOneWidget);
-    expect(find.text('更新错误'), findsOneWidget);
+    expect(find.byTooltip('更新日历'), findsOneWidget);
+    expect(find.byTooltip('更新错误'), findsOneWidget);
     expect(find.text('1'), findsWidgets);
 
+    await tester.tap(find.byTooltip('筛选更新'));
+    await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(ChoiceChip, '已下载'));
     await tester.pumpAndSettle();
     expect(find.text('第 1 话'), findsOneWidget);
@@ -410,7 +412,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('第 1 话'), findsOneWidget);
 
-    await tester.tap(find.text('批量标为已读'));
+    await tester.tap(find.textContaining('全部标记已读'));
     await tester.pumpAndSettle();
     expect(find.text('第 1 话'), findsNothing);
   });
@@ -608,7 +610,9 @@ void main() {
     final picked = <int>[];
     await tester.pumpWidget(wrapBookshelf(0, onSelectTab: picked.add));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('快捷切换 (Ctrl+K)'));
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('快捷切换 (Ctrl+K)'));
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
@@ -702,22 +706,26 @@ void main() {
     for (final (link, title) in const [
       ('下载队列', '搜索漫画或章节'),
       ('已下载漫画', '漫画操作'),
-      ('阅读统计', '阅读活跃度与连续打卡'),
+      ('下载与更新设置', '自定义全局 User-Agent'),
+      ('统计', '阅读活跃度与连续打卡'),
+      ('库更新错误', '清除记录'),
       ('更新日历', '预计更新'),
-      ('更新错误', '清除记录'),
-      ('下载与更新设置', '自定义全局 User-Agent')
     ]) {
-      await tester.ensureVisible(find.text(link).first);
+      await tester.scrollUntilVisible(
+        find.text(link).first,
+        150,
+        scrollable: find.byType(Scrollable).last,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text(link).first);
       await pumpRealIo(tester);
       await tester.pumpAndSettle();
-      if (link == '已下载漫画' || link == '更新错误') {
+      if (link == '已下载漫画' || link == '库更新错误') {
         expect(find.byTooltip(title), findsOneWidget);
       } else {
         expect(find.text(title), findsWidgets);
       }
-      if (link == '更新错误') {
+      if (link == '库更新错误') {
         await tester.tap(find.byTooltip(title));
         await tester.pumpAndSettle();
         expect(lib.updateErrors, isEmpty);

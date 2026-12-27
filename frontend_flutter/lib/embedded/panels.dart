@@ -71,11 +71,7 @@ String _syncFieldLabel(String field) => switch (field) {
 
 class _Panel extends StatefulWidget {
   const _Panel(this.title, this.library, this.content,
-      {this.page = false,
-      this.tabs = const [],
-      this.anchor,
-      this.inline = false});
-  final bool inline;
+      {this.page = false, this.tabs = const [], this.anchor});
   final GlobalKey? anchor;
   final bool page;
   final List<String> tabs;
@@ -116,11 +112,9 @@ class _PanelState extends State<_Panel> {
 
   @override
   Widget build(BuildContext context) {
-    final body = Column(
-        mainAxisSize: widget.inline ? MainAxisSize.min : MainAxisSize.max,
-        children: [
-          if (!widget.page && !widget.inline)
-            ListTile(
+    final body = Column(children: [
+      if (!widget.page)
+        ListTile(
                 title: Text(widget.title,
                     style: Theme.of(context).textTheme.titleLarge),
                 trailing: IconButton(
@@ -139,24 +133,16 @@ class _PanelState extends State<_Panel> {
                 title:
                     Text(message, maxLines: 3, overflow: TextOverflow.ellipsis),
                 leading: const Icon(Icons.info_outline)),
-          if (widget.inline)
-            AbsorbPointer(
-                absorbing: working,
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: widget.content(this)))
-          else
-            Expanded(
-                child: AbsorbPointer(
-                    absorbing: working,
-                    child: ListenableBuilder(
-                        listenable: widget.library,
-                        builder: (_, __) => ListView(
-                            key: ValueKey(tab),
-                            padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
-                            children: widget.content(this)))))
+          Expanded(
+              child: AbsorbPointer(
+                  absorbing: working,
+                  child: ListenableBuilder(
+                      listenable: widget.library,
+                      builder: (_, __) => ListView(
+                          key: ValueKey(tab),
+                          padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
+                          children: widget.content(this)))))
         ]);
-    if (widget.inline) return body;
     final anchor = widget.anchor?.currentContext?.findRenderObject();
     if (anchor is RenderBox && anchor.hasSize) {
       final corner = anchor.localToGlobal(anchor.size.bottomRight(Offset.zero));

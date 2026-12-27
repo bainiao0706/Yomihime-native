@@ -79,6 +79,8 @@ void main() {
     expect(find.text('第 3 话'), findsOneWidget);
     expect(find.text('第 4 / 20 页'), findsOneWidget);
 
+    await tester.tap(find.byTooltip('搜索书架'));
+    await tester.pump();
     await tester.enterText(find.byType(TextField), 'Alpha');
     await tester.pump();
 
@@ -98,19 +100,20 @@ void main() {
     await tester.pumpWidget(wrap(Bookshelf(tab: 0, library: lib)));
     await tester.pump();
 
-    final toggle = find.byTooltip('切换书架密度');
-    expect(toggle, findsOneWidget);
+    Future<void> cycleDensity() async {
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('切换书架密度'));
+      await tester.pumpAndSettle();
+    }
 
-    await tester.tap(toggle);
-    await tester.pump();
+    await cycleDensity();
     expect(lib.option('ui.density'), 'comfortable');
 
-    await tester.tap(toggle);
-    await tester.pump();
+    await cycleDensity();
     expect(lib.option('ui.density'), 'compact');
 
-    await tester.tap(toggle);
-    await tester.pump();
+    await cycleDensity();
     expect(lib.option('ui.density'), 'standard');
   });
 
@@ -127,10 +130,9 @@ void main() {
     await tester.pumpWidget(wrap(Bookshelf(tab: 0, library: lib)));
     await tester.pump();
 
-    final btn = find.byTooltip('快捷切换 (Ctrl+K)');
-    expect(btn, findsOneWidget);
-
-    await tester.tap(btn);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('快捷切换 (Ctrl+K)'));
     await tester.pumpAndSettle();
 
     expect(find.text('搜索页面、操作、漫画或图源…'), findsOneWidget);

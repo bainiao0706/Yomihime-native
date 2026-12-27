@@ -139,7 +139,6 @@ class Bookshelf extends StatefulWidget {
 
 class _Shelf extends State<Bookshelf> {
   final _filterAnchor = GlobalKey();
-  late final _Content _inlineRepository = _repositoryContent();
   Library get lib => widget.library ?? _library;
   final query = TextEditingController();
   final prefs = SuwayomiService.instance;
@@ -170,6 +169,7 @@ class _Shelf extends State<Bookshelf> {
   int _updatesLimit = _recentPageSize;
   int _historyLimit = _recentPageSize;
 
+  bool _updatesFilterOpen = false;
   final _updatesFilter = <String>{};
   bool _updatingLibrary = false;
   bool _cancelLibraryUpdate = false;
@@ -177,10 +177,17 @@ class _Shelf extends State<Bookshelf> {
   int _updateTotal = 0;
   final _historyQuery = TextEditingController();
   final _browseSearchController = TextEditingController();
+  final _repoUrlCtrl = TextEditingController();
+  final _extSearchCtrl = TextEditingController();
+  String _extLang = '全部语言';
+  String _extFilter = 'all'; // all | installed | update | available
+  String _importMode = 'apk'; // apk | jar
+  List<JsonMap> _repoCatalogEntries = const [];
+  String? _extNotice;
   final _historyFilter = <String>{};
   bool _selectHistory = false;
   final _historyIds = <int>{};
-  bool _shelfSearchOpen = true;
+  bool _shelfSearchOpen = false;
   bool _historySearchOpen = true;
   bool _hideContinueStrip = false;
   late final VoidCallback _bridgeDownloadSettings;
@@ -429,6 +436,8 @@ class _Shelf extends State<Bookshelf> {
     _shelfScroll.dispose();
     _historyQuery.dispose();
     _browseSearchController.dispose();
+    _repoUrlCtrl.dispose();
+    _extSearchCtrl.dispose();
     query.dispose();
     super.dispose();
   }
@@ -1243,11 +1252,11 @@ class _Shelf extends State<Bookshelf> {
             onPressed: _toggleHidden,
             icon: Icon(lib.hiddenCategoriesUnlocked
                 ? Icons.lock_open_outlined
-                : Icons.lock_outline)),
+                : Icons.visibility_off_outlined)),
       IconButton(
           tooltip: '批量管理',
           onPressed: () => setState(() => _selectMode = true),
-          icon: const Icon(Icons.checklist)),
+          icon: const Icon(Icons.check_box_outlined)),
       IconButton(
           tooltip: '重复漫画检测',
           onPressed: duplicatesPanel,
@@ -1948,62 +1957,85 @@ class _Shelf extends State<Bookshelf> {
               TextButton(
                   onPressed: lib.clearUpdateErrors, child: const Text('全部清除')),
             ])),
-      SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(children: [
-            for (final f in const ['全部', '未读', '已开始', '已下载', '已加书签', '排除屏蔽组'])
-              ChoiceChip(
-                  label: Text(f),
-                  visualDensity: VisualDensity.compact,
-                  selected: f == '全部'
-                      ? _updatesFilter.isEmpty
-                      : _updatesFilter.contains(f),
-                  onSelected: (_) => setState(() {
-                        if (f == '全部') {
-                          _updatesFilter.clear();
-                        } else if (!_updatesFilter.add(f)) {
-                          _updatesFilter.remove(f);
+      Padding(
+        padding: const EdgeInsets.only(top: 6, bottom: 8),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton.icon(
+              icon: const Icon(Icons.done_all, size: 16),
+              label: Text(
+                '全部标记已读 (${filtered.where((c) => c['finished'] != 1).length})',
+              ),
+              onPressed: filtered.isEmpty
+                  ? null
+                  : () {
+                      final ids = filtered
+                          .where((c) => c['finished'] != 1)
+                          .map((c) => c['id'] as int)
+                          .toList();
+                      if (ids.isEmpty) {
+                        notice('当前列表没有未读章节');
+                        return;
+                      }
+                      lib.markChaptersRead(ids, true);
+                      notice('已标记 ${ids.length} 话为已读');
+                    },
+            ),
+            FilledButton.tonalIcon(
+              icon: const Icon(Icons.download, size: 16),
+              label: Text(
+                '下载未下载 (${filtered.where((c) => c['offline'] == null && lib.book(c['book'] as int)['source'] != 'local').length})',
+              ),
+              onPressed: filtered.isEmpty
+                  ? null
+                  : () {
+                      var queued = 0;
+                      for (final ch in filtered) {
+                        if (ch['finished'] == 1 || ch['offline'] != null) {
+                          continue;
                         }
-                        _updatesLimit = _recentPageSize;
-                      })),
-            TextButton.icon(
-                icon: const Icon(Icons.done_all, size: 18),
-                label: const Text('批量标为已读'),
-                onPressed: filtered.isEmpty
-                    ? null
-                    : () {
-                        final ids = filtered
-                            .where((c) => c['finished'] != 1)
-                            .map((c) => c['id'] as int)
-                            .toList();
-                        if (ids.isEmpty) {
-                          notice('当前列表没有未读章节');
-                          return;
-                        }
-                        lib.markChaptersRead(ids, true);
-                        notice('已标记 ${ids.length} 话为已读');
-                      }),
-            TextButton.icon(
-                icon: const Icon(Icons.download_outlined, size: 18),
-                label: const Text('下载未读'),
-                onPressed: filtered.isEmpty
-                    ? null
-                    : () {
-                        var queued = 0;
-                        for (final ch in filtered) {
-                          if (ch['finished'] == 1 || ch['offline'] != null) {
-                            continue;
-                          }
-                          final b = lib.book(ch['book'] as int);
-                          if (b['source'] == 'local') continue;
-                          lib.enqueueDownload(b, ch);
-                          queued++;
-                        }
-                        notice(
-                            queued > 0 ? '已加入下载队列 $queued 话' : '没有可下载的在线未读章节');
-                      }),
-          ])),
-      const SizedBox(height: 6),
+                        final b = lib.book(ch['book'] as int);
+                        if (b['source'] == 'local') continue;
+                        lib.enqueueDownload(b, ch);
+                        queued++;
+                      }
+                      notice(queued > 0
+                          ? '已加入下载队列 $queued 话'
+                          : '没有可下载的在线未读章节');
+                    },
+            ),
+          ],
+        ),
+      ),
+      if (_updatesFilterOpen || _updatesFilter.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final f in const ['全部', '未读', '已开始', '已下载', '已加书签', '排除屏蔽组'])
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                      label: Text(f),
+                      visualDensity: VisualDensity.compact,
+                      selected: f == '全部'
+                          ? _updatesFilter.isEmpty
+                          : _updatesFilter.contains(f),
+                      onSelected: (_) => setState(() {
+                            if (f == '全部') {
+                              _updatesFilter.clear();
+                            } else if (!_updatesFilter.add(f)) {
+                              _updatesFilter.remove(f);
+                            }
+                            _updatesLimit = _recentPageSize;
+                          })),
+                ),
+            ]),
+          ),
+        ),
       Expanded(
           child: filtered.isEmpty
               ? Column(
@@ -2071,11 +2103,24 @@ class _Shelf extends State<Bookshelf> {
                               IconButton(
                                   tooltip: finished ? '标为未读' : '标为已读',
                                   icon: Icon(
-                                      finished ? Icons.done_all : Icons.check),
+                                    finished
+                                        ? Icons.check_circle
+                                        : Icons.radio_button_unchecked,
+                                    color: finished
+                                        ? Theme.of(ctx).colorScheme.primary
+                                        : null,
+                                  ),
                                   onPressed: () =>
                                       lib.markChaptersRead([id], !finished)),
                               if (offline)
-                                const Icon(Icons.offline_pin_outlined)
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 10),
+                                  child: Icon(
+                                    Icons.check,
+                                    color: Color(0xFF4CAF50),
+                                    size: 20,
+                                  ),
+                                )
                               else if (b['source'] != 'local')
                                 IconButton(
                                     tooltip: '下载章节',
@@ -2361,89 +2406,7 @@ class _Shelf extends State<Bookshelf> {
             if (pinsFirst) sourceList(true),
             sourceList(false),
             if (!hidePins && !pinsFirst) sourceList(true),
-            ListView(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                children: [
-                  Wrap(spacing: 8, runSpacing: 8, children: [
-                    OutlinedButton.icon(
-                        onPressed: busy
-                            ? null
-                            : () => install(extensions: const ['apk']),
-                        icon: const Icon(Icons.android_outlined),
-                        label: const Text('导入 APK')),
-                    OutlinedButton.icon(
-                        onPressed: busy
-                            ? null
-                            : () => install(extensions: const ['jar']),
-                        icon: const Icon(Icons.archive_outlined),
-                        label: const Text('导入 JAR')),
-                    OutlinedButton.icon(
-                        onPressed: busy ? null : install,
-                        icon: const Icon(Icons.extension_outlined),
-                        label: const Text('安装 APK / JAR')),
-                    OutlinedButton.icon(
-                        onPressed: busy ? null : repositories,
-                        icon: const Icon(Icons.storefront_outlined),
-                        label: const Text('图源仓库')),
-                    OutlinedButton.icon(
-                        onPressed: busy ? null : () => cookieManagerPanel(),
-                        icon: const Icon(Icons.cookie_outlined),
-                        label: const Text('Cookie 管理')),
-                    OutlinedButton.icon(
-                        onPressed: busy ? null : searchSourcesConfig,
-                        icon: const Icon(Icons.checklist_rtl),
-                        label: const Text('聚合搜索顺序')),
-                  ]),
-                  const SizedBox(height: 16),
-                  Row(children: [
-                    const Expanded(child: Text('已安装插件')),
-                    TextButton.icon(
-                        onPressed: busy
-                            ? null
-                            : () => run(() async {
-                                  final count =
-                                      await lib.cleanupUnusedPluginJars();
-                                  notice(count > 0
-                                      ? '已清理 $count 个残留插件文件'
-                                      : '没有残留插件文件');
-                                }),
-                        icon: const Icon(Icons.cleaning_services_outlined,
-                            size: 18),
-                        label: const Text('清理残留插件')),
-                  ]),
-                  for (final plugin in lib.plugins)
-                    ListTile(
-                        title: Text(plugin['label']),
-                        trailing:
-                            Row(mainAxisSize: MainAxisSize.min, children: [
-                          IconButton(
-                              tooltip: '导出插件 JAR',
-                              icon: const Icon(Icons.file_upload_outlined),
-                              onPressed: busy
-                                  ? null
-                                  : () => run(() async {
-                                        final file = await lib.exportPluginJar(
-                                          plugin['jar'] as String,
-                                          p.join(lib.home.path, 'exports'),
-                                          label: plugin['label'] as String?,
-                                        );
-                                        notice('已导出到 ${file.path}');
-                                      })),
-                          IconButton(
-                              tooltip: '停用插件',
-                              icon: const Icon(Icons.remove_circle_outline),
-                              onPressed: () => run(() async {
-                                    if (await confirm(
-                                        '停用此插件？', '保留书架、文件和进度，停用后在线章节不可用。')) {
-                                      await lib.uninstall(plugin['jar']);
-                                    }
-                                  })),
-                        ])),
-                  if (lib.plugins.isEmpty)
-                    const ListTile(title: Text('还没有图源。选择受信任的本地图源文件进行安装。')),
-                  const Divider(),
-                  _Panel('图源仓库', lib, _inlineRepository, inline: true),
-                ]),
+            _pluginsTabView(),
             _migrationList(),
           ])),
         ]));
@@ -2498,7 +2461,502 @@ class _Shelf extends State<Bookshelf> {
 
   void _openSettings() => Navigator.of(context).push(SettingsPage.route());
 
+  Widget _buildImportSplitButton() {
+    final cs = Theme.of(context).colorScheme;
+    final isApk = _importMode == 'apk';
+    final disabled = busy;
+    return Material(
+      color: disabled ? cs.surfaceContainerHighest : cs.primary,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: disabled
+                ? null
+                : () => install(extensions: isApk ? const ['apk'] : const ['jar']),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    isApk ? Icons.android : Icons.file_open_outlined,
+                    size: 17,
+                    color: disabled ? cs.outline : cs.onPrimary,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    isApk ? '导入 APK' : '导入 .jar',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: disabled ? cs.outline : cs.onPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Container(
+            width: 1,
+            height: 22,
+            color:
+                (disabled ? cs.outline : cs.onPrimary).withValues(alpha: 0.3),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '切换导入格式',
+            enabled: !disabled,
+            padding: EdgeInsets.zero,
+            onSelected: (mode) => setState(() => _importMode = mode),
+            itemBuilder: (_) => [
+              CheckedPopupMenuItem<String>(
+                value: 'apk',
+                checked: isApk,
+                child: const Text('导入 APK'),
+              ),
+              CheckedPopupMenuItem<String>(
+                value: 'jar',
+                checked: !isApk,
+                child: const Text('导入通用 .jar'),
+              ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
+              child: Icon(
+                Icons.arrow_drop_down,
+                size: 18,
+                color: disabled ? cs.outline : cs.onPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _refreshAllRepoCatalogs({bool showFeedback = true}) =>
+      run(() async {
+        final merged = <JsonMap>[];
+        final errors = <String>[];
+        for (final repo in lib.repos) {
+          final url = repo['url'] as String;
+          try {
+            merged.addAll(await lib.catalog(url));
+          } catch (e) {
+            errors.add('$e');
+          }
+        }
+        if (!mounted) return;
+        setState(() {
+          _repoCatalogEntries = merged;
+          final upgradable = merged.where(lib.upgrade).length;
+          _extNotice = errors.isNotEmpty
+              ? '检查完成，${errors.length} 个仓库失败：${errors.first}'
+              : upgradable > 0
+                  ? '检测到 $upgradable 个插件有可用更新'
+                  : '所有已安装插件均为最新版本';
+        });
+        if (showFeedback && _extNotice != null) notice(_extNotice!);
+      });
+
+  Widget _pluginsTabView() {
+    final cs = Theme.of(context).colorScheme;
+    final installedByPkg = <String, JsonMap>{};
+    for (final plugin in lib.plugins) {
+      final pkg = (plugin['pkg'] ?? plugin['jar'] ?? '').toString();
+      if (pkg.isNotEmpty) installedByPkg[pkg] = plugin;
+    }
+
+    // Build unified extension list combining installed plugins and repo entries.
+    final unified = <JsonMap>[];
+    final seenPkgs = <String>{};
+    for (final plugin in lib.plugins) {
+      final pkg = (plugin['pkg'] ?? plugin['jar'] ?? '').toString();
+      seenPkgs.add(pkg);
+      JsonMap? repoMatch;
+      for (final entry in _repoCatalogEntries) {
+        if ((entry['pkg'] ?? '').toString() == pkg) {
+          repoMatch = entry;
+          break;
+        }
+      }
+      unified.add({
+        ...?repoMatch,
+        ...plugin,
+        '_installed': true,
+        '_upgrade': repoMatch != null && lib.upgrade(repoMatch),
+        '_repoEntry': repoMatch,
+        '_localPlugin': plugin,
+      });
+    }
+    for (final entry in _repoCatalogEntries) {
+      final pkg = (entry['pkg'] ?? '').toString();
+      if (seenPkgs.contains(pkg)) continue;
+      if (!lib.showNsfw && _SourceControls._isNsfwEntry(entry)) continue;
+      seenPkgs.add(pkg);
+      unified.add({
+        ...entry,
+        '_installed': lib.package(entry) != null,
+        '_upgrade': lib.upgrade(entry),
+        '_repoEntry': entry,
+      });
+    }
+
+    final langSet = <String>{};
+    for (final item in unified) {
+      langSet.addAll(_SourceControls._entryLanguages(item));
+    }
+    final languages = ['全部语言', ...(langSet.toList()..sort())];
+    if (!languages.contains(_extLang)) _extLang = '全部语言';
+
+    final allCount = unified.length;
+    final installedCount = unified.where((e) => e['_installed'] == true).length;
+    final updatableItems = unified.where((e) => e['_upgrade'] == true).toList();
+    final updatableCount = updatableItems.length;
+    final availCount = allCount - installedCount;
+
+    final lowerTerm = _extSearchCtrl.text.trim().toLowerCase();
+    final filtered = unified.where((item) {
+      if (_extLang != '全部语言' &&
+          !_SourceControls._entryLanguages(item).contains(_extLang)) {
+        return false;
+      }
+      final inst = item['_installed'] == true;
+      final upg = item['_upgrade'] == true;
+      final matchFilter = switch (_extFilter) {
+        'installed' => inst,
+        'update' => upg,
+        'available' => !inst,
+        _ => true,
+      };
+      if (!matchFilter) return false;
+      if (lowerTerm.isEmpty) return true;
+      final name = (item['name'] ?? item['label'] ?? '').toString();
+      final pkg = (item['pkg'] ?? item['jar'] ?? '').toString();
+      final lang = (item['lang'] ?? '').toString();
+      return '$name $pkg $lang'.toLowerCase().contains(lowerTerm);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 12, 4, 8),
+          child: LayoutBuilder(builder: (ctx, c) {
+            final narrow = c.maxWidth < 820;
+            final urlField = TextField(
+              controller: _repoUrlCtrl,
+              decoration: const InputDecoration(
+                isDense: true,
+                labelText: '插件仓库地址',
+                hintText: 'https://example.com/extensions/index.min.json',
+                border: OutlineInputBorder(),
+              ),
+            );
+            final actions = <Widget>[
+              FilledButton.icon(
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('添加'),
+                onPressed: busy
+                    ? null
+                    : () => run(() async {
+                          final raw = _repoUrlCtrl.text.trim();
+                          if (raw.isEmpty) {
+                            notice('请输入插件仓库地址');
+                            return;
+                          }
+                          final added = lib.addRepo(raw);
+                          _repoUrlCtrl.clear();
+                          await _refreshAllRepoCatalogs(showFeedback: false);
+                          if (mounted) notice('已添加仓库：$added');
+                        }),
+              ),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.update, size: 18),
+                label: const Text('检测插件更新'),
+                onPressed: busy ? null : () => _refreshAllRepoCatalogs(),
+              ),
+              _buildImportSplitButton(),
+            ];
+            if (narrow) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  urlField,
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 8, runSpacing: 8, children: actions),
+                ],
+              );
+            }
+            return Row(children: [
+              Expanded(child: urlField),
+              const SizedBox(width: 8),
+              actions[0],
+              const SizedBox(width: 8),
+              actions[1],
+              const SizedBox(width: 8),
+              actions[2],
+            ]);
+          }),
+        ),
+        if (_extNotice != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(children: [
+                Expanded(
+                  child: Text(
+                    _extNotice!,
+                    style: TextStyle(fontSize: 12, color: cs.primary),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 16),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _extNotice = null),
+                ),
+              ]),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                controller: _extSearchCtrl,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: '搜索扩展名 / 包名 / 语言...',
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  suffixIcon: _extSearchCtrl.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '清除搜索',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () =>
+                              setState(() => _extSearchCtrl.clear()),
+                        ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            PopupMenuButton<String>(
+              tooltip: '语言筛选',
+              onSelected: (v) => setState(() => _extLang = v),
+              itemBuilder: (_) => [
+                for (final lang in languages)
+                  CheckedPopupMenuItem<String>(
+                    value: lang,
+                    checked: _extLang == lang,
+                    child: Text(lang),
+                  ),
+              ],
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text(_extLang, style: const TextStyle(fontSize: 13)),
+                  const Icon(Icons.arrow_drop_down, size: 18),
+                ]),
+              ),
+            ),
+            const SizedBox(width: 6),
+            FilledButton.tonalIcon(
+              icon: const Icon(Icons.system_update_alt, size: 16),
+              label: Text('全部更新 ($updatableCount)'),
+              onPressed: (busy || updatableCount == 0)
+                  ? null
+                  : () => run(() async {
+                        if (!await confirm('更新全部插件？',
+                            '将从已添加仓库下载并安装 $updatableCount 个更新。插件以当前 Windows 用户权限运行，请确认来源可信。')) {
+                          return;
+                        }
+                        final res = await lib.updateAllRepos();
+                        await _refreshAllRepoCatalogs(showFeedback: false);
+                        if (mounted) {
+                          notice(res.errors.isEmpty
+                              ? '已检查 ${res.checked} 个仓库，更新 ${res.updated} 个插件'
+                              : '已更新 ${res.updated} 个，失败 ${res.errors.length} 个：${res.errors.first}');
+                        }
+                      }),
+            ),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final (key, label) in [
+                ('all', '全部 ($allCount)'),
+                ('installed', '已安装 ($installedCount)'),
+                ('update', '有更新 ($updatableCount)'),
+                ('available', '未安装 ($availCount)'),
+              ])
+                ChoiceChip(
+                  label: Text(label),
+                  selected: _extFilter == key,
+                  onSelected: (_) => setState(() => _extFilter = key),
+                ),
+              for (final r in lib.repos)
+                InputChip(
+                  avatar: const Icon(Icons.cloud_outlined, size: 15),
+                  label: Text(
+                    Uri.tryParse(r['url'].toString())?.host ??
+                        r['url'].toString(),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onPressed: repositories,
+                  onDeleted: () {
+                    lib.removeRepo(r['url'].toString());
+                    setState(() {});
+                  },
+                ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: filtered.isEmpty
+              ? empty(
+                  Icons.extension_outlined,
+                  unified.isEmpty ? '还没有插件' : '没有匹配的插件',
+                  unified.isEmpty
+                      ? '可添加插件仓库或点击「导入 APK / .jar」安装受信任的本地插件。'
+                      : '尝试调整搜索词、语言或筛选条件。',
+                )
+              : ListView.separated(
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (ctx, i) {
+                    final item = filtered[i];
+                    final installed = item['_installed'] == true;
+                    final hasUpgrade = item['_upgrade'] == true;
+                    final localPlugin = item['_localPlugin'] as JsonMap?;
+                    final repoEntry = item['_repoEntry'] as JsonMap?;
+                    final name =
+                        (item['name'] ?? item['label'] ?? '未知插件').toString();
+                    final lang = (item['lang'] ?? '').toString().toUpperCase();
+                    final ver = (item['version'] ?? '').toString();
+                    final isNsfw = _SourceControls._isNsfwEntry(item);
+                    return ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                      leading: _entryAvatar(item),
+                      title: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Wrap(spacing: 6, runSpacing: 4, children: [
+                          if (lang.isNotEmpty)
+                            classicMetaPill(ctx, lang),
+                          if (ver.isNotEmpty)
+                            classicMetaPill(ctx, 'v$ver'),
+                          if (isNsfw)
+                            classicMetaPill(ctx, '18+',
+                                bg: cs.errorContainer.withValues(alpha: 0.65),
+                                fg: cs.onErrorContainer),
+                          if (installed)
+                            classicMetaPill(ctx, '已安装',
+                                bg: cs.primaryContainer.withValues(alpha: 0.65),
+                                fg: cs.onPrimaryContainer),
+                          if (hasUpgrade)
+                            classicMetaPill(ctx, '有更新',
+                                bg: cs.tertiaryContainer.withValues(alpha: 0.7),
+                                fg: cs.onTertiaryContainer),
+                        ]),
+                      ),
+                      trailing: Wrap(spacing: 8, children: [
+                        if (hasUpgrade && repoEntry != null)
+                          FilledButton(
+                            onPressed: busy
+                                ? null
+                                : () => run(() async {
+                                      if (!await confirm('更新 $name？',
+                                          '${repoEntry['pkg']}\n${repoEntry['url']}\n\n请确认来源可信。')) {
+                                        return;
+                                      }
+                                      await lib.installEntry(repoEntry);
+                                      await _refreshAllRepoCatalogs(
+                                          showFeedback: false);
+                                      if (mounted) notice('已更新 $name');
+                                    }),
+                            child: const Text('更新'),
+                          )
+                        else if (installed && localPlugin != null) ...[
+                          OutlinedButton(
+                            onPressed: busy
+                                ? null
+                                : () => run(() async {
+                                      final file = await lib.exportPluginJar(
+                                        localPlugin['jar'] as String,
+                                        p.join(lib.home.path, 'exports'),
+                                        label: localPlugin['label'] as String?,
+                                      );
+                                      notice('已导出到 ${file.path}');
+                                    }),
+                            child: const Text('导出 .jar'),
+                          ),
+                          OutlinedButton(
+                            onPressed: busy
+                                ? null
+                                : () => run(() async {
+                                      if (await confirm('卸载此插件？',
+                                          '保留书架、文件和进度，卸载后在线章节不可用。')) {
+                                        await lib
+                                            .uninstall(localPlugin['jar']);
+                                      }
+                                    }),
+                            child: const Text('卸载'),
+                          ),
+                        ] else if (repoEntry != null)
+                          FilledButton(
+                            onPressed: busy
+                                ? null
+                                : () => run(() async {
+                                      if (!await confirm('安装 $name？',
+                                          '${repoEntry['pkg']}\n${repoEntry['url']}\n\n请确认来源可信，插件将以当前 Windows 用户权限运行。')) {
+                                        return;
+                                      }
+                                      await lib.installEntry(repoEntry);
+                                      await _refreshAllRepoCatalogs(
+                                          showFeedback: false);
+                                      if (mounted) notice('已安装 $name');
+                                    }),
+                            child: const Text('安装'),
+                          ),
+                      ]),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
   Widget _morePage() {
+    final downloadedStats = lib.rows(
+        'SELECT count(DISTINCT book) books, count(*) chapters FROM chapters WHERE offline IS NOT NULL AND book IN (${lib.visibleBookIdsSql})').single;
+    final downloadedBooksCount = downloadedStats['books'] as int;
+    final downloadedChapters = downloadedStats['chapters'] as int;
+    final catCount = lib.categories.length;
+    final errCount = lib.updateErrors.length;
     Widget group(String title, List<Widget> children) => Padding(
         padding: const EdgeInsets.only(bottom: 18),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2512,8 +2970,12 @@ class _Shelf extends State<Bookshelf> {
     Widget link(IconData icon, String title, VoidCallback tap,
             {String? subtitle}) =>
         ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
             leading: classicIconBadge(context, icon),
-            title: Text(title),
+            title: Text(title,
+                style:
+                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5)),
             subtitle: subtitle == null ? null : Text(subtitle),
             trailing: const Icon(Icons.chevron_right),
             onTap: tap);
@@ -2522,49 +2984,70 @@ class _Shelf extends State<Bookshelf> {
         child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
             child: ListView(
-                padding: const EdgeInsets.symmetric(vertical: 12),
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
                 children: [
                   group('隐私与离线', [
                     SwitchListTile(
-                        secondary: classicIconBadge(
-                            context, Icons.visibility_off_outlined),
-                        title: const Text('无痕模式'),
-                        subtitle: const Text('新打开的漫画不写入阅读进度或历史'),
-                        value: prefs.incognitoMode,
-                        onChanged: prefs.setIncognitoMode),
-                    SwitchListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 4),
                         secondary: classicIconBadge(
                             context, Icons.offline_pin_outlined),
-                        title: const Text('仅限已下载内容'),
+                        title: const Text('仅限已下载内容',
+                            style: TextStyle(
+                                fontWeight: FontWeight.w600, fontSize: 14.5)),
+                        subtitle: const Text('开启后仅在书架显示已下载章节的作品'),
                         value: lib.downloadedOnly,
                         onChanged: lib.setDownloadedOnly),
+                    SwitchListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 4),
+                        secondary: classicIconBadge(
+                            context, Icons.visibility_off_outlined),
+                        title: const Text('无痕模式',
+                            style: TextStyle(
+                                fontWeight: FontWeight.w600, fontSize: 14.5)),
+                        subtitle: const Text('开启后暂停向后端记录阅读历史与进度'),
+                        value: prefs.incognitoMode,
+                        onChanged: prefs.setIncognitoMode),
                   ]),
                   group('下载管理', [
                     link(Icons.downloading_outlined, '下载队列',
                         _openDownloadQueuePage,
-                        subtitle:
-                            '${lib.downloadQueue.length} 项任务${lib.downloadsPaused ? ' · 已暂停' : ''}'),
+                        subtitle: lib.downloadQueue.isEmpty
+                            ? '当前队列为空'
+                            : '${lib.downloadsPaused ? '已暂停' : '下载中'} · 共 ${lib.downloadQueue.length} 项任务'),
                     link(Icons.download_done, '已下载漫画',
-                        _openDownloadedMangasPage),
+                        _openDownloadedMangasPage,
+                        subtitle:
+                            '$downloadedBooksCount 部作品 · $downloadedChapters 话'),
                     link(Icons.tune, '下载与更新设置', _bridgeDownloadSettings),
                   ]),
                   group('书架工具', [
-                    link(Icons.label_outline, '管理分类', () => categories()),
-                    link(Icons.insights, '阅读统计', _openStatsPage),
+                    link(Icons.label_outline, '分类', () => categories(),
+                        subtitle: '管理 $catCount 个书架分类'),
+                    link(Icons.insights, '统计', _openStatsPage,
+                        subtitle: '藏书概览、阅读进度、分类与出版状态分布'),
+                    link(Icons.error_outline, '库更新错误', _openUpdateErrorsPage,
+                        subtitle: errCount == 0
+                            ? '暂无更新失败记录'
+                            : '$errCount 条更新失败记录'),
                     link(Icons.calendar_month_outlined, '更新日历',
                         _openUpdateCalendarPage),
                     link(Icons.auto_awesome_outlined, '相关推荐',
                         () => _openRecommendationsPage()),
                     link(Icons.copy_all_outlined, '重复漫画检测', duplicatesPanel),
-                    link(Icons.error_outline, '更新错误', _openUpdateErrorsPage),
                   ]),
                   group('备份与同步', [
                     link(
                         Icons.cloud_sync_outlined, '备份与同步', _openSyncBackupPage,
                         subtitle: 'WebDAV、KOReader、追踪器与定时任务'),
                     ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 4),
                       leading: classicIconBadge(context, Icons.restore),
-                      title: const Text('导入旧书架备份'),
+                      title: const Text('导入旧书架备份',
+                          style: TextStyle(
+                              fontWeight: FontWeight.w600, fontSize: 14.5)),
                       subtitle:
                           const Text('从 Tachiyomi / Suwayomi 备份添加收藏、章节和进度'),
                       onTap: busy
@@ -2668,8 +3151,35 @@ class _Shelf extends State<Bookshelf> {
                   case 'rebuild':
                     _queueBooks(visibleBooks.map((b) => b['id'] as int),
                         unread: false);
+                  case 'import_file':
+                    importBooks(false);
+                  case 'import_dir':
+                    importBooks(true);
+                  case 'migrate':
+                    migrationCenter();
                   case 'sync':
                     _openSyncBackupPage();
+                  case 'view_mode':
+                    setState(() =>
+                        lib.setOption('ui.viewMode', list ? 'grid' : 'list'));
+                  case 'density':
+                    setState(() {
+                      lib.setOption(
+                          'ui.density',
+                          switch (lib.option('ui.density', 'standard')) {
+                            'compact' => 'standard',
+                            'standard' => 'comfortable',
+                            _ => 'compact'
+                          });
+                    });
+                  case 'quick':
+                    _quickSwitcher();
+                  case 'random':
+                    if (visibleBooks.isEmpty) {
+                      notice('当前书架没有可打开的漫画');
+                      return;
+                    }
+                    detail(visibleBooks[Random().nextInt(visibleBooks.length)]);
                   case 'strip':
                     setState(() => _hideContinueStrip = false);
                 }
@@ -2682,71 +3192,54 @@ class _Shelf extends State<Bookshelf> {
                         child: const Text('更新分类')),
                     const PopupMenuItem(
                         value: 'rebuild', child: Text('重建下载所有')),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem(
+                        value: 'import_file', child: Text('导入漫画文件 (CBZ/ZIP)')),
+                    const PopupMenuItem(
+                        value: 'import_dir', child: Text('导入漫画目录')),
+                    const PopupMenuItem(
+                        value: 'migrate', child: Text('迁移中心')),
                     const PopupMenuItem(value: 'sync', child: Text('同步书架')),
+                    const PopupMenuDivider(),
+                    PopupMenuItem(
+                        value: 'view_mode',
+                        child: Text(list ? '切换为网格视图' : '切换为列表视图')),
+                    const PopupMenuItem(
+                        value: 'density', child: Text('切换书架密度')),
+                    const PopupMenuItem(
+                        value: 'quick', child: Text('快捷切换 (Ctrl+K)')),
+                    const PopupMenuItem(
+                        value: 'random', child: Text('随机打开')),
                     if (_hideContinueStrip)
                       const PopupMenuItem(
                           value: 'strip', child: Text('显示继续阅读')),
                   ]),
-          IconButton(
-              tooltip: '切换视图模式',
-              onPressed: () => setState(
-                  () => lib.setOption('ui.viewMode', list ? 'grid' : 'list')),
-              icon: Icon(list ? Icons.grid_view : Icons.view_list_outlined)),
-          IconButton(
-              tooltip: '切换书架密度',
-              icon: const Icon(Icons.grid_view_outlined),
-              onPressed: () => setState(() {
-                    lib.setOption(
-                        'ui.density',
-                        switch (lib.option('ui.density', 'standard')) {
-                          'compact' => 'standard',
-                          'standard' => 'comfortable',
-                          _ => 'compact'
-                        });
-                  })),
-          IconButton(
-              tooltip: '快捷切换 (Ctrl+K)',
-              onPressed: _quickSwitcher,
-              icon: const Icon(Icons.bolt_outlined)),
-          IconButton(
-              tooltip: '随机打开',
-              icon: const Icon(Icons.shuffle),
-              onPressed: () {
-                if (visibleBooks.isEmpty) {
-                  notice('当前书架没有可打开的漫画');
-                  return;
-                }
-                detail(visibleBooks[Random().nextInt(visibleBooks.length)]);
-              }),
-          IconButton(
-              tooltip: '迁移中心',
-              onPressed: busy ? null : migrationCenter,
-              icon: const Icon(Icons.swap_horiz)),
-          IconButton(
-              tooltip: '导入漫画目录',
-              onPressed: busy ? null : () => importBooks(true),
-              icon: const Icon(Icons.create_new_folder_outlined)),
-          FilledButton.icon(
-              onPressed: busy ? null : () => importBooks(false),
-              icon: const Icon(Icons.add),
-              label: const Text('导入漫画')),
         ],
         if (tab == 1) ...[
-          TextButton.icon(
+          IconButton(
+              tooltip: '筛选更新',
+              onPressed: () =>
+                  setState(() => _updatesFilterOpen = !_updatesFilterOpen),
+              icon: Badge(
+                isLabelVisible: _updatesFilter.isNotEmpty,
+                child: const Icon(Icons.filter_list),
+              )),
+          if (lib.updateErrors.isNotEmpty)
+            IconButton(
+                tooltip: '更新错误',
+                onPressed: _openUpdateErrorsPage,
+                icon: Badge.count(
+                  count: lib.updateErrors.length,
+                  child: const Icon(Icons.error_outline),
+                )),
+          IconButton(
+              tooltip: '更新日历',
               onPressed: _openUpdateCalendarPage,
-              icon: const Icon(Icons.calendar_month_outlined),
-              label: const Text('更新日历')),
-          Badge.count(
-              count: lib.updateErrors.length,
-              isLabelVisible: lib.updateErrors.isNotEmpty,
-              child: TextButton.icon(
-                  onPressed: _openUpdateErrorsPage,
-                  icon: const Icon(Icons.error_outline),
-                  label: const Text('更新错误'))),
-          TextButton.icon(
+              icon: const Icon(Icons.calendar_today_outlined)),
+          IconButton(
+              tooltip: '更新书架',
               onPressed: busy || _updatingLibrary ? null : _runLibraryUpdate,
-              icon: const Icon(Icons.refresh),
-              label: const Text('更新书架')),
+              icon: const Icon(Icons.refresh)),
         ],
         if (tab == 2) ...[
           IconButton(
@@ -2767,49 +3260,89 @@ class _Shelf extends State<Bookshelf> {
         ],
         if (tab == 3) ...[
           IconButton(
-              tooltip: lib.showNsfw ? '隐藏 18+ 插件' : '显示 18+ 插件',
-              onPressed: () => lib.setShowNsfw(!lib.showNsfw),
-              icon: Icon(lib.showNsfw
-                  ? Icons.eighteen_up_rating
-                  : Icons.shield_outlined)),
+              tooltip: '全局搜索',
+              onPressed: () => _openGlobalSearchPage(),
+              icon: const Icon(Icons.travel_explore)),
+          Tooltip(
+            message: lib.showNsfw ? '隐藏 18+ 插件' : '显示 18+ 插件',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => lib.setShowNsfw(!lib.showNsfw),
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 6),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: lib.showNsfw
+                        ? cs.primary
+                        : cs.onSurfaceVariant.withValues(alpha: 0.55),
+                  ),
+                  color: lib.showNsfw
+                      ? cs.primary.withValues(alpha: 0.16)
+                      : Colors.transparent,
+                ),
+                child: Text(
+                  '18',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: lib.showNsfw ? cs.primary : cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          ),
           PopupMenuButton<String>(
-              tooltip: '图源语言筛选',
-              icon: const Icon(Icons.translate),
-              onSelected: (lang) {
-                prefs.setSourceLangEnabled(
-                    lang, prefs.disabledSourceLangs.contains(lang));
+              tooltip: '更多管理',
+              icon: const Icon(Icons.filter_list),
+              onSelected: (value) {
+                if (value == '__sources__') {
+                  _manageSourcesDialog();
+                } else if (value == '__repos__') {
+                  repositories();
+                } else if (value == '__search_order__') {
+                  searchSourcesConfig();
+                } else if (value == '__cookies__') {
+                  cookieManagerPanel();
+                } else if (value == '__cleanup__') {
+                  run(() async {
+                    final count = await lib.cleanupUnusedPluginJars();
+                    notice(count > 0 ? '已清理 $count 个残留插件文件' : '没有残留插件文件');
+                  });
+                } else if (value.startsWith('lang:')) {
+                  final lang = value.substring(5);
+                  prefs.setSourceLangEnabled(
+                      lang, prefs.disabledSourceLangs.contains(lang));
+                }
               },
               itemBuilder: (_) => [
+                    const PopupMenuItem(
+                        value: '__sources__', child: Text('管理图源显示与置顶')),
+                    const PopupMenuItem(
+                        value: '__repos__', child: Text('图源仓库')),
+                    const PopupMenuItem(
+                        value: '__search_order__', child: Text('配置聚合搜索图源与优先级')),
+                    const PopupMenuItem(
+                        value: '__cookies__', child: Text('Cookie 管理')),
+                    const PopupMenuItem(
+                        value: '__cleanup__', child: Text('清理残留插件')),
+                    const PopupMenuDivider(),
                     for (final lang in lib.sources
                         .map((s) => s['lang'].toString().toLowerCase())
                         .toSet())
                       CheckedPopupMenuItem(
-                          value: lang,
+                          value: 'lang:$lang',
                           checked: !prefs.disabledSourceLangs.contains(lang),
-                          child: Text(lang.toUpperCase()))
+                          child: Text(lang.toUpperCase())),
                   ]),
-          IconButton(
-              tooltip: '全局搜索',
-              onPressed: () => _openGlobalSearchPage(),
-              icon: const Icon(Icons.travel_explore)),
-          IconButton(
-              tooltip: '配置聚合搜索图源与优先级',
-              onPressed: searchSourcesConfig,
-              icon: const Icon(Icons.checklist_rtl)),
-          IconButton(
-              tooltip: '管理图源显示与置顶',
-              onPressed: _manageSourcesDialog,
-              icon: const Icon(Icons.tune)),
         ],
         if (tab == 4) ...[
           IconButton(
-              tooltip: '同步、备份与定时任务',
-              onPressed: _openSyncBackupPage,
-              icon: const Icon(Icons.cloud_sync_outlined)),
-          IconButton(
-              tooltip: '设置',
-              onPressed: _openSettings,
-              icon: const Icon(Icons.settings_outlined)),
+              tooltip: '刷新',
+              onPressed: refreshView,
+              icon: const Icon(Icons.refresh)),
         ],
       ]
     ];
@@ -2837,6 +3370,15 @@ class _Shelf extends State<Bookshelf> {
                     scrollDirection: Axis.horizontal,
                     child: Row(children: [
                       const SizedBox(width: 8),
+                      classicMetaPill(
+                        context,
+                        '内置引擎',
+                        bg: const Color(0xFF1F4E29).withValues(alpha: 0.7),
+                        fg: const Color(0xFF81C784),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2.5),
+                      ),
+                      const SizedBox(width: 6),
                       if (lib.downloadedOnly)
                         InkWell(
                             onTap: () => lib.setDownloadedOnly(false),

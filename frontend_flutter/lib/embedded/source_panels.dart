@@ -91,7 +91,6 @@ extension _SourceControls on _Shelf {
   Future<void> repositories() => panel('图源仓库', _repositoryContent());
 
   _Content _repositoryContent() {
-    String repoUrl = '';
     String term = '';
     String? selected;
     var items = <JsonMap>[];
@@ -153,30 +152,15 @@ extension _SourceControls on _Shelf {
             s.update();
           },
         ),
-        if (s.widget.inline)
-          TextFormField(
-              initialValue: repoUrl,
-              onChanged: (v) => repoUrl = v.trim(),
-              decoration: InputDecoration(
-                  labelText: '仓库索引地址',
-                  hintText: 'HTTPS 目录、index.min.json 或 repo.json',
-                  suffixIcon: IconButton(
-                      tooltip: '添加仓库',
-                      icon: const Icon(Icons.add),
-                      onPressed: () => s.work(() async {
-                            if (repoUrl.isEmpty) return '请输入仓库索引地址';
-                            return open(lib.addRepo(repoUrl));
-                          }))))
-        else
-          ListTile(
-              leading: const Icon(Icons.add),
-              title: const Text('添加仓库'),
-              onTap: () => s.work(() async {
-                    final url = await prompt('仓库索引地址',
-                        help: 'HTTPS 目录、index.min.json 或 repo.json');
-                    if (url == null || url.isEmpty) return null;
-                    return open(lib.addRepo(url));
-                  })),
+        ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('添加仓库'),
+            onTap: () => s.work(() async {
+                  final url = await prompt('仓库索引地址',
+                      help: 'HTTPS 目录、index.min.json 或 repo.json');
+                  if (url == null || url.isEmpty) return null;
+                  return open(lib.addRepo(url));
+                })),
         ListTile(
             leading: const Icon(Icons.manage_search_outlined),
             title: const Text('仅检查更新'),

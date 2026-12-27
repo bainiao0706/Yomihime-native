@@ -307,14 +307,27 @@ void main() {
     expect(lib.package(e), isNull);
   }, skip: bundle == null);
   testWidgets('分类、仓库、同步面板可打开和关闭', (t) async {
-    for (final (tab, label) in [(0, '分类与筛选'), (3, '图源仓库'), (4, '同步、备份与定时任务')]) {
+    for (final (tab, label) in [(0, '分类与筛选'), (3, '图源仓库'), (4, '备份与同步')]) {
       await t.pumpWidget(MaterialApp(home: Bookshelf(tab: tab, library: lib)));
       await t.pumpAndSettle();
       if (tab == 3) {
-        await t.tap(find.text('插件'));
+        await t.tap(find.byTooltip('更多管理'));
         await t.pumpAndSettle();
+        await t.tap(find.text(label));
+      } else if (tab == 4) {
+        final verticalScroll = find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        );
+        final tile = find.widgetWithText(ListTile, label);
+        await t.scrollUntilVisible(
+          tile,
+          200,
+          scrollable: verticalScroll.first,
+        );
+        await t.tap(tile);
+      } else {
+        await t.tap(find.byTooltip(label));
       }
-      await t.tap(tab == 3 ? find.text(label) : find.byTooltip(label));
       await t.pumpAndSettle();
       if (tab == 4) {
         expect(find.text('备份、同步与追踪'), findsOneWidget);
