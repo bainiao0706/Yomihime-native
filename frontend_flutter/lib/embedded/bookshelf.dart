@@ -183,6 +183,7 @@ class _Shelf extends State<Bookshelf> {
   String _extFilter = 'all'; // all | installed | update | available
   String _importMode = 'apk'; // apk | jar
   List<JsonMap> _repoCatalogEntries = const [];
+  bool _repoCatalogAutoLoaded = false;
   String? _extNotice;
   final _historyFilter = <String>{};
   bool _selectHistory = false;
@@ -2310,6 +2311,10 @@ class _Shelf extends State<Bookshelf> {
         return ap.compareTo(bp);
       });
 
+    final pluginsByJar = <String, JsonMap>{
+      for (final plugin in lib.plugins)
+        if (plugin['jar'] is String) plugin['jar'] as String: plugin,
+    };
     final term = _browseSearchController.text.trim().toLowerCase();
     Widget sourceList(bool pinsOnly) {
       final list = sources
@@ -2333,6 +2338,16 @@ class _Shelf extends State<Bookshelf> {
                       final s = list[i];
                       final id = s['id'] as String;
                       final pin = pinned.contains(id);
+                      final ownerPlugin = pluginsByJar[s['jar']];
+                      final hasIcon = ownerPlugin != null &&
+                          (((ownerPlugin['iconPath'] ?? '')
+                                  .toString()
+                                  .trim()
+                                  .isNotEmpty) ||
+                              ((ownerPlugin['iconUrl'] ?? '')
+                                  .toString()
+                                  .trim()
+                                  .isNotEmpty));
                       void open() =>
                           _openSourceBrowsePage(id, sourceName: s['name']);
                       return _actions(
@@ -2345,7 +2360,9 @@ class _Shelf extends State<Bookshelf> {
                             '隐藏图源': () => lib.toggleHideSource(id),
                           },
                           ListTile(
-                              leading: classicSourceIconFrame(ctx),
+                              leading: hasIcon
+                                  ? _entryAvatar(ownerPlugin)
+                                  : classicSourceIconFrame(ctx),
                               title: Text(s['name'],
                                   maxLines: 1, overflow: TextOverflow.ellipsis),
                               subtitle: Wrap(spacing: 6, children: [
@@ -2533,32 +2550,64 @@ class _Shelf extends State<Bookshelf> {
     );
   }
 
-  Future<void> _refreshAllRepoCatalogs({bool showFeedback = true}) =>
-      run(() async {
-        final merged = <JsonMap>[];
-        final errors = <String>[];
-        for (final repo in lib.repos) {
-          final url = repo['url'] as String;
-          try {
-            merged.addAll(await lib.catalog(url));
-          } catch (e) {
-            errors.add('$e');
-          }
-        }
-        if (!mounted) return;
-        setState(() {
-          _repoCatalogEntries = merged;
-          final upgradable = merged.where(lib.upgrade).length;
-          _extNotice = errors.isNotEmpty
-              ? '检查完成，${errors.length} 个仓库失败：${errors.first}'
-              : upgradable > 0
-                  ? '检测到 $upgradable 个插件有可用更新'
-                  : '所有已安装插件均为最新版本';
-        });
-        if (showFeedback && _extNotice != null) notice(_extNotice!);
+  Future<void> _loadRepoCatalogsInternal({bool showFeedback = true}) async {
+    final repos = lib.repos;
+    if (repos.isEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _repoCatalogEntries = const [];
+        _extNotice = null;
       });
+      if (showFeedback) notice('尚未添加插件仓库');
+      return;
+    }
+    final merged = <JsonMap>[];
+    final errors = <String>[];
+    for (final repo in repos) {
+      final url = repo['url'] as String;
+      try {
+        merged.addAll(await lib.catalog(url));
+      } catch (e) {
+        errors.add('$e');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _repoCatalogEntries = merged;
+      final upgradable = merged.where(lib.upgrade).length;
+      if (errors.isNotEmpty) {
+        _extNotice = merged.isEmpty
+            ? '获取仓库列表失败（${errors.length} 个仓库）：${errors.first}'
+            : '已加载 ${merged.length} 个仓库插件，${errors.length} 个仓库失败：${errors.first}';
+      } else if (upgradable > 0) {
+        _extNotice = '已加载 ${merged.length} 个仓库插件，检测到 $upgradable 个可用更新';
+      } else if (merged.isNotEmpty) {
+        _extNotice = '已加载 ${merged.length} 个仓库插件，所有已安装插件均为最新版本';
+      } else {
+        _extNotice = '仓库索引为空';
+      }
+    });
+    if (showFeedback && _extNotice != null) notice(_extNotice!);
+  }
+
+  Future<void> _refreshAllRepoCatalogs({bool showFeedback = true}) =>
+      run(() => _loadRepoCatalogsInternal(showFeedback: showFeedback));
 
   Widget _pluginsTabView() {
+    if (!_repoCatalogAutoLoaded &&
+        lib.repos.isNotEmpty &&
+        _repoCatalogEntries.isEmpty &&
+        !busy) {
+      _repoCatalogAutoLoaded = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            !busy &&
+            lib.repos.isNotEmpty &&
+            _repoCatalogEntries.isEmpty) {
+          unawaited(_refreshAllRepoCatalogs(showFeedback: false));
+        }
+      });
+    }
     final cs = Theme.of(context).colorScheme;
     final installedByPkg = <String, JsonMap>{};
     for (final plugin in lib.plugins) {
@@ -2569,6 +2618,12 @@ class _Shelf extends State<Bookshelf> {
     // Build unified extension list combining installed plugins and repo entries.
     final unified = <JsonMap>[];
     final seenPkgs = <String>{};
+    String pickNonEmpty(dynamic primary, dynamic fallback) {
+      final a = (primary ?? '').toString().trim();
+      if (a.isNotEmpty) return a;
+      return (fallback ?? '').toString().trim();
+    }
+
     for (final plugin in lib.plugins) {
       final pkg = (plugin['pkg'] ?? plugin['jar'] ?? '').toString();
       seenPkgs.add(pkg);
@@ -2582,6 +2637,14 @@ class _Shelf extends State<Bookshelf> {
       unified.add({
         ...?repoMatch,
         ...plugin,
+        'name': pickNonEmpty(plugin['name'], repoMatch?['name']),
+        'pkg': pickNonEmpty(plugin['pkg'], repoMatch?['pkg']),
+        'lang': pickNonEmpty(plugin['lang'], repoMatch?['lang']),
+        'version': pickNonEmpty(plugin['version'], repoMatch?['version']),
+        'iconPath': pickNonEmpty(plugin['iconPath'], repoMatch?['iconPath']),
+        'iconUrl': pickNonEmpty(plugin['iconUrl'], repoMatch?['iconUrl']),
+        'nsfw': _SourceControls._isNsfwEntry(plugin) ||
+            (repoMatch != null && _SourceControls._isNsfwEntry(repoMatch)),
         '_installed': true,
         '_upgrade': repoMatch != null && lib.upgrade(repoMatch),
         '_repoEntry': repoMatch,
@@ -2666,7 +2729,7 @@ class _Shelf extends State<Bookshelf> {
                           }
                           final added = lib.addRepo(raw);
                           _repoUrlCtrl.clear();
-                          await _refreshAllRepoCatalogs(showFeedback: false);
+                          await _loadRepoCatalogsInternal(showFeedback: false);
                           if (mounted) notice('已添加仓库：$added');
                         }),
               ),
@@ -2776,7 +2839,7 @@ class _Shelf extends State<Bookshelf> {
                   ? null
                   : () => run(() async {
                         final res = await lib.updateAllRepos();
-                        await _refreshAllRepoCatalogs(showFeedback: false);
+                        await _loadRepoCatalogsInternal(showFeedback: false);
                         if (mounted) {
                           notice(res.errors.isEmpty
                               ? '已检查 ${res.checked} 个仓库，更新 ${res.updated} 个插件'
@@ -2813,8 +2876,16 @@ class _Shelf extends State<Bookshelf> {
                   ),
                   onPressed: repositories,
                   onDeleted: () {
-                    lib.removeRepo(r['url'].toString());
-                    setState(() {});
+                    final removedUrl = r['url'].toString();
+                    lib.removeRepo(removedUrl);
+                    setState(() {
+                      _repoCatalogEntries = _repoCatalogEntries
+                          .where((e) => e['repo'] != removedUrl)
+                          .toList();
+                      if (lib.repos.isEmpty) {
+                        _extNotice = null;
+                      }
+                    });
                   },
                 ),
             ],
@@ -2882,7 +2953,7 @@ class _Shelf extends State<Bookshelf> {
                                 ? null
                                 : () => run(() async {
                                       await lib.installEntry(repoEntry);
-                                      await _refreshAllRepoCatalogs(
+                                      await _loadRepoCatalogsInternal(
                                           showFeedback: false);
                                       if (mounted) notice('已更新 $name');
                                     }),
@@ -2920,7 +2991,7 @@ class _Shelf extends State<Bookshelf> {
                                 ? null
                                 : () => run(() async {
                                       await lib.installEntry(repoEntry);
-                                      await _refreshAllRepoCatalogs(
+                                      await _loadRepoCatalogsInternal(
                                           showFeedback: false);
                                       if (mounted) notice('已安装 $name');
                                     }),

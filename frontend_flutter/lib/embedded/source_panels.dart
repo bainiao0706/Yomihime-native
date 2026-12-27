@@ -74,6 +74,22 @@ extension _SourceControls on _Shelf {
           alignment: Alignment.center,
           child: const Icon(Icons.extension_outlined, size: 18),
         );
+    final iconPath = (entry['iconPath'] ?? '').toString().trim();
+    if (iconPath.isNotEmpty) {
+      final iconFile = File(iconPath);
+      if (iconFile.existsSync()) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: Image.file(
+            iconFile,
+            width: 32,
+            height: 32,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => fallback(),
+          ),
+        );
+      }
+    }
     final url = _entryIconUrl(entry);
     if (url.isEmpty) return fallback();
     return ClipRRect(

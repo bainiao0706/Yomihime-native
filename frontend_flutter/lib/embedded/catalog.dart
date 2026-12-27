@@ -23,31 +23,66 @@ Future<Reply> exchange(Uri url,
     {String method = 'GET',
     Map<String, String> headers = const {},
     List<int>? body,
-    int limit = 16777216}) async {
+    int limit = 16777216,
+    bool followRedirects = false}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
   try {
     Future<Reply> send() async {
-      final req = await client.openUrl(method, checkedEndpoint(url.toString()));
-      req.followRedirects = false;
-      headers.forEach((k, v) => req.headers.set(k, v));
-      if (body != null) {
-        req.contentLength = body.length;
-        req.add(body);
-      }
-      final res = await req.close();
-      final buf = BytesBuilder(copy: false);
-      await for (final part in res) {
-        if (buf.length + part.length > limit) {
-          throw const FormatException('响应超出容量限制');
+      var current = checkedEndpoint(url.toString());
+      var currentMethod = method.toUpperCase();
+      var currentHeaders = Map<String, String>.from(headers);
+      var currentBody = body;
+      for (var hop = 0; hop <= 5; hop++) {
+        final req = await client.openUrl(currentMethod, current);
+        req.followRedirects = false;
+        currentHeaders.forEach((k, v) => req.headers.set(k, v));
+        if (currentBody != null) {
+          req.contentLength = currentBody.length;
+          req.add(currentBody);
         }
-        buf.add(part);
+        final res = await req.close();
+        final isRedirect = const {301, 302, 303, 307, 308}.contains(res.statusCode);
+        final location = res.headers.value(HttpHeaders.locationHeader);
+        if (followRedirects &&
+            isRedirect &&
+            location != null &&
+            location.trim().isNotEmpty &&
+            (currentMethod == 'GET' ||
+                currentMethod == 'HEAD' ||
+                res.statusCode == 303) &&
+            hop < 5) {
+          await res.drain<void>();
+          final next = checkedEndpoint(current.resolve(location.trim()).toString());
+          if (next.host.toLowerCase() != current.host.toLowerCase() ||
+              next.port != current.port ||
+              next.scheme != current.scheme) {
+            currentHeaders.removeWhere((k, _) {
+              final lower = k.toLowerCase();
+              return lower == 'authorization' || lower == 'cookie';
+            });
+          }
+          if (res.statusCode == 303 && currentMethod != 'HEAD') {
+            currentMethod = 'GET';
+            currentBody = null;
+          }
+          current = next;
+          continue;
+        }
+        final buf = BytesBuilder(copy: false);
+        await for (final part in res) {
+          if (buf.length + part.length > limit) {
+            throw const FormatException('响应超出容量限制');
+          }
+          buf.add(part);
+        }
+        return (
+          status: res.statusCode,
+          etag: res.headers.value('etag'),
+          bytes: buf.takeBytes(),
+          retryAfter: res.headers.value('retry-after'),
+        );
       }
-      return (
-        status: res.statusCode,
-        etag: res.headers.value('etag'),
-        bytes: buf.takeBytes(),
-        retryAfter: res.headers.value('retry-after'),
-      );
+      throw const FormatException('重定向次数过多');
     }
 
     return await send().timeout(const Duration(seconds: 90));
@@ -235,7 +270,16 @@ List<String> _validatedPinnedSigners(Iterable<String> signers) {
 extension Catalog on Library {
   List<JsonMap> get repos => rows('SELECT * FROM repositories ORDER BY url');
   String addRepo(String input) {
-    var url = checkedEndpoint(input);
+    var trimmed = input.trim();
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('tachiyomi://add-repo') ||
+        lower.startsWith('aniyomi://add-repo')) {
+      final deepUrl = Uri.tryParse(trimmed)?.queryParameters['url']?.trim();
+      if (deepUrl != null && deepUrl.isNotEmpty) {
+        trimmed = deepUrl;
+      }
+    }
+    var url = checkedEndpoint(trimmed);
     if (url.hasQuery) throw const FormatException('仓库地址不能包含查询参数');
     final lowerPath = url.path.toLowerCase();
     if (!lowerPath.endsWith('.json') &&
@@ -331,27 +375,50 @@ extension Catalog on Library {
     _changed();
   }
 
-  Future<({int status, Uint8List bytes, String? contentType})> _fetchRepoReply(
-      Uri url,
-      {int limit = 16 * 1024 * 1024}) async {
+  Future<({int status, Uint8List bytes, String? contentType, Uri finalUri})>
+      _fetchRepoReply(Uri url, {int limit = 16 * 1024 * 1024}) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      Future<({int status, Uint8List bytes, String? contentType})> send() async {
-        final req = await client.openUrl('GET', checkedEndpoint(url.toString()));
-        req.followRedirects = false;
-        final res = await req.close();
-        final buf = BytesBuilder(copy: false);
-        await for (final part in res) {
-          if (buf.length + part.length > limit) {
-            throw const FormatException('响应超出容量限制');
+      final configuredUa = option('net.ua').trim();
+      final userAgent =
+          configuredUa.isNotEmpty ? configuredUa : 'Yomihime/2.4.1';
+      Future<({int status, Uint8List bytes, String? contentType, Uri finalUri})>
+          send() async {
+        var current = checkedEndpoint(url.toString());
+        for (var hop = 0; hop <= 5; hop++) {
+          final req = await client.openUrl('GET', current);
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+          req.headers.set(HttpHeaders.acceptHeader,
+              'application/json, application/octet-stream, */*');
+          final res = await req.close();
+          final isRedirect =
+              const {301, 302, 303, 307, 308}.contains(res.statusCode);
+          final location = res.headers.value(HttpHeaders.locationHeader);
+          if (isRedirect &&
+              location != null &&
+              location.trim().isNotEmpty &&
+              hop < 5) {
+            await res.drain<void>();
+            current =
+                checkedEndpoint(current.resolve(location.trim()).toString());
+            continue;
           }
-          buf.add(part);
+          final buf = BytesBuilder(copy: false);
+          await for (final part in res) {
+            if (buf.length + part.length > limit) {
+              throw const FormatException('响应超出容量限制');
+            }
+            buf.add(part);
+          }
+          return (
+            status: res.statusCode,
+            bytes: buf.takeBytes(),
+            contentType: res.headers.contentType?.mimeType.toLowerCase(),
+            finalUri: current,
+          );
         }
-        return (
-          status: res.statusCode,
-          bytes: buf.takeBytes(),
-          contentType: res.headers.contentType?.mimeType.toLowerCase(),
-        );
+        throw const FormatException('重定向次数过多');
       }
 
       return await send().timeout(const Duration(seconds: 90));
@@ -410,6 +477,7 @@ extension Catalog on Library {
     Future<({dynamic data, List<JsonMap>? protoEntries})> fetch() async {
       final reply = await _fetchRepoReply(uri);
       if (reply.status != 200) throw StateError('获取索引失败 HTTP ${reply.status}');
+      uri = reply.finalUri;
       if (_isProtoPath(uri)) {
         final entries = await _readProtoRepoFallback(repo, uri, reply.bytes);
         return (data: null, protoEntries: entries);
@@ -447,9 +515,14 @@ extension Catalog on Library {
     if (data is! List) throw const FormatException('无法识别图源索引');
     final entries = <JsonMap>[];
     for (final x in data.whereType<JsonMap>()) {
-      final pkg = x['pkg'] ?? x['packageName'],
-          code = x['code'] ?? x['versionCode'];
-      if (pkg is! String || pkg.isEmpty || code is! int) {
+      final pkg = x['pkg'] ?? x['packageName'];
+      final rawCode = x['code'] ?? x['versionCode'];
+      final code = rawCode is int
+          ? rawCode
+          : (rawCode is num && rawCode.isFinite)
+              ? rawCode.toInt()
+              : (rawCode is String ? int.tryParse(rawCode.trim()) : null);
+      if (pkg is! String || pkg.isEmpty || code == null) {
         continue;
       }
       final resources = x['resources'];
@@ -457,18 +530,33 @@ extension Catalog on Library {
       Uri? url = _resolveExtensionUrl(uri, rawJar, const {'.jar'});
       if (url == null) {
         final legacy = x['apk'];
-        final fallbackPath = (legacy is String && legacy.trim().isNotEmpty)
-            ? 'apk/${legacy.trim()}'
-            : (x['apkUrl'] ?? (resources is Map ? resources['apkUrl'] : null));
+        String? fallbackPath;
+        if (legacy is String && legacy.trim().isNotEmpty) {
+          final trimmedLegacy = legacy.trim();
+          final lowerLegacy = trimmedLegacy.toLowerCase();
+          if (lowerLegacy.startsWith('http://') ||
+              lowerLegacy.startsWith('https://') ||
+              trimmedLegacy.startsWith('/') ||
+              lowerLegacy.startsWith('apk/')) {
+            fallbackPath = trimmedLegacy;
+          } else {
+            fallbackPath = 'apk/$trimmedLegacy';
+          }
+        } else {
+          final rawApk =
+              x['apkUrl'] ?? (resources is Map ? resources['apkUrl'] : null);
+          fallbackPath = rawApk is String ? rawApk : null;
+        }
         url = _resolveExtensionUrl(uri, fallbackPath, const {'.apk', '.jar'});
       }
       if (url == null) continue;
+      final cleanedName = _cleanExtensionName((x['name'] ?? pkg).toString());
       entries.add({
         'repo': repo,
         'pkg': pkg,
         'code': code,
         'url': url.toString(),
-        'name': x['name'] ?? pkg,
+        'name': cleanedName.isNotEmpty ? cleanedName : pkg,
         'lang': x['lang'] ??
             (x['sources'] is List
                 ? (x['sources'] as List)
@@ -481,7 +569,7 @@ extension Catalog on Library {
             '',
         'version': x['version'] ?? x['versionName'] ?? code.toString(),
         'sha256': x['sha256'],
-        'iconUrl': _parseRepoIconUrl(uri, x),
+        'iconUrl': _parseRepoIconUrl(uri, x, allowPkgFallback: true),
         'nsfw': _parseRepoNsfw(x),
       });
     }
@@ -490,7 +578,11 @@ extension Catalog on Library {
 
   Future<void> installEntry(JsonMap entry, {bool automatic = false}) async {
     final url = checkedEndpoint(entry['url']);
-    final res = await exchange(url, limit: 64 * 1024 * 1024);
+    final res = await exchange(
+      url,
+      limit: 64 * 1024 * 1024,
+      followRedirects: true,
+    );
     if (res.status != 200) throw StateError('插件下载失败 HTTP ${res.status}');
     if (entry['sha256'] != null &&
         sha256.convert(res.bytes).toString() !=
@@ -2461,17 +2553,38 @@ bool _isProtoPath(Uri uri) {
   return path.endsWith('.pb') || path.endsWith('.bin') || path.endsWith('.proto');
 }
 
-String _parseRepoIconUrl(Uri base, JsonMap x) {
+String _parseRepoIconUrl(Uri base, JsonMap x, {bool allowPkgFallback = false}) {
   final resources = x['resources'];
-  final raw = x['iconUrl'] ?? (resources is Map ? resources['iconUrl'] : null);
-  if (raw is! String) return '';
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) return '';
-  try {
-    return checkedEndpoint(base.resolve(trimmed).toString()).toString();
-  } on FormatException {
-    return '';
+  final raw = x['iconUrl'] ??
+      x['icon'] ??
+      (resources is Map ? resources['iconUrl'] : null);
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty) {
+      try {
+        return checkedEndpoint(base.resolve(trimmed).toString()).toString();
+      } on FormatException {
+        return '';
+      }
+    }
   }
+  if (!allowPkgFallback) return '';
+  final pkg = x['pkg'] ?? x['packageName'];
+  if (pkg is String) {
+    final trimmedPkg = pkg.trim();
+    if (trimmedPkg.isNotEmpty &&
+        !trimmedPkg.contains('/') &&
+        !trimmedPkg.contains('\\') &&
+        !trimmedPkg.contains('..')) {
+      try {
+        return checkedEndpoint(base.resolve('icon/$trimmedPkg.png').toString())
+            .toString();
+      } on FormatException {
+        return '';
+      }
+    }
+  }
+  return '';
 }
 
 bool _parseRepoNsfw(JsonMap x) {

@@ -26,6 +26,37 @@ import 'extension_host.dart';
 part 'catalog.dart';
 part 'sync.dart';
 
+String _detectImageExt(Uint8List bytes) {
+  if (bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47) {
+    return '.png';
+  }
+  if (bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50) {
+    return '.webp';
+  }
+  if (bytes.length >= 3 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[2] == 0xFF) {
+    return '.jpg';
+  }
+  return '.png';
+}
+
+String _cleanExtensionName(String raw) =>
+    raw.trim().replaceFirst(RegExp(r'^Tachiyomi:\s*', caseSensitive: false), '').trim();
+
 const _images = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp'};
 const _archives = {'.cbz', '.zip'};
 bool _image(String name) =>
@@ -1338,8 +1369,73 @@ class Library extends ChangeNotifier {
   List<JsonMap> get books =>
       rows('SELECT * FROM books WHERE favorite=1 ORDER BY id DESC');
   List<JsonMap> get sources => rows('SELECT * FROM sources ORDER BY name');
-  List<JsonMap> get plugins =>
-      rows('SELECT * FROM plugins ORDER BY runtime DESC,label');
+  JsonMap pluginMeta(String jar) {
+    final raw = option('plugin.meta.$jar');
+    if (raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is JsonMap ? decoded : const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  List<JsonMap> get plugins {
+    final rawPlugins = rows('''
+      SELECT p.jar, p.label, p.runtime, pk.pkg AS pkg_id, pk.code AS pkg_code, pk.repo AS pkg_repo
+      FROM plugins p
+      LEFT JOIN packages pk ON pk.jar = p.jar
+      ORDER BY p.runtime DESC, p.label
+    ''');
+    final sourceLangsByJar = <String, Set<String>>{};
+    for (final s in rows('SELECT jar, lang FROM sources')) {
+      final jar = (s['jar'] as String?) ?? '';
+      final lang = ((s['lang'] as String?) ?? '').trim();
+      if (jar.isNotEmpty && lang.isNotEmpty) {
+        (sourceLangsByJar[jar] ??= <String>{}).add(lang);
+      }
+    }
+    return rawPlugins.map((row) {
+      final jar = (row['jar'] as String?) ?? '';
+      final meta = pluginMeta(jar);
+      final metaName = _cleanExtensionName((meta['name'] ?? '').toString());
+      final label = (row['label'] as String?) ?? '';
+      final name = metaName.isNotEmpty
+          ? metaName
+          : _cleanExtensionName(label).isNotEmpty
+              ? _cleanExtensionName(label)
+              : label;
+      final pkg = ((meta['pkg'] ?? row['pkg_id']) ?? '').toString().trim();
+      final rawCode = meta['code'] ?? row['pkg_code'];
+      final code = rawCode is int
+          ? rawCode
+          : (rawCode is num && rawCode.isFinite ? rawCode.toInt() : 0);
+      final metaLang = (meta['lang'] ?? '').toString().trim();
+      final fallbackLangs = sourceLangsByJar[jar];
+      final lang = metaLang.isNotEmpty
+          ? metaLang
+          : (fallbackLangs != null && fallbackLangs.isNotEmpty
+              ? (fallbackLangs.toList()..sort()).join(', ')
+              : '');
+      final version = (meta['version'] ?? '').toString().trim();
+      final iconPath = (meta['iconPath'] ?? '').toString().trim();
+      final iconUrl = (meta['iconUrl'] ?? '').toString().trim();
+      final nsfw = meta['nsfw'] == true || meta['nsfw'] == 1;
+      return <String, dynamic>{
+        'jar': jar,
+        'label': label,
+        'runtime': row['runtime'],
+        'name': name,
+        'pkg': pkg,
+        'version': version,
+        'code': code,
+        'lang': lang,
+        'nsfw': nsfw,
+        'iconPath': iconPath,
+        'iconUrl': iconUrl,
+      };
+    }).toList();
+  }
   List<JsonMap> chapters(int book) => rows('''
     SELECT c.*, m.number, coalesce(m.scanlator,'') AS scanlator, coalesce(m.uploaded,0) AS uploaded
     FROM chapters c
@@ -2012,6 +2108,12 @@ class Library extends ChangeNotifier {
             }
           }
           checkAuthorization();
+          JsonMap? inspectedMeta;
+          try {
+            inspectedMeta = await host.inspectMeta(staged.path);
+          } catch (_) {
+            inspectedMeta = null;
+          }
           final runtime = _runtime == previous ? null : _runtime;
           final result = await host.inspect(target,
               apk: apk, runtime: runtime, entry: entry);
@@ -2027,15 +2129,102 @@ class Library extends ChangeNotifier {
                   (previous == _runtime) != result.isEmpty)) {
             throw StateError('更新将移除已有图源，已保留旧版本');
           }
+          String firstNonEmpty(Iterable<dynamic> candidates) {
+            for (final c in candidates) {
+              final s = (c ?? '').toString().trim();
+              if (s.isNotEmpty) return s;
+            }
+            return '';
+          }
+
+          final pkg = firstNonEmpty([entry?['pkg'], inspectedMeta?['pkg']]);
+          final version =
+              firstNonEmpty([entry?['version'], inspectedMeta?['version']]);
+          int parseCode(dynamic raw) {
+            if (raw is int && raw > 0) return raw;
+            if (raw is num && raw.isFinite && raw.toInt() > 0) {
+              return raw.toInt();
+            }
+            if (raw is String) {
+              final parsed = int.tryParse(raw.trim());
+              if (parsed != null && parsed > 0) return parsed;
+            }
+            return 0;
+          }
+
+          final entryCode = parseCode(entry?['code']);
+          final metaCode = parseCode(inspectedMeta?['code']);
+          final code = entryCode > 0 ? entryCode : metaCode;
+          final nsfw = (entry?['nsfw'] == true || entry?['nsfw'] == 1) ||
+              (inspectedMeta?['nsfw'] == true || inspectedMeta?['nsfw'] == 1);
+          final sourceLangs = result
+              .map((s) => (s['lang'] ?? '').toString().trim())
+              .where((s) => s.isNotEmpty)
+              .toSet()
+              .toList()
+            ..sort();
+          final lang = firstNonEmpty([
+            entry?['lang'],
+            inspectedMeta?['lang'],
+            sourceLangs.join(', '),
+          ]);
+          final name = firstNonEmpty([
+            _cleanExtensionName((entry?['name'] ?? '').toString()),
+            _cleanExtensionName((inspectedMeta?['name'] ?? '').toString()),
+            if (result.length == 1)
+              _cleanExtensionName((result.first['name'] ?? '').toString()),
+            p.basenameWithoutExtension(file.path),
+            p.basename(file.path),
+          ]);
+          final iconUrl = (entry?['iconUrl'] ?? '').toString().trim();
+          var iconPath = '';
+          String? writtenIconPath;
+          final rawIconBase64 =
+              (inspectedMeta?['iconBase64'] ?? '').toString().trim();
+          if (rawIconBase64.isNotEmpty) {
+            try {
+              final iconBytes = base64Decode(rawIconBase64);
+              if (iconBytes.isNotEmpty) {
+                final iconsDir = Directory(p.join(dir.path, 'icons'))
+                  ..createSync(recursive: true);
+                final ext = _detectImageExt(iconBytes);
+                final candidateIcon = p.join(iconsDir.path, '$digest$ext');
+                await File(candidateIcon).writeAsBytes(iconBytes, flush: true);
+                iconPath = candidateIcon;
+                writtenIconPath = candidateIcon;
+              }
+            } catch (_) {
+              iconPath = '';
+              writtenIconPath = null;
+            }
+          }
+          final previousIconPath = previous == null
+              ? ''
+              : (pluginMeta(previous)['iconPath'] ?? '').toString().trim();
           await File(target).rename(jar);
           try {
             _transaction(() {
               checkAuthorization();
               if (previous != null) {
                 db.execute('DELETE FROM plugins WHERE jar=?', [previous]);
+                db.execute(
+                    'DELETE FROM options WHERE key=?', ['plugin.meta.$previous']);
               }
               db.execute('INSERT INTO plugins VALUES(?,?,?)',
-                  [jar, p.basename(file.path), result.isEmpty ? 1 : 0]);
+                  [jar, name, result.isEmpty ? 1 : 0]);
+              setOption(
+                'plugin.meta.$jar',
+                jsonEncode({
+                  'name': name,
+                  'pkg': pkg,
+                  'version': version,
+                  'code': code,
+                  'lang': lang,
+                  'nsfw': nsfw,
+                  'iconPath': iconPath,
+                  'iconUrl': iconUrl,
+                }),
+              );
               if (entry != null) {
                 db.execute('INSERT INTO packages VALUES(?,?,?,?)',
                     [entry['repo'], entry['pkg'], entry['code'], jar]);
@@ -2047,8 +2236,7 @@ class Library extends ChangeNotifier {
                 }
               }
               for (final s in result) {
-                setOption('source.nsfw.${s['id']}',
-                    entry?['nsfw'] == true || entry?['nsfw'] == 1 ? '1' : '0');
+                setOption('source.nsfw.${s['id']}', nsfw ? '1' : '0');
                 db.execute('INSERT INTO sources VALUES(?,?,?,?)',
                     [s['id'], s['name'], s['lang'], jar]);
               }
@@ -2060,6 +2248,14 @@ class Library extends ChangeNotifier {
             } on FileSystemException {
               // Best-effort rollback cleanup.
             }
+            if (writtenIconPath != null) {
+              try {
+                final iconFile = File(writtenIconPath);
+                if (iconFile.existsSync()) await iconFile.delete();
+              } on FileSystemException {
+                // Best-effort rollback cleanup.
+              }
+            }
             rethrow;
           }
           if (previous != null && previous != jar) {
@@ -2068,6 +2264,14 @@ class Library extends ChangeNotifier {
               if (oldFile.existsSync()) await oldFile.delete();
             } on FileSystemException {
               // Old JAR may still be locked or already removed.
+            }
+            if (previousIconPath.isNotEmpty && previousIconPath != iconPath) {
+              try {
+                final oldIcon = File(previousIconPath);
+                if (oldIcon.existsSync()) await oldIcon.delete();
+              } on FileSystemException {
+                // Best-effort old icon cleanup.
+              }
             }
           }
         } finally {
@@ -2081,12 +2285,15 @@ class Library extends ChangeNotifier {
         if (!plugins.any((e) => e['jar'] == jar) || !_stopping.add(jar)) return;
         try {
           await host.close();
+          final oldIconPath =
+              (pluginMeta(jar)['iconPath'] ?? '').toString().trim();
           final sourceIds = rows('SELECT id FROM sources WHERE jar=?', [jar])
               .map((r) => (r['id'] as String?) ?? '')
               .where((id) => id.isNotEmpty)
               .toSet();
           _transaction(() {
             db.execute('DELETE FROM plugins WHERE jar=?', [jar]);
+            db.execute('DELETE FROM options WHERE key=?', ['plugin.meta.$jar']);
             if (sourceIds.isNotEmpty) {
               for (final id in sourceIds) {
                 db.execute(
@@ -2115,6 +2322,14 @@ class Library extends ChangeNotifier {
             if (jarFile.existsSync()) await jarFile.delete();
           } on FileSystemException {
             // JAR may still be locked or already removed.
+          }
+          if (oldIconPath.isNotEmpty) {
+            try {
+              final iconFile = File(oldIconPath);
+              if (iconFile.existsSync()) await iconFile.delete();
+            } on FileSystemException {
+              // Best-effort icon cleanup.
+            }
           }
         } finally {
           _stopping.remove(jar);

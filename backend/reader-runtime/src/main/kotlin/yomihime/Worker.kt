@@ -754,12 +754,56 @@ private fun readProtoRepo(file: File): JsonArray {
 private fun Element.androidAttr(name: String): String =
     getAttributeNS(ANDROID_NS, name).ifEmpty { getAttribute("android:$name") }
 
+private fun isRasterImageBytes(bytes: ByteArray): Boolean {
+    if (bytes.size >= 8 &&
+        bytes[0] == 0x89.toByte() &&
+        bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x4E.toByte() &&
+        bytes[3] == 0x47.toByte()
+    ) return true
+    if (bytes.size >= 12 &&
+        bytes[0] == 0x52.toByte() &&
+        bytes[1] == 0x49.toByte() &&
+        bytes[2] == 0x46.toByte() &&
+        bytes[3] == 0x46.toByte() &&
+        bytes[8] == 0x57.toByte() &&
+        bytes[9] == 0x45.toByte() &&
+        bytes[10] == 0x42.toByte() &&
+        bytes[11] == 0x50.toByte()
+    ) return true
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xFF.toByte() &&
+        bytes[1] == 0xD8.toByte() &&
+        bytes[2] == 0xFF.toByte()
+    ) return true
+    return false
+}
+
+private fun cleanExtensionDisplayName(raw: String): String =
+    raw.trim().replaceFirst(Regex("^Tachiyomi:\\s*", RegexOption.IGNORE_CASE), "").trim()
+
+private fun deriveExtensionLangFromPkg(pkg: String): String {
+    val match = Regex("^eu\\.kanade\\.tachiyomi\\.extension\\.([a-zA-Z0-9_-]+)\\.").find(pkg.trim())
+    return match?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+}
+
 private fun iconCandidateRank(entryName: String): Int {
     val lower = entryName.lowercase()
-    if (lower == "icon.png") return 50
-    val isMipmap = lower.startsWith("res/mipmap-") && (lower.endsWith("/ic_launcher.png") || lower.endsWith("/ic_launcher_round.png"))
-    val isDrawable = lower.startsWith("res/drawable-") && (lower.endsWith("/ic_launcher.png") || lower.endsWith("/ic_launcher_round.png"))
+    val extBonus = when {
+        lower.endsWith(".png") -> 3
+        lower.endsWith(".webp") -> 2
+        lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> 1
+        else -> return -1
+    }
+    val fileName = lower.substringAfterLast('/')
+    if (lower == "icon.png" || lower == "icon.webp" || lower == "icon.jpg" || lower == "icon.jpeg") {
+        return 50 + extBonus
+    }
+    val isMipmap = lower.startsWith("res/mipmap")
+    val isDrawable = lower.startsWith("res/drawable")
     if (!isMipmap && !isDrawable) return -1
+    val isLauncher = fileName.startsWith("ic_launcher")
+    if (!isLauncher) return -1
     val base = if (isMipmap) 100 else 60
     val density = when {
         "xxxhdpi" in lower -> 50
@@ -769,27 +813,47 @@ private fun iconCandidateRank(entryName: String): Int {
         "mdpi" in lower -> 10
         else -> 5
     }
-    val roundPenalty = if (lower.endsWith("/ic_launcher_round.png")) -1 else 0
-    return base + density + roundPenalty
+    val roundPenalty = if ("_round." in fileName) -4 else 0
+    return base + density + roundPenalty + extBonus
 }
 
-private fun extractIconBase64(file: File): String = ZipFile(file).use { zip ->
-    var bestEntry: java.util.zip.ZipEntry? = null
-    var bestRank = -1
-    val entries = zip.entries()
-    while (entries.hasMoreElements()) {
-        val entry = entries.nextElement()
-        if (entry.isDirectory) continue
-        if (entry.size > META_ICON_MAX_BYTES) continue
-        val rank = iconCandidateRank(entry.name)
-        if (rank > bestRank) {
-            bestRank = rank
-            bestEntry = entry
+private fun extractIconBase64(file: File): String {
+    if (file.extension.equals("apk", ignoreCase = true)) {
+        val fromApkParser = runCatching {
+            ApkFile(file).use { apk ->
+                apk.allIcons
+                    .asSequence()
+                    .mapNotNull { face ->
+                        val data = face.data ?: return@mapNotNull null
+                        if (data.isEmpty() || data.size > META_ICON_MAX_BYTES) return@mapNotNull null
+                        if (!isRasterImageBytes(data)) return@mapNotNull null
+                        data
+                    }
+                    .maxByOrNull { it.size }
+            }
+        }.getOrNull()
+        if (fromApkParser != null) {
+            return Base64.getEncoder().encodeToString(fromApkParser)
         }
     }
-    val chosen = bestEntry ?: return@use ""
-    val bytes = zip.getInputStream(chosen).use { it.readNBytes(META_ICON_MAX_BYTES + 1) }
-    if (bytes.isEmpty() || bytes.size > META_ICON_MAX_BYTES) "" else Base64.getEncoder().encodeToString(bytes)
+    return ZipFile(file).use { zip ->
+        var bestEntry: java.util.zip.ZipEntry? = null
+        var bestRank = -1
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val entry = entries.nextElement()
+            if (entry.isDirectory) continue
+            if (entry.size > META_ICON_MAX_BYTES) continue
+            val rank = iconCandidateRank(entry.name)
+            if (rank > bestRank) {
+                bestRank = rank
+                bestEntry = entry
+            }
+        }
+        val chosen = bestEntry ?: return@use ""
+        val bytes = zip.getInputStream(chosen).use { it.readNBytes(META_ICON_MAX_BYTES + 1) }
+        if (bytes.isEmpty() || bytes.size > META_ICON_MAX_BYTES) "" else Base64.getEncoder().encodeToString(bytes)
+    }
 }
 
 private fun readManifestXml(file: File, isApk: Boolean): String? {
@@ -809,16 +873,34 @@ private fun readManifestXml(file: File, isApk: Boolean): String? {
     return xml?.takeIf { it.length <= META_MANIFEST_MAX_BYTES }
 }
 
-private fun inspectMeta(file: File): JsonObject {
+internal fun inspectMeta(file: File): JsonObject {
     var hasExtensionFeature = false
     var libVersion = ""
     var libVersionCompatible = true
     var nsfw = false
     var iconBase64 = ""
+    var pkg = ""
+    var name = ""
+    var version = ""
+    var code = 0L
+    var lang = ""
     var error: String? = null
     try {
         require(file.isFile) { "Extension file not found" }
         val isApk = file.extension.equals("apk", ignoreCase = true)
+        if (isApk) {
+            runCatching {
+                ApkFile(file).use { apk ->
+                    val apkMeta = apk.apkMeta
+                    if (apkMeta != null) {
+                        pkg = apkMeta.packageName?.trim().orEmpty()
+                        name = apkMeta.label?.trim().orEmpty()
+                        version = apkMeta.versionName?.trim().orEmpty()
+                        code = apkMeta.versionCode ?: 0L
+                    }
+                }
+            }
+        }
         val manifestXml = readManifestXml(file, isApk)
         if (manifestXml != null) {
             val parser = DocumentBuilderFactory.newInstance().apply {
@@ -827,7 +909,26 @@ private fun inspectMeta(file: File): JsonObject {
             }.newDocumentBuilder()
             val doc = manifestXml.byteInputStream(Charsets.UTF_8).use { parser.parse(it) }
             val root = doc.documentElement
+            if (pkg.isEmpty()) {
+                pkg = root.getAttribute("package").trim()
+            }
             val versionName = root.androidAttr("versionName").trim()
+            if (version.isEmpty()) {
+                version = versionName
+            }
+            if (code == 0L) {
+                code = root.androidAttr("versionCode").trim().toLongOrNull() ?: 0L
+            }
+            if (name.isEmpty()) {
+                val apps = doc.getElementsByTagName("application")
+                if (apps.length > 0) {
+                    val appEl = apps.item(0) as? Element
+                    val appLabel = appEl?.androidAttr("label")?.trim().orEmpty()
+                    if (appLabel.isNotEmpty() && !appLabel.startsWith("@")) {
+                        name = appLabel
+                    }
+                }
+            }
 
             var hasFeatureTag = false
             val features = doc.getElementsByTagName("uses-feature")
@@ -884,6 +985,8 @@ private fun inspectMeta(file: File): JsonObject {
             error = "AndroidManifest.xml missing or exceeds size limit"
             libVersionCompatible = false
         }
+        name = cleanExtensionDisplayName(name)
+        lang = deriveExtensionLangFromPkg(pkg)
         iconBase64 = runCatching { extractIconBase64(file) }.getOrDefault("")
     } catch (e: Throwable) {
         if (e is VirtualMachineError || e is ThreadDeath) throw e
@@ -895,6 +998,11 @@ private fun inspectMeta(file: File): JsonObject {
         put("libVersionCompatible", libVersionCompatible)
         put("nsfw", nsfw)
         put("iconBase64", iconBase64)
+        put("pkg", pkg)
+        put("name", name)
+        put("version", version)
+        put("code", code)
+        put("lang", lang)
         if (error != null) put("error", error)
     }
 }
