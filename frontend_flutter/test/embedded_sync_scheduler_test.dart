@@ -690,4 +690,182 @@ void main() {
       expect(lib.secret('dav'), '');
     }, skip: !Platform.isWindows);
   });
+
+  group('A08/A09/B08/B09 Weekly schedules, WebDAV folder & progress', () {
+    test('B09 sanitizes dav.folder, rejects traversal, and resolves consistently',
+        () async {
+      expect(
+        () => lib.setDavFolder('../escape'),
+        throwsFormatException,
+      );
+      expect(
+        () => lib.setDavFolder('a/../../b'),
+        throwsFormatException,
+      );
+      expect(
+        () => lib.setDavFolder('folder?x=1'),
+        throwsFormatException,
+      );
+      expect(
+        () => lib.setDavFolder('https://evil.example/dir'),
+        throwsFormatException,
+      );
+
+      lib.configure('dav', 'https://dav.example.com/root', 'u', 'p',
+          folder: '  /Yomihime\\nested/./  ');
+      expect(lib.davFolder, 'Yomihime/nested');
+      expect(
+        lib.resolveDavFolderUri().toString(),
+        'https://dav.example.com/root/Yomihime/nested/',
+      );
+
+      // Empty dav.folder preserves legacy full URL without duplicating segments.
+      lib.configure('dav', 'https://dav.example.com/root/Yomihime', 'u', 'p',
+          folder: '');
+      expect(lib.davFolder, '');
+      expect(
+        lib.resolveDavFolderUri().toString(),
+        'https://dav.example.com/root/Yomihime/',
+      );
+
+      // Clearing dav endpoint clears dav.folder as well.
+      lib.setDavFolder('SubDir');
+      lib.configure('dav', '', '', '');
+      expect(lib.davFolder, '');
+    }, skip: !Platform.isWindows);
+
+    test('B09 testDavConnection, syncDav, and detectLegacyDavSync use dav.folder',
+        () async {
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      final seen = <String>[];
+      var propfindReturned404 = false;
+
+      srv.listen((r) async {
+        seen.add('${r.method} ${r.uri.path}');
+        if (r.method == 'PROPFIND' && !propfindReturned404) {
+          propfindReturned404 = true;
+          r.response.statusCode = 404;
+        } else if (r.method == 'MKCOL') {
+          r.response.statusCode = 201;
+        } else if (r.method == 'GET' &&
+            r.uri.path.endsWith('/yomihime-embedded.json')) {
+          r.response.headers.set('etag', '"v1"');
+          r.response.write(jsonEncode(_sampleSnapshot()));
+        } else if (r.method == 'PUT') {
+          await r.drain<void>();
+          r.response.statusCode = 204;
+        } else if (r.method == 'HEAD' &&
+            r.uri.path.endsWith('/yomihime_sync.tachibk')) {
+          r.response.headers.set('etag', '"legacy-1"');
+          r.response.statusCode = 200;
+        } else {
+          r.response.statusCode = 404;
+        }
+        await r.response.close();
+      });
+
+      lib.configure('dav', 'http://127.0.0.1:${srv.port}/dav', 'reader', 'pw',
+          folder: 'Yomihime/win');
+      final testMsg = await lib.testDavConnection();
+      expect(testMsg, contains('已创建'));
+      expect(seen, contains('PROPFIND /dav/Yomihime/win/'));
+      expect(seen, contains('MKCOL /dav/Yomihime/'));
+      expect(seen, contains('MKCOL /dav/Yomihime/win/'));
+
+      final legacy = await lib.detectLegacyDavSync();
+      expect(legacy, isNotNull);
+      expect(legacy!['url'],
+          'http://127.0.0.1:${srv.port}/dav/Yomihime/win/yomihime_sync.tachibk');
+
+      final stages = <String>[];
+      await lib.syncDav(onProgress: (_, stage) => stages.add(stage));
+      expect(seen, contains('GET /dav/Yomihime/win/yomihime-embedded.json'));
+      expect(seen, contains('PUT /dav/Yomihime/win/yomihime-embedded.json'));
+      expect(stages, ['backing up', 'downloading', 'merging', 'uploading', 'done']);
+    }, skip: !Platform.isWindows);
+
+    test('B08 dav.showProgress persists and restoreOnly reports progress with zero PUT',
+        () async {
+      expect(lib.showDavProgress, isTrue);
+      lib.setShowDavProgress(false);
+      expect(lib.showDavProgress, isFalse);
+      expect(lib.option('dav.showProgress'), '0');
+
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      var puts = 0;
+      srv.listen((r) async {
+        if (r.method == 'PUT') puts++;
+        if (r.method == 'GET') {
+          r.response.write(jsonEncode(_sampleSnapshot(title: 'RestoreOnly')));
+        } else {
+          r.response.statusCode = 204;
+        }
+        await r.response.close();
+      });
+
+      lib.configure('dav', 'http://127.0.0.1:${srv.port}/dav', 'reader', 'pw');
+      final stages = <String>[];
+      final count = await lib.syncDav(
+        restoreOnly: true,
+        onProgress: (_, stage) => stages.add(stage),
+      );
+      expect(count, 1);
+      expect(puts, 0);
+      expect(stages, ['backing up', 'downloading', 'merging', 'done']);
+    }, skip: !Platform.isWindows);
+
+    test('A08/A09 168h weekly backup and WebDAV run independently on simulated clock',
+        () async {
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      var davHits = 0;
+      srv.listen((r) async {
+        davHits++;
+        if (r.method == 'GET') {
+          r.response.statusCode = 404;
+        } else if (r.method == 'PUT') {
+          await r.drain<void>();
+          r.response.statusCode = 201;
+        }
+        await r.response.close();
+      });
+
+      var now = DateTime.utc(2026, 6, 1, 9, 0, 0);
+      lib.configure('dav', 'http://127.0.0.1:${srv.port}/dav', 'u', 'p');
+      lib.setOption('interval.backup', '168');
+      lib.setOption('interval.dav', '0');
+
+      // Run 1: backup due, dav disabled -> zero network requests.
+      await lib.runTasks(now: () => now);
+      expect(davHits, 0);
+      final backupsDir = Directory('${dir.path}/backups');
+      expect(backupsDir.listSync().whereType<File>().length, 1);
+      final runBackup = lib.option('run.backup');
+      expect(runBackup, isNotEmpty);
+
+      // Simulate restart with fresh Library instance: not yet due (167h later).
+      await lib.host.close();
+      lib.dispose();
+      lib = Library(dir);
+      now = now.add(const Duration(hours: 167));
+      await lib.runTasks(now: () => now);
+      expect(backupsDir.listSync().whereType<File>().length, 1);
+      expect(davHits, 0);
+
+      // Enable dav weekly (168h); backup still not due (167h), dav never ran -> only dav runs.
+      lib.setOption('interval.dav', '168');
+      await lib.runTasks(now: () => now);
+      expect(backupsDir.listSync().whereType<File>().length, 2); // syncDav pre-backup
+      expect(davHits, 2); // GET + PUT
+
+      // +1h later (168h since backup, 1h since dav) -> only backup runs, zero new dav hits.
+      final hitsBefore = davHits;
+      now = now.add(const Duration(hours: 1));
+      await lib.runTasks(now: () => now);
+      expect(davHits, hitsBefore);
+      expect(backupsDir.listSync().whereType<File>().length, 3);
+    }, skip: !Platform.isWindows);
+  });
 }

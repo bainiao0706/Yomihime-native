@@ -1032,42 +1032,108 @@ extension _Controls on _Shelf {
       }, anchor: _filterAnchor, tabs: const ['筛选', '排序', '显示', '分组']);
 
   Future<void> account(String key, String name) async {
-    var address = lib.option(key), user = lib.option('${key}User'), pass = '';
-    await panel(
-        name,
-        (s) => [
-              Text(key == 'dav'
-                  ? '填写已有 WebDAV 文件夹的 HTTPS 地址。同步在线收藏、分类、书签和进度。同步文件为明文，仅使用可信的私有目录。'
-                  : '使用 KOReader 进度同步服务，按本地 CBZ / ZIP 的文件名或文件内容 MD5 匹配章节。'),
-              TextFormField(
-                  initialValue: address,
-                  decoration: const InputDecoration(labelText: '服务地址'),
-                  onChanged: (v) => address = v.trim()),
-              TextFormField(
-                  initialValue: user,
-                  decoration: const InputDecoration(labelText: '用户名'),
-                  onChanged: (v) => user = v.trim()),
-              TextFormField(
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                      labelText: '密码', helperText: '地址和用户名未变时，留空保留原密码'),
-                  onChanged: (v) => pass = v),
-              const SizedBox(height: 16),
-              FilledButton(
-                  onPressed: () => s.work(() async {
-                        lib.configure(key, address, user, pass);
-                        s.close();
-                        return null;
-                      }),
-                  child: const Text('保存')),
-              TextButton(
-                  onPressed: () => s.work(() async {
-                        lib.configure(key, '', '', '');
-                        s.close();
-                        return null;
-                      }),
-                  child: const Text('移除配置'))
-            ]);
+    var address = lib.option(key),
+        user = lib.option('${key}User'),
+        folder = key == 'dav' ? lib.davFolder : '',
+        pass = '';
+    var obscurePassword = true;
+    await panel(name, (s) {
+      String? previewTarget;
+      if (key == 'dav' && address.trim().isNotEmpty) {
+        try {
+          previewTarget = lib
+              .resolveDavFolderUri(baseUrl: address.trim(), folder: folder)
+              .toString();
+        } catch (e) {
+          previewTarget = '路径无效：$e';
+        }
+      }
+      return [
+        Text(key == 'dav'
+            ? '填写 WebDAV 服务器 HTTPS 根地址，并可选填写相对数据文件夹。同步在线收藏、分类、书签和进度。同步文件为明文，仅使用可信的私有目录。'
+            : '使用 KOReader 进度同步服务，按本地 CBZ / ZIP 的文件名或文件内容 MD5 匹配章节。'),
+        TextFormField(
+            initialValue: address,
+            decoration: InputDecoration(
+                labelText: '服务地址',
+                hintText: key == 'dav' ? 'https://dav.example.com/dav' : null),
+            onChanged: (v) {
+              address = v.trim();
+              s.update();
+            }),
+        if (key == 'dav') ...[
+          TextFormField(
+              initialValue: folder,
+              decoration: const InputDecoration(
+                labelText: '数据文件夹（可选相对路径）',
+                hintText: '例如 Yomihime（留空直接使用服务器地址）',
+              ),
+              onChanged: (v) {
+                folder = v;
+                s.update();
+              }),
+          if (previewTarget != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '目标目录：$previewTarget',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+        ],
+        TextFormField(
+            initialValue: user,
+            decoration: const InputDecoration(labelText: '用户名'),
+            onChanged: (v) => user = v.trim()),
+        TextFormField(
+            obscureText: obscurePassword,
+            decoration: InputDecoration(
+              labelText: '密码',
+              helperText: '地址和用户名未变时，留空保留原密码',
+              suffixIcon: IconButton(
+                tooltip: obscurePassword ? '显示密码' : '隐藏密码',
+                icon: Icon(
+                  obscurePassword
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                  size: 18,
+                ),
+                onPressed: () {
+                  obscurePassword = !obscurePassword;
+                  s.update();
+                },
+              ),
+            ),
+            onChanged: (v) => pass = v),
+        const SizedBox(height: 16),
+        FilledButton(
+            onPressed: () => s.work(() async {
+                  lib.configure(
+                    key,
+                    address,
+                    user,
+                    pass,
+                    folder: key == 'dav' ? folder : null,
+                  );
+                  s.close();
+                  return null;
+                }),
+            child: const Text('保存')),
+        TextButton(
+            onPressed: () => s.work(() async {
+                  lib.configure(
+                    key,
+                    '',
+                    '',
+                    '',
+                    folder: key == 'dav' ? '' : null,
+                  );
+                  s.close();
+                  return null;
+                }),
+            child: const Text('移除配置'))
+      ];
+    });
   }
 
   Future<bool> _showLegacyDavPreviewDialog(JsonMap preview) async {
@@ -1301,6 +1367,55 @@ extension _Controls on _Shelf {
     JsonMap? legacyDavInfo;
     var restoreFavorites = false;
     var manualRestore = false;
+    Future<int> runDavWithProgress(
+      _PanelState s, {
+      bool forceOverwrite = false,
+      bool restoreOnly = false,
+    }) async {
+      davPushing = true;
+      davProgress = 0.0;
+      davStage = '准备中';
+      s.update();
+      try {
+        return await lib.syncDav(
+          forceOverwrite: forceOverwrite,
+          restoreOnly: restoreOnly,
+          onProgress: (progress, stage) {
+            davProgress = progress.clamp(0.0, 1.0);
+            davStage = switch (stage) {
+              'backing up' => '正在备份本机数据…',
+              'downloading' =>
+                forceOverwrite ? '正在检查远端文件…' : '正在读取远端文件…',
+              'merging' => forceOverwrite
+                  ? '正在准备覆盖载荷…'
+                  : restoreOnly
+                      ? '正在合并远端数据（只读恢复）…'
+                      : '正在合并书架数据…',
+              'uploading' =>
+                forceOverwrite ? '正在上传覆盖远端…' : '正在上传同步文件…',
+              'done' => '已完成',
+              _ => stage,
+            };
+            s.update();
+          },
+        );
+      } finally {
+        davPushing = false;
+        davProgress = 0.0;
+        davStage = '';
+        s.update();
+      }
+    }
+
+    String davSubtitle() {
+      if (lib.option('dav').isEmpty) return '未配置';
+      try {
+        return lib.resolveDavFolderUri().toString();
+      } catch (_) {
+        return lib.option('dav');
+      }
+    }
+
     return panel(
         section ?? '同步、备份与定时任务',
         (s) => [
@@ -1308,12 +1423,11 @@ extension _Controls on _Shelf {
                 _heading('在线书架'),
                 ListTile(
                     title: const Text('WebDAV 设置'),
-                    subtitle: Text(
-                        lib.option('dav').isEmpty ? '未配置' : lib.option('dav')),
+                    subtitle: Text(davSubtitle()),
                     onTap: () => account('dav', 'WebDAV')),
                 ListTile(
                     title: const Text('测试 WebDAV 连接'),
-                    subtitle: const Text('检查服务连通性与远端目录权限'),
+                    subtitle: const Text('检查服务连通性与远端目录权限（缺失时自动创建相对数据目录）'),
                     leading: const Icon(Icons.network_check_outlined),
                     onTap: () =>
                         s.work(() async => await lib.testDavConnection())),
@@ -1321,6 +1435,8 @@ extension _Controls on _Shelf {
                     title: const Text('合并并同步'),
                     subtitle: Text([
                       '上次成功 · ${lib.option("lastDav", "暂无")}',
+                      if (lib.option("lastDavAttempt").isNotEmpty)
+                        '最近尝试 · ${lib.option("lastDavAttempt")}',
                       if (lib.option("lastDavError").isNotEmpty)
                         '最近失败 · ${lib.option("lastDavError")}',
                       if (lib.option("lastDavSkew").isNotEmpty)
@@ -1332,7 +1448,8 @@ extension _Controls on _Shelf {
                               '先备份本机资料，再合并远端书籍和分类，保留较新的阅读进度。不会上传插件、账号或下载文件。')) {
                             return null;
                           }
-                          return '同步完成，读取远端 ${await lib.syncDav()} 本';
+                          final count = await runDavWithProgress(s);
+                          return '同步完成，读取远端 $count 本';
                         })),
                 ListTile(
                     title: const Text('从云端恢复'),
@@ -1343,7 +1460,9 @@ extension _Controls on _Shelf {
                               '从云端恢复？', '将远端在线书架与本地合并，保留较新的进度。')) {
                             return null;
                           }
-                          return '已从远端恢复 ${await lib.syncDav(restoreOnly: true)} 本';
+                          final count =
+                              await runDavWithProgress(s, restoreOnly: true);
+                          return '已从远端恢复 $count 本';
                         })),
                 ListTile(
                     title: const Text('强制覆盖远端'),
@@ -1356,33 +1475,19 @@ extension _Controls on _Shelf {
                           )) {
                             return null;
                           }
-                          davPushing = true;
-                          davProgress = 0.0;
-                          davStage = '准备中';
-                          s.update();
-                          try {
-                            await lib.syncDav(
-                              forceOverwrite: true,
-                              onProgress: (progress, stage) {
-                                davProgress = progress.clamp(0.0, 1.0);
-                                davStage = switch (stage) {
-                                  'backing up' => '正在备份本机数据…',
-                                  'downloading' => '正在检查远端文件…',
-                                  'merging' => '正在准备覆盖载荷…',
-                                  'uploading' => '正在上传覆盖远端…',
-                                  'done' => '已完成',
-                                  _ => stage,
-                                };
-                                s.update();
-                              },
-                            );
-                            return '已强制覆盖远端 WebDAV 文件';
-                          } finally {
-                            davPushing = false;
-                            s.update();
-                          }
+                          await runDavWithProgress(s, forceOverwrite: true);
+                          return '已强制覆盖远端 WebDAV 文件';
                         })),
-                if (davPushing)
+                SwitchListTile(
+                  title: const Text('显示同步进度'),
+                  subtitle: const Text('关闭后仅隐藏进度条显示，不影响同步与备份'),
+                  value: lib.showDavProgress,
+                  onChanged: (v) {
+                    lib.setShowDavProgress(v);
+                    s.update();
+                  },
+                ),
+                if (davPushing && lib.showDavProgress)
                   Padding(
                     padding:
                         const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -1921,10 +2026,32 @@ extension _Controls on _Shelf {
                 }.entries)
                   _choice(
                       task.value,
-                      ['关闭', '1 小时', '6 小时', '12 小时', '24 小时', '72 小时'],
-                      lib.option('interval.${task.key}', '0') == '0'
-                          ? '关闭'
-                          : '${lib.option("interval.${task.key}")} 小时', (v) {
+                      (task.key == 'backup' || task.key == 'dav')
+                          ? const [
+                              '关闭',
+                              '1 小时',
+                              '6 小时',
+                              '12 小时',
+                              '24 小时',
+                              '72 小时',
+                              '168 小时（每周）',
+                            ]
+                          : const [
+                              '关闭',
+                              '1 小时',
+                              '6 小时',
+                              '12 小时',
+                              '24 小时',
+                              '72 小时',
+                            ],
+                      switch (lib.option('interval.${task.key}', '0')) {
+                        '0' => '关闭',
+                        '168' =>
+                          (task.key == 'backup' || task.key == 'dav')
+                              ? '168 小时（每周）'
+                              : '168 小时',
+                        final other => '$other 小时',
+                      }, (v) {
                     lib.setOption('interval.${task.key}',
                         v == '关闭' ? '0' : v.split(' ').first);
                     s.update();

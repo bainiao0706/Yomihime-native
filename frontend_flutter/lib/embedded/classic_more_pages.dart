@@ -1877,6 +1877,23 @@ class _EmbeddedSyncBackupPageState extends State<EmbeddedSyncBackupPage> {
   Widget build(BuildContext context) {
     final lib = widget.library;
     final davUrl = lib.option('dav');
+    final davTarget = (() {
+      if (davUrl.isEmpty) return '';
+      try {
+        return lib.resolveDavFolderUri().toString();
+      } catch (_) {
+        return davUrl;
+      }
+    })();
+    final davLastError = lib.option('lastDavError');
+    final davLastSuccess = lib.option('lastDav');
+    final backupInterval = lib.option('interval.backup', '0');
+    final davInterval = lib.option('interval.dav', '0');
+    String intervalLabel(String hours) => switch (hours) {
+          '0' || '' => '关闭',
+          '168' => '每周（168 小时）',
+          _ => '$hours 小时',
+        };
     final koUrl = lib.option('ko');
     final koPolicyText = switch (lib.koPolicy) {
       'disabled' => '关闭',
@@ -1919,8 +1936,16 @@ class _EmbeddedSyncBackupPageState extends State<EmbeddedSyncBackupPage> {
                           TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                     ),
                     subtitle: Text(
-                      davUrl.isEmpty ? '未配置 WebDAV 服务器' : davUrl,
-                      maxLines: 1,
+                      davUrl.isEmpty
+                          ? '未配置 WebDAV 服务器'
+                          : [
+                              davTarget,
+                              if (davLastError.isNotEmpty) '最近失败：$davLastError',
+                              if (davLastError.isEmpty &&
+                                  davLastSuccess.isNotEmpty)
+                                '上次成功：$davLastSuccess',
+                            ].join(' · '),
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded),
@@ -2041,10 +2066,13 @@ class _EmbeddedSyncBackupPageState extends State<EmbeddedSyncBackupPage> {
                           TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                     ),
                     subtitle: Text(
-                      lib.option('taskStatus').isEmpty
-                          ? '按需配置周期任务'
-                          : lib.option('taskStatus'),
-                      maxLines: 1,
+                      [
+                        '备份：${intervalLabel(backupInterval)}',
+                        'WebDAV：${intervalLabel(davInterval)}',
+                        if (lib.option('taskStatus').isNotEmpty)
+                          lib.option('taskStatus'),
+                      ].join(' · '),
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded),

@@ -892,6 +892,62 @@ extension LocalSync on Library {
     return result;
   }
 
+  static String sanitizeDavFolder(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains('://') ||
+        trimmed.contains(':') ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(trimmed)) {
+      throw const FormatException('数据文件夹只能填写安全的相对路径，不能包含查询参数、冒号或控制字符');
+    }
+    final normalized = <String>[];
+    for (final segment in trimmed.split(RegExp(r'[/\\]+'))) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        throw const FormatException('数据文件夹不能包含 ".."，以防越出根目录');
+      }
+      normalized.add(segment);
+    }
+    return normalized.join('/');
+  }
+
+  String get davFolder => option('dav.folder');
+
+  void setDavFolder(String folder) {
+    setOption('dav.folder', sanitizeDavFolder(folder));
+    _changed();
+  }
+
+  bool get showDavProgress => option('dav.showProgress', '1') != '0';
+
+  void setShowDavProgress(bool value) {
+    setOption('dav.showProgress', value ? '1' : '0');
+    _changed();
+  }
+
+  Uri resolveDavFolderUri({String? baseUrl, String? folder}) {
+    final base = checkedEndpoint(baseUrl ?? option('dav'));
+    if (base.hasQuery || base.hasFragment) {
+      throw const FormatException('请填写现有 WebDAV 文件夹');
+    }
+    final cleanFolder = sanitizeDavFolder(folder ?? option('dav.folder'));
+    final baseSegments = base.pathSegments.where((s) => s.isNotEmpty).toList();
+    final folderSegments =
+        cleanFolder.isEmpty ? const <String>[] : cleanFolder.split('/');
+    final merged = [...baseSegments, ...folderSegments];
+    return base.replace(
+      pathSegments: merged.isEmpty ? const [''] : [...merged, ''],
+    );
+  }
+
+  Uri _davFileUri(String fileName, {String? baseUrl, String? folder}) {
+    final dir = resolveDavFolderUri(baseUrl: baseUrl, folder: folder);
+    final segments = dir.pathSegments.where((s) => s.isNotEmpty).toList();
+    return dir.replace(pathSegments: [...segments, fileName]);
+  }
+
   Future<int> syncDav({
     DateTime Function()? now,
     void Function(double progress, String stage)? onProgress,
@@ -904,13 +960,7 @@ extension LocalSync on Library {
         setOption('lastDavAttempt', clockNow.toString());
         try {
           if (restoreOnly && forceOverwrite) throw ArgumentError('不能同时恢复和覆盖远端');
-          final folder = checkedEndpoint(option('dav'));
-          if (folder.hasQuery) {
-            throw const FormatException('请填写现有 WebDAV 文件夹');
-          }
-          final uri = folder.replace(
-              path:
-                  '${folder.path.replaceFirst(RegExp(r"/+$"), "")}/yomihime-embedded.json');
+          final uri = _davFileUri('yomihime-embedded.json');
           final user = option('davUser');
           final headers = <String, String>{
             if (user.isNotEmpty)
@@ -1037,12 +1087,7 @@ extension LocalSync on Library {
       });
 
   ({Uri uri, Map<String, String> headers}) _legacyDavTarget() {
-    final folder = checkedEndpoint(option('dav'));
-    if (folder.hasQuery) {
-      throw const FormatException('请填写现有 WebDAV 文件夹');
-    }
-    final basePath = folder.path.replaceFirst(RegExp(r'/+$'), '');
-    final uri = folder.replace(path: '$basePath/yomihime_sync.tachibk');
+    final uri = _davFileUri('yomihime_sync.tachibk');
     final user = option('davUser');
     final headers = <String, String>{
       if (user.isNotEmpty)
@@ -2752,12 +2797,12 @@ extension LocalSync on Library {
   }
 
   Future<String> testDavConnection({bool createMissingDir = true}) async {
-    final folder = checkedEndpoint(option('dav'));
-    if (folder.hasQuery) {
+    final base = checkedEndpoint(option('dav'));
+    if (base.hasQuery || base.hasFragment) {
       throw const FormatException('请填写现有 WebDAV 文件夹');
     }
-    final basePath = folder.path.replaceFirst(RegExp(r'/+$'), '');
-    final uri = folder.replace(path: basePath.isEmpty ? '/' : '$basePath/');
+    final cleanFolder = sanitizeDavFolder(option('dav.folder'));
+    final uri = resolveDavFolderUri();
     final user = option('davUser');
     final headers = <String, String>{
       if (user.isNotEmpty)
@@ -2782,27 +2827,44 @@ extension LocalSync on Library {
       throw StateError('WebDAV 身份验证或权限失败（HTTP ${r.status}），请检查用户名和密码');
     }
     if (r.status == 404 && createMissingDir) {
-      final Reply mk;
-      try {
-        mk = await exchange(
-          uri,
-          method: 'MKCOL',
-          headers: headers,
-          limit: 1024 * 1024,
-        );
-      } on TimeoutException {
-        throw StateError('WebDAV 创建目录超时，请稍后重试');
+      final baseSegments = base.pathSegments.where((s) => s.isNotEmpty).toList();
+      final folderSegments =
+          cleanFolder.isEmpty ? const <String>[] : cleanFolder.split('/');
+      final targets = <Uri>[];
+      if (folderSegments.isEmpty) {
+        targets.add(uri);
+      } else {
+        final current = <String>[...baseSegments];
+        for (final seg in folderSegments) {
+          current.add(seg);
+          targets.add(base.replace(pathSegments: [...current, '']));
+        }
       }
-      if (mk.status == 401 || mk.status == 403) {
-        throw StateError('WebDAV 创建目录失败：身份验证或权限不足（HTTP ${mk.status}）');
+      for (final target in targets) {
+        final Reply mk;
+        try {
+          mk = await exchange(
+            target,
+            method: 'MKCOL',
+            headers: headers,
+            limit: 1024 * 1024,
+          );
+        } on TimeoutException {
+          throw StateError('WebDAV 创建目录超时，请稍后重试');
+        }
+        if (mk.status == 401 || mk.status == 403) {
+          throw StateError('WebDAV 创建目录失败：身份验证或权限不足（HTTP ${mk.status}）');
+        }
+        if (mk.status == 200 ||
+            mk.status == 201 ||
+            mk.status == 204 ||
+            mk.status == 301 ||
+            mk.status == 405) {
+          continue;
+        }
+        throw StateError('WebDAV 创建目录失败（HTTP ${mk.status}）');
       }
-      if (mk.status == 200 ||
-          mk.status == 201 ||
-          mk.status == 204 ||
-          mk.status == 405) {
-        return '已创建 WebDAV 目录并验证连接';
-      }
-      throw StateError('WebDAV 创建目录失败（HTTP ${mk.status}）');
+      return '已创建 WebDAV 目录并验证连接';
     }
     if (r.status == 404) {
       throw StateError('WebDAV 目录不存在（HTTP 404）');
@@ -2989,10 +3051,21 @@ extension LocalSync on Library {
         return '已同步到第 $next 页';
       });
 
-  void configure(String type, String endpoint, String user, String password) {
-    if (endpoint.isNotEmpty && checkedEndpoint(endpoint).hasQuery) {
-      throw const FormatException('请填写无查询参数的服务地址');
+  void configure(
+    String type,
+    String endpoint,
+    String user,
+    String password, {
+    String? folder,
+  }) {
+    if (endpoint.isNotEmpty) {
+      final parsed = checkedEndpoint(endpoint);
+      if (parsed.hasQuery || parsed.hasFragment) {
+        throw const FormatException('请填写无查询参数的服务地址');
+      }
     }
+    final cleanFolder =
+        type == 'dav' && folder != null ? sanitizeDavFolder(folder) : null;
     _transaction(() {
       if (type == 'ko' && option('device').isEmpty) {
         setOption(
@@ -3016,6 +3089,13 @@ extension LocalSync on Library {
       }
       setOption(type, endpoint);
       setOption('${type}User', user);
+      if (type == 'dav') {
+        if (endpoint.isEmpty) {
+          setOption('dav.folder', '');
+        } else if (cleanFolder != null) {
+          setOption('dav.folder', cleanFolder);
+        }
+      }
     });
   }
 
