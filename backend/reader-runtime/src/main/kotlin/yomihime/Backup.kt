@@ -31,8 +31,10 @@ import kotlinx.serialization.protobuf.ProtoNumber
     @ProtoNumber(9) val cover: String = "",
     @ProtoNumber(16) val chapters: List<Chapter> = emptyList(),
     @ProtoNumber(17) val categories: List<Int> = emptyList(),
+    @ProtoNumber(18) val tracking: List<Tracking> = emptyList(),
     @ProtoNumber(100) val favorite: Boolean = true,
     @ProtoNumber(104) val history: List<Visit> = emptyList(),
+    @ProtoNumber(109) val notes: String = "",
 )
 @Serializable private data class Chapter(
     @ProtoNumber(1) val url: String = "",
@@ -46,6 +48,31 @@ import kotlinx.serialization.protobuf.ProtoNumber
     @ProtoNumber(1) val url: String = "",
     @ProtoNumber(2) val timestamp: Long = 0,
 )
+@Serializable private data class Tracking(
+    @ProtoNumber(1) val syncId: Int = 0,
+    @ProtoNumber(2) val libraryId: Long = 0L,
+    @ProtoNumber(3) val mediaIdInt: Int = 0,
+    @ProtoNumber(5) val title: String = "",
+    @ProtoNumber(6) val lastChapterRead: Float = 0f,
+    @ProtoNumber(8) val score: Float = 0f,
+    @ProtoNumber(9) val status: Int = 0,
+    @ProtoNumber(10) val startedReadingDate: Long = 0L,
+    @ProtoNumber(11) val finishedReadingDate: Long = 0L,
+    @ProtoNumber(12) val private: Boolean = false,
+    @ProtoNumber(100) val mediaId: Long = 0L,
+)
+
+private val SYNC_ID_TO_SERVICE = mapOf(
+    1 to "mal",
+    2 to "anilist",
+    3 to "kitsu",
+    4 to "shikimori",
+    5 to "bangumi",
+    6 to "mangaupdates",
+    7 to "mangabaka",
+)
+
+private val SERVICE_TO_SYNC_ID = SYNC_ID_TO_SERVICE.entries.associate { (id, svc) -> svc to id }
 
 fun readBackup(file: File): JsonObject {
     require(file.isFile) { "Backup file not found" }
@@ -80,8 +107,28 @@ fun readBackup(file: File): JsonObject {
                     put("title", b.title.ifBlank { b.url })
                     put("url", b.url)
                     put("cover", b.cover)
+                    put("note", b.notes)
                     putJsonArray("labels") {
                         b.categories.mapNotNull { labels[it] }.filter { it.isNotBlank() }.distinct().forEach { add(it) }
+                    }
+                    putJsonArray("tracking") {
+                        b.tracking.forEach { t ->
+                            val mediaId = if (t.mediaId > 0L) t.mediaId else t.mediaIdInt.toLong()
+                            if (t.syncId <= 0 || mediaId <= 0L) return@forEach
+                            addJsonObject {
+                                put("syncId", t.syncId)
+                                SYNC_ID_TO_SERVICE[t.syncId]?.let { put("service", it) }
+                                put("libraryId", t.libraryId)
+                                put("mediaId", mediaId)
+                                put("title", t.title)
+                                put("lastChapterRead", t.lastChapterRead)
+                                put("status", t.status)
+                                put("score", t.score)
+                                put("startedReadingDate", t.startedReadingDate)
+                                put("finishedReadingDate", t.finishedReadingDate)
+                                put("private", t.private)
+                            }
+                        }
                     }
                     putJsonArray("chapters") {
                         b.chapters
@@ -116,6 +163,12 @@ private fun JsonObject.intOr(key: String, default: Int = 0): Int =
 private fun JsonObject.longOr(key: String, default: Long = 0L): Long =
     (this[key] as? JsonPrimitive)?.longOrNull ?: default
 
+private fun JsonObject.floatOr(key: String, default: Float = 0f): Float =
+    (this[key] as? JsonPrimitive)?.floatOrNull?.takeIf { it.isFinite() } ?: default
+
+private fun JsonObject.boolOr(key: String, default: Boolean = false): Boolean =
+    (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
+
 fun writeBackup(file: File, payload: JsonObject): Int {
     val rawBooks = payload["books"] as? JsonArray ?: JsonArray(emptyList())
     data class ParsedBook(
@@ -123,9 +176,11 @@ fun writeBackup(file: File, payload: JsonObject): Int {
         val url: String,
         val title: String,
         val cover: String,
+        val notes: String,
         val labels: List<String>,
         val chapters: List<Chapter>,
         val history: List<Visit>,
+        val tracking: List<Tracking>,
     )
 
     val parsed = mutableListOf<ParsedBook>()
@@ -140,6 +195,7 @@ fun writeBackup(file: File, payload: JsonObject): Int {
         if (url.isBlank()) continue
         val title = obj.str("title").ifBlank { url }
         val cover = obj.str("cover")
+        val notes = obj.str("note").ifEmpty { obj.str("notes") }
         val labels = (obj["labels"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
             ?.filter { it.isNotBlank() }
@@ -175,15 +231,41 @@ fun writeBackup(file: File, payload: JsonObject): Int {
                 }
             }
         }
+        val rawTracking = ((obj["tracking"] as? JsonArray) ?: (obj["tracks"] as? JsonArray))
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+        val tracking = rawTracking.mapNotNull { tr ->
+            val syncId = tr.intOr("syncId", 0).takeIf { it > 0 }
+                ?: SERVICE_TO_SYNC_ID[tr.str("service").trim().lowercase()]
+                ?: return@mapNotNull null
+            val mediaId = tr.longOr("mediaId", 0L).takeIf { it > 0L }
+                ?: tr.longOr("media", 0L).takeIf { it > 0L }
+                ?: return@mapNotNull null
+            Tracking(
+                syncId = syncId,
+                libraryId = tr.longOr("libraryId", 0L),
+                mediaIdInt = if (mediaId in 1L..Int.MAX_VALUE.toLong()) mediaId.toInt() else 0,
+                title = tr.str("title"),
+                lastChapterRead = tr.floatOr("lastChapterRead", tr.floatOr("synced", 0f)).coerceAtLeast(0f),
+                score = tr.floatOr("score", 0f).coerceAtLeast(0f),
+                status = tr.intOr("status", 0),
+                startedReadingDate = tr.longOr("startedReadingDate", 0L).coerceAtLeast(0L),
+                finishedReadingDate = tr.longOr("finishedReadingDate", 0L).coerceAtLeast(0L),
+                private = tr.boolOr("private", false),
+                mediaId = mediaId,
+            )
+        }
         parsed.add(
             ParsedBook(
                 source = sourceLong,
                 url = url,
                 title = title,
                 cover = cover,
+                notes = notes,
                 labels = labels,
                 chapters = chapters,
                 history = history,
+                tracking = tracking,
             )
         )
     }
@@ -201,24 +283,29 @@ fun writeBackup(file: File, payload: JsonObject): Int {
             cover = b.cover,
             chapters = b.chapters,
             categories = b.labels.mapNotNull { categoryOrder[it] },
+            tracking = b.tracking,
             favorite = true,
             history = b.history,
+            notes = b.notes,
         )
     }
 
+    require(books.isNotEmpty()) { "No exportable online manga in backup" }
     val backup = Backup(books = books, categories = categories)
     val bytes = ProtoBuf.encodeToByteArray(Backup.serializer(), backup)
+    require(bytes.size <= 48 * 1024 * 1024) { "Backup exceeds import size limit" }
     val parentDir = file.absoluteFile.parentFile ?: File(".")
     parentDir.mkdirs()
     val tmpPath = Files.createTempFile(parentDir.toPath(), ".${file.name}.", ".tmp")
     try {
         FileOutputStream(tmpPath.toFile()).use { fos ->
             val out = BufferedOutputStream(fos)
-            val gz = GZIPOutputStream(out)
-            gz.write(bytes)
-            gz.finish()
-            out.flush()
-            fos.fd.sync()
+            GZIPOutputStream(out).use { gz ->
+                gz.write(bytes)
+                gz.finish()
+                gz.flush()
+                fos.fd.sync()
+            }
         }
         try {
             Files.move(

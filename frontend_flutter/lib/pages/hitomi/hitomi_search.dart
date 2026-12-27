@@ -1,6 +1,6 @@
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/network/hitomi_network/hitomi_main_network.dart';
 import 'package:pica_comic/network/hitomi_network/hitomi_models.dart';
@@ -246,7 +246,7 @@ class _HitomiSearchGridDelegate extends SliverGridDelegate {
 class _HitomiSearchComicTile extends ComicTile {
   final HitomiComicBrief comic;
 
-  const _HitomiSearchComicTile(this.comic, {super.key}) : super(sourceKey: 'hitomi');
+  const _HitomiSearchComicTile(this.comic) : super(sourceKey: 'hitomi');
 
   @override
   String get description => "${comic.type}    ${comic.lang}";

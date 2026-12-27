@@ -414,6 +414,10 @@ class ComicReadingPageLogic extends StateController {
   static int _getIndex(int initPage, [String? mode]) {
     final m = mode ?? appdata.settings[9];
     if (m == "5" || m == "6") {
+      if (appdata.implicitData[1] == '1') {
+        if (initPage <= 1) return 1;
+        return initPage % 2 == 0 ? initPage : initPage - 1;
+      }
       return initPage % 2 == 1 ? initPage : initPage - 1;
     } else {
       return initPage;
@@ -423,7 +427,9 @@ class ComicReadingPageLogic extends StateController {
   static int _getPage(int initPage, [String? mode]) {
     final m = mode ?? appdata.settings[9];
     if (m == "5" || m == "6") {
-      return (initPage + 1) ~/ 2;
+      return appdata.implicitData[1] == '1'
+          ? initPage ~/ 2 + 1
+          : (initPage + 1) ~/ 2;
     } else {
       return initPage;
     }
@@ -680,16 +686,22 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void jumpToPage(int i, [bool updateWidget = false]) {
+    if (_disposed || length <= 0) return;
     scrollController.resetSmoothScroll();
-    if (length <= 0) return;
     i = i.clamp(1, length);
     if (readingMethod == ReadingMethod.topToBottomContinuously) {
-      itemScrollController.jumpTo(index: i - 1);
+      if (itemScrollController.isAttached) {
+        itemScrollController.jumpTo(index: i - 1);
+      }
     } else if (!effectiveIsTwoPage) {
-      pageController.jumpToPage(i);
+      if (pageController.hasClients) {
+        pageController.jumpToPage(i);
+      }
     } else {
       var page = twoPageIndexFor(i);
-      pageController.jumpToPage(page);
+      if (pageController.hasClients) {
+        pageController.jumpToPage(page);
+      }
     }
     if (index != i) {
       index = i;
@@ -735,6 +747,7 @@ class ComicReadingPageLogic extends StateController {
       }
       return;
     }
+    reportReadingProgress(immediate: false);
     _invalidatePendingLoad();
     jumpToLastPageOnChapterLoad = false;
     stopAggressivePreload();
@@ -743,7 +756,7 @@ class ComicReadingPageLogic extends StateController {
     urls = [];
     isLoading = true;
     tools = false;
-    index = 1;
+    _index = 1;
     isOnChapterCommentsPage = false;
     replacePageController(1);
     _requestedPages.clear();
@@ -752,6 +765,7 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void jumpToChapter(int index) {
+    reportReadingProgress(immediate: false);
     _invalidatePendingLoad();
     jumpToLastPageOnChapterLoad = false;
     scrollController.resetSmoothScroll();
@@ -761,7 +775,7 @@ class ComicReadingPageLogic extends StateController {
     urls = [];
     isLoading = true;
     tools = false;
-    this.index = 1;
+    _index = 1;
     isOnChapterCommentsPage = false;
     replacePageController(1);
     _requestedPages.clear();
@@ -788,6 +802,7 @@ class ComicReadingPageLogic extends StateController {
       return;
     }
 
+    reportReadingProgress(immediate: false);
     _invalidatePendingLoad();
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
@@ -797,7 +812,7 @@ class ComicReadingPageLogic extends StateController {
     tools = false;
     isOnChapterCommentsPage = false;
     replacePageController(1);
-    index = 1;
+    _index = 1;
     _requestedPages.clear();
     clearPhotoViewControllers();
     jumpToLastPageOnChapterLoad = jumpToLast;
@@ -982,6 +997,7 @@ class ComicReadingPageLogic extends StateController {
     if (_disposed) return;
     _disposed = true;
     _invalidatePendingLoad();
+    data.dispose();
     jumpToLastPageOnChapterLoad = false;
     isReaderActive = false;
     _gamepadBtnSub?.cancel();
@@ -1003,8 +1019,12 @@ class ComicReadingPageLogic extends StateController {
     jumpToLastPageOnChapterLoad = false;
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
-    pageController.dispose();
-    scrollController.dispose();
+    final oldPageController = pageController;
+    final oldScrollController = scrollController;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      oldPageController.dispose();
+      oldScrollController.dispose();
+    });
     pageController = _createPageController(1);
     itemScrollController = ItemScrollController();
     itemScrollListener = ItemPositionsListener.create();
@@ -1013,7 +1033,7 @@ class ComicReadingPageLogic extends StateController {
     clearPhotoViewControllers();
     noScroll = false;
     currentScale = 1.0;
-    index = 1;
+    _index = 1;
     urls.clear();
     isLoading = true;
     tools = false;
@@ -1023,40 +1043,58 @@ class ComicReadingPageLogic extends StateController {
   }
 
   bool isFullScreen = false;
+  bool _togglingFullscreen = false;
+  bool _pendingExitFullscreen = false;
   Rect? _preFullscreenRect;
   bool _wasMaximized = false;
 
   void fullscreen() async {
-    if (App.isDesktop) {
-      if (isFullScreen) {
-        isFullScreen = false;
-        await windowManager.setFullScreen(false);
-        if (_wasMaximized) {
-          await windowManager.maximize();
-        } else if (_preFullscreenRect != null) {
-          await windowManager.setBounds(_preFullscreenRect!);
+    if (_togglingFullscreen) {
+      if (!isFullScreen) return;
+      _pendingExitFullscreen = true;
+      return;
+    }
+    _togglingFullscreen = true;
+    try {
+      if (App.isDesktop) {
+        if (isFullScreen) {
+          isFullScreen = false;
+          await windowManager.setFullScreen(false);
+          if (_wasMaximized) {
+            await windowManager.maximize();
+          } else if (_preFullscreenRect != null) {
+            await windowManager.setBounds(_preFullscreenRect!);
+          }
+        } else {
+          isFullScreen = true;
+          _wasMaximized = await windowManager.isMaximized();
+          if (!_wasMaximized) {
+            _preFullscreenRect = await windowManager.getBounds();
+          }
+          await windowManager.setFullScreen(true);
         }
       } else {
-        isFullScreen = true;
-        _wasMaximized = await windowManager.isMaximized();
-        if (!_wasMaximized) {
-          _preFullscreenRect = await windowManager.getBounds();
+        const channel = MethodChannel("pica_comic/full_screen");
+        channel.invokeMethod("set", !isFullScreen);
+        isFullScreen = !isFullScreen;
+      }
+      try {
+        final ctx = App.globalContext;
+        if (ctx != null && ctx.mounted) {
+          WindowFrame.of(ctx).setWindowFrame(!isFullScreen);
         }
-        await windowManager.setFullScreen(true);
+      } catch (_) {}
+      if (!_disposed) {
+        focusNode.requestFocus();
       }
-    } else {
-      const channel = MethodChannel("pica_comic/full_screen");
-      channel.invokeMethod("set", !isFullScreen);
-      isFullScreen = !isFullScreen;
-    }
-    try {
-      final ctx = App.globalContext;
-      if (ctx != null) {
-        WindowFrame.of(ctx).setWindowFrame(!isFullScreen);
+    } finally {
+      _togglingFullscreen = false;
+      if (_pendingExitFullscreen && isFullScreen) {
+        _pendingExitFullscreen = false;
+        fullscreen();
+      } else {
+        _pendingExitFullscreen = false;
       }
-    } catch (_) {}
-    if (!_disposed) {
-      focusNode.requestFocus();
     }
   }
 

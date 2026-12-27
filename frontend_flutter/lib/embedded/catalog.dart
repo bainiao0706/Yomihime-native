@@ -504,20 +504,7 @@ extension Catalog on Library {
       final ext = p.extension(url.path).toLowerCase() == '.jar' ? '.jar' : '.apk';
       final file = File(p.join(temp.path, '$pkg$ext'));
       await file.writeAsBytes(res.bytes, flush: true);
-      if (automatic) {
-        final repo = entry['repo'] as String;
-        final packageName = entry['pkg'] as String;
-        final candidate = await inspectSignature(file);
-        final check = checkAutoUpdateSignature(
-          candidate: candidate,
-          repoPinnedSigners: repoPinnedSigners(repo),
-          installedPinnedSigners: packagePinnedSigners(repo, packageName),
-        );
-        if (!check.allowed) {
-          throw StateError(check.reason);
-        }
-      }
-      await install(file, entry: entry);
+      await _install(file, entry: entry, automatic: automatic);
     } finally {
       await temp.delete(recursive: true);
     }
@@ -755,19 +742,14 @@ extension Catalog on Library {
         : p.basename(jarPath);
     final withoutExt =
         rawBase.replaceFirst(RegExp(r'\.jar$', caseSensitive: false), '');
-    final base = _sanitizeExportName(withoutExt, fallback: 'extension');
     final outDir = Directory(targetDir)..createSync(recursive: true);
-    var target = File(p.join(outDir.path, '$base.jar'));
-    var index = 1;
-    while (target.existsSync()) {
-      target = File(p.join(outDir.path, '$base-$index.jar'));
-      index++;
-    }
+    final base =
+        _fitExportStem(outDir.path, withoutExt, '.jar', fallback: 'extension');
+    final target = File(p.join(outDir.path, '$base.jar'));
     final tmp = _uniqueTempFile(target.path);
     try {
       await source.copy(tmp.path);
-      await tmp.rename(target.path);
-      return target;
+      return await _publishExport(tmp, target);
     } catch (_) {
       try {
         if (tmp.existsSync()) await tmp.delete();
@@ -883,7 +865,7 @@ extension Catalog on Library {
   ) {
     if (hiddenCats.isEmpty) return false;
     final cats = memberships[bookId];
-    return cats != null && cats.isNotEmpty && cats.every(hiddenCats.contains);
+    return cats != null && cats.isNotEmpty && cats.any(hiddenCats.contains);
   }
 
   Map<int, JsonMap> _loadChapterStatsByBook() {
@@ -1045,6 +1027,24 @@ extension Catalog on Library {
             break;
           case 'completed':
             if (chapterCount <= 0 || unreadCount != 0) matched = false;
+            break;
+          case 'published':
+            if (id is! int || !const [2, 4].contains(bookMeta(id)['status'])) {
+              matched = false;
+            }
+            break;
+          case 'customUpdate':
+            if (id is! int ||
+                !labels(id)
+                    .any((c) => categoryMeta(c)['includeInUpdate'] == false)) {
+              matched = false;
+            }
+            break;
+          case 'tracked':
+            if (id is! int ||
+                !kTrackerServices.any((svc) => serviceTrack(id, svc) != null)) {
+              matched = false;
+            }
             break;
           case 'hasHistory':
             if (lastVisited <= 0 && b['hasHistory'] != true) matched = false;
@@ -1273,6 +1273,8 @@ extension Catalog on Library {
     final targetTitle = (book['title'] as String?) ?? '';
     final targetFeatures = _titleFeatures(targetTitle);
     final memberships = _loadMembershipByBook();
+    final hiddenCats =
+        hiddenCategoriesUnlocked ? const <String>{} : _hiddenCategories();
     final targetCats =
         targetId != null ? (memberships[targetId] ?? const <String>{}) : const <String>{};
     final targetMeta =
@@ -1300,6 +1302,11 @@ extension Catalog on Library {
     for (final candidate in books) {
       if (hideNsfw && _isBookNsfw(candidate, genresByBook)) continue;
       final cId = candidate['id'] as int?;
+      if (cId != null &&
+          hiddenCats.isNotEmpty &&
+          _isBookHidden(cId, hiddenCats, memberships)) {
+        continue;
+      }
       final cSource = ((candidate['source'] as String?) ?? '').trim();
       final cUrl = ((candidate['url'] as String?) ?? '').trim();
       if (targetId != null && cId == targetId) continue;
@@ -1321,7 +1328,11 @@ extension Catalog on Library {
 
       if (targetCats.isNotEmpty && cId != null) {
         final cCats = memberships[cId] ?? const <String>{};
-        final shared = targetCats.intersection(cCats).toList()..sort();
+        final shared = targetCats
+            .intersection(cCats)
+            .where((cat) => !hiddenCats.contains(cat))
+            .toList()
+          ..sort();
         if (shared.isNotEmpty) {
           score += shared.length * 3.0;
           reasons.add('同分类：${shared.join('、')}');
@@ -1383,11 +1394,14 @@ extension Catalog on Library {
       throw StateError('章节尚未下载完成或离线文件已损坏');
     }
     final padWidth = count < 10000 ? 4 : count.toString().length;
+    final entries = await pages(book, ch);
     final archive = Archive();
     for (var i = 0; i < count; i++) {
-      final imgFile = File(p.join(dir, '$i.img'));
-      final bytes = await imgFile.readAsBytes();
+      final bytes = await image(book, ch, entries[i], i);
       final ext = _sniffImageExtension(bytes);
+      if (ext == '.img') {
+        throw FormatException('第 ${i + 1} 页图片格式无法识别，已停止导出');
+      }
       final name = '${(i + 1).toString().padLeft(padWidth, '0')}$ext';
       archive.addFile(ArchiveFile(name, bytes.length, bytes));
     }
@@ -1408,13 +1422,13 @@ extension Catalog on Library {
         : chapterName.isEmpty
             ? title
             : '$title - $chapterName';
-    final fileName = '${_sanitizeExportName(combined, fallback: 'chapter')}.cbz';
-    final target = File(p.join(outDir.path, fileName));
+    final fileStem =
+        _fitExportStem(outDir.path, combined, '.cbz', fallback: 'chapter');
+    final target = File(p.join(outDir.path, '$fileStem.cbz'));
     final tmp = _uniqueTempFile(target.path);
     try {
       await tmp.writeAsBytes(encoded, flush: true);
-      await tmp.rename(target.path);
-      return target;
+      return await _publishExport(tmp, target);
     } catch (_) {
       try {
         if (tmp.existsSync()) await tmp.delete();
@@ -1431,54 +1445,39 @@ extension Catalog on Library {
     final doc = pw.Document();
     var addedPages = 0;
 
-    final rawOffline = ch['offline'];
-    final String? offlineDir;
-    final int? offlineCount;
-    if (rawOffline is String && rawOffline.isNotEmpty) {
-      offlineDir = _resolveOfflineDir(rawOffline);
-      offlineCount =
-          offlineDir == null ? null : _readValidOfflineCount(offlineDir);
-      if (offlineDir == null || offlineCount == null) {
-        throw StateError('离线章节文件缺失或损坏，请重新下载');
-      }
-    } else {
-      offlineDir = null;
-      offlineCount = null;
-    }
-
-    final int pageCount;
-    final List<JsonMap>? onlinePages;
-    if (offlineDir != null && offlineCount != null) {
-      pageCount = offlineCount;
-      onlinePages = null;
-    } else {
-      onlinePages = await pages(book, ch);
-      pageCount = onlinePages.length;
-    }
-
-    for (var i = 0; i < pageCount; i++) {
-      Uint8List bytes;
-      try {
-        if (onlinePages == null) {
-          bytes = await File(p.join(offlineDir!, '$i.img')).readAsBytes();
-        } else {
-          bytes = await image(book, ch, onlinePages[i], i, useCache: false);
+    final entries = await pages(book, ch);
+    for (var i = 0; i < entries.length; i++) {
+      var bytes = await image(book, ch, entries[i], i, useCache: false);
+      if (isAvifBytes(bytes)) {
+        final codec = await decodeAvifToCodec(bytes);
+        try {
+          final frame = await codec.getNextFrame();
+          try {
+            final png =
+                await frame.image.toByteData(format: ui.ImageByteFormat.png);
+            if (png == null) throw StateError('无法转换第 ${i + 1} 页');
+            bytes =
+                png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
+          } finally {
+            frame.image.dispose();
+          }
+        } finally {
+          codec.dispose();
         }
-      } catch (_) {
-        continue;
       }
-      if (bytes.isEmpty) continue;
-      final ext = _sniffImageExtension(bytes);
-      if (ext == '.img' || ext == '.avif') continue;
+      if (_sniffImageExtension(bytes) == '.img') {
+        throw StateError('第 ${i + 1} 页格式无效，已停止导出');
+      }
       pw.MemoryImage memImage;
       try {
         memImage = pw.MemoryImage(bytes);
         // Validate image header/bytes can be decoded before adding to document.
         if (memImage.width == null || memImage.height == null) {
-          continue;
+          throw StateError('第 ${i + 1} 页无法解码，已停止导出');
         }
-      } catch (_) {
-        continue;
+      } catch (e) {
+        if (e is StateError) rethrow;
+        throw StateError('第 ${i + 1} 页无法解码，已停止导出：$e');
       }
       final w = memImage.width!;
       final h = memImage.height!;
@@ -1501,13 +1500,13 @@ extension Catalog on Library {
           ),
         );
         addedPages++;
-      } catch (_) {
-        continue;
+      } catch (e) {
+        throw StateError('第 ${i + 1} 页无法加入 PDF，已停止导出：$e');
       }
     }
 
-    if (addedPages == 0) {
-      throw StateError('章节没有可导出的有效图片页面');
+    if (addedPages == 0 || addedPages != entries.length) {
+      throw StateError('部分页面无法导出，未保存不完整的 PDF');
     }
 
     final pdfBytes = await doc.save();
@@ -1518,14 +1517,18 @@ extension Catalog on Library {
     final combined = (title.isNotEmpty && chapterName.isNotEmpty)
         ? '$title-$chapterName'
         : (title.isNotEmpty ? title : chapterName);
-    final fileStem =
-        _sanitizeExportName(combined, fallback: 'chapter', maxLength: 120);
+    final fileStem = _fitExportStem(
+      outDir.path,
+      combined,
+      '.pdf',
+      fallback: 'chapter',
+      maxLength: 120,
+    );
     final target = File(p.join(outDir.path, '$fileStem.pdf'));
     final tmp = _uniqueTempFile(target.path);
     try {
       await tmp.writeAsBytes(pdfBytes, flush: true);
-      await tmp.rename(target.path);
-      return target;
+      return await _publishExport(tmp, target);
     } catch (_) {
       try {
         if (tmp.existsSync()) await tmp.delete();
@@ -1565,8 +1568,7 @@ extension Catalog on Library {
     final tmp = _uniqueTempFile(target.path);
     try {
       await tmp.writeAsBytes(bytes.takeBytes(), flush: true);
-      await tmp.rename(target.path);
-      return target;
+      return await _publishExport(tmp, target);
     } catch (_) {
       try {
         if (tmp.existsSync()) await tmp.delete();
@@ -1579,19 +1581,22 @@ extension Catalog on Library {
     int count(String sql, [List<Object?> args = const []]) =>
         (rows(sql, args).firstOrNull?['n'] as int?) ?? 0;
 
-    final totalBooks = count('SELECT COUNT(*) AS n FROM books WHERE favorite=1');
+    final totalBooks = count(
+        'SELECT COUNT(*) AS n FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql)');
     final localBooks = count(
-        "SELECT COUNT(*) AS n FROM books WHERE favorite=1 AND source='local'");
+        "SELECT COUNT(*) AS n FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) AND source='local'");
     final onlineBooks = totalBooks - localBooks;
     final totalChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL)');
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL)');
     final readChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL) AND c.finished=1');
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL) AND c.finished=1');
     final bookmarkedChapters = count(
-        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND (c.active=1 OR c.offline IS NOT NULL) AND c.bookmark=1');
-    final offlineChapters =
-        count('SELECT COUNT(*) AS n FROM chapters WHERE offline IS NOT NULL');
-    final categoriesCount = count('SELECT COUNT(*) AS n FROM categories');
+        'SELECT COUNT(*) AS n FROM chapters c JOIN books b ON c.book=b.id WHERE b.favorite=1 AND b.id IN ($visibleBookIdsSql) AND (c.active=1 OR c.offline IS NOT NULL) AND c.bookmark=1');
+    final offlineChapters = count(
+        'SELECT COUNT(*) AS n FROM chapters WHERE book IN ($visibleBookIdsSql) AND offline IS NOT NULL');
+    final categoriesCount = count(hiddenCategoriesUnlocked
+        ? 'SELECT COUNT(*) AS n FROM categories'
+        : 'SELECT COUNT(*) AS n FROM categories WHERE name NOT IN (SELECT category FROM category_meta WHERE is_hidden!=0)');
     final sourcesCount = count('SELECT COUNT(*) AS n FROM sources');
 
     final now = _clockNow();
@@ -1600,10 +1605,11 @@ extension Catalog on Library {
       final day = DateTime(now.year, now.month, now.day - i);
       dailyReads[_dayKey(day)] = 0;
     }
-    final cutoff = DateTime(now.year, now.month, now.day - 13)
-        .microsecondsSinceEpoch;
-    for (final row
-        in rows('SELECT visited FROM chapters WHERE visited >= ?', [cutoff])) {
+    final cutoff =
+        DateTime(now.year, now.month, now.day - 13).microsecondsSinceEpoch;
+    for (final row in rows(
+        'SELECT visited FROM chapters WHERE book IN ($visibleBookIdsSql) AND visited >= ?',
+        [cutoff])) {
       final visited = (row['visited'] as int?) ?? 0;
       final dt = _epochToDateTime(visited);
       if (dt == null) continue;
@@ -1629,7 +1635,8 @@ extension Catalog on Library {
 
   List<List<JsonMap>> findDuplicateBooks() {
     final groups = <String, List<JsonMap>>{};
-    for (final b in books) {
+    for (final b in rows(
+        'SELECT * FROM books WHERE favorite=1 AND id IN ($visibleBookIdsSql) ORDER BY id DESC')) {
       final key = _normalizeTitle((b['title'] as String?) ?? '');
       if (key.isEmpty) continue;
       groups.putIfAbsent(key, () => <JsonMap>[]).add(b);
@@ -1653,100 +1660,424 @@ extension Catalog on Library {
     return pool[Random().nextInt(pool.length)];
   }
 
-  Future<int> migrateBook(int oldBookId, JsonMap newBookInfo) async {
-    final oldBook =
-        rows('SELECT id FROM books WHERE id=?', [oldBookId]).firstOrNull;
+  void _writeServiceTrackInTx(int bookId, String service, JsonMap trackData) {
+    final media = trackData['media'] as int;
+    final synced = ((trackData['synced'] as int?) ?? 0).clamp(0, 1 << 30);
+    final title = (trackData['title'] as String?) ?? '';
+    final status = (trackData['status'] as String?) ?? 'READING';
+    final score = (trackData['score'] as num?)?.toDouble() ?? 0.0;
+    final startDate = (trackData['startDate'] as String?) ?? '';
+    final finishDate = (trackData['finishDate'] as String?) ?? '';
+    final isPrivate = trackData['private'] == true;
+    if (service == 'anilist') {
+      db.execute(
+        'INSERT OR REPLACE INTO tracks(book,media,synced) VALUES(?,?,?)',
+        [bookId, media, synced],
+      );
+      setOption(
+        'track.anilist.meta.$bookId',
+        jsonEncode({
+          'title': title,
+          'status': status,
+          'score': score,
+          'startDate': startDate,
+          'finishDate': finishDate,
+          'private': isPrivate,
+        }),
+      );
+      return;
+    }
+    setOption(
+      'track.$service.$bookId',
+      jsonEncode({
+        'media': media,
+        'synced': synced,
+        'title': title,
+        'status': status,
+        'score': score,
+        'startDate': startDate,
+        'finishDate': finishDate,
+        'private': isPrivate,
+      }),
+    );
+  }
+
+  void _deleteServiceTrackInTx(int bookId, String service) {
+    if (service == 'anilist') {
+      db.execute('DELETE FROM tracks WHERE book=?', [bookId]);
+      db.execute('DELETE FROM options WHERE key=?', ['track.anilist.meta.$bookId']);
+      return;
+    }
+    db.execute('DELETE FROM options WHERE key=?', ['track.$service.$bookId']);
+  }
+
+  Future<int> migrateBook(
+    int oldBookId,
+    JsonMap newBookInfo, {
+    bool migrateCategories = true,
+    bool migrateProgress = true,
+    bool migrateBookmarks = true,
+    bool migrateNotes = true,
+    bool migrateTrackers = true,
+    bool removeOriginal = true,
+    bool keepTargetProgressOnConflict = true,
+  }) async {
+    final oldBook = rows(
+      'SELECT id, favorite, unfavorited FROM books WHERE id=?',
+      [oldBookId],
+    ).firstOrNull;
     if (oldBook == null) {
       throw StateError('原漫画不存在：$oldBookId');
     }
+    final oldFavoriteBefore = (oldBook['favorite'] as int?) ?? 1;
+    final oldUnfavoritedBefore = (oldBook['unfavorited'] as int?) ?? 0;
+    final targetSource = newBookInfo['source'] as String?;
+    final targetUrl = newBookInfo['url'] as String?;
+    final existingTarget = (targetSource != null && targetUrl != null)
+        ? rows(
+            'SELECT id, favorite, unfavorited FROM books WHERE source=? AND url=?',
+            [targetSource, targetUrl],
+          ).firstOrNull
+        : null;
+    final defCatBeforeAdd = defaultCategory;
+    final addedDefaultCategory = (existingTarget == null &&
+            defCatBeforeAdd.isNotEmpty &&
+            categories.contains(defCatBeforeAdd))
+        ? defCatBeforeAdd
+        : '';
+
     final newBookId = await add(newBookInfo, favorite: true);
     if (newBookId == oldBookId) return newBookId;
-    return _transaction(() {
-      final oldCats =
-          rows('SELECT category FROM membership WHERE book=?', [oldBookId]);
-      for (final row in oldCats) {
-        db.execute(
-          'INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
-          [newBookId, row['category']],
-        );
-      }
 
-      final oldNote =
-          (rows('SELECT note FROM book_meta WHERE book=?', [oldBookId])
-                  .firstOrNull?['note'] as String?) ??
-              '';
-      final newNote =
-          (rows('SELECT note FROM book_meta WHERE book=?', [newBookId])
-                  .firstOrNull?['note'] as String?) ??
-              '';
-      if (oldNote.isNotEmpty && newNote.isEmpty) {
-        db.execute(
-          '''INSERT INTO book_meta(book,note) VALUES(?,?)
-             ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
-          [newBookId, oldNote],
-        );
-      }
+    final oldTrackSnapshot = <String, JsonMap?>{
+      for (final svc in kTrackerServices) svc: serviceTrack(oldBookId, svc),
+    };
+    final targetTrackSnapshot = <String, JsonMap?>{
+      for (final svc in kTrackerServices) svc: serviceTrack(newBookId, svc),
+    };
 
-      final oldChapters = rows('''
-        SELECT c.id, c.name, c.page, c.visited, c.finished, c.bookmark, m.number
-        FROM chapters c
-        LEFT JOIN chapter_meta m ON m.chapter=c.id
-        WHERE c.book=?
-      ''', [oldBookId]);
-      final newChapters = rows('''
-        SELECT c.id, c.name, m.number
-        FROM chapters c
-        LEFT JOIN chapter_meta m ON m.chapter=c.id
-        WHERE c.book=? AND c.active=1
-      ''', [newBookId]);
-
-      final byNumber = <double, JsonMap>{};
-      final byTitle = <String, JsonMap>{};
-      for (final ch in newChapters) {
-        final rawNum = ch['number'];
-        if (rawNum is num && rawNum.isFinite && rawNum > 0) {
-          byNumber.putIfAbsent(rawNum.toDouble(), () => ch);
-        }
-        final normTitle = ((ch['name'] as String?) ?? '').trim().toLowerCase();
-        if (normTitle.isNotEmpty) {
-          byTitle.putIfAbsent(normTitle, () => ch);
-        }
-      }
-
-      for (final oldCh in oldChapters) {
-        JsonMap? target;
-        final rawNum = oldCh['number'];
-        if (rawNum is num && rawNum.isFinite && rawNum > 0) {
-          target = byNumber[rawNum.toDouble()];
-        }
-        if (target == null) {
-          final normTitle =
-              ((oldCh['name'] as String?) ?? '').trim().toLowerCase();
-          if (normTitle.isNotEmpty) {
-            target = byTitle[normTitle];
+    try {
+      return await Future.sync(() => _transaction(() {
+        if (migrateCategories) {
+          final oldCats = rows(
+            'SELECT category FROM membership WHERE book=?',
+            [oldBookId],
+          );
+          for (final row in oldCats) {
+            db.execute(
+              'INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
+              [newBookId, row['category']],
+            );
           }
         }
-        if (target == null) continue;
-        db.execute(
-          '''UPDATE chapters
-             SET finished=max(finished,?),
-                 bookmark=max(bookmark,?),
-                 page=max(page,?),
-                 visited=max(visited,?)
-             WHERE id=?''',
-          [
-            (oldCh['finished'] as int?) ?? 0,
-            (oldCh['bookmark'] as int?) ?? 0,
-            (oldCh['page'] as int?) ?? 1,
-            (oldCh['visited'] as int?) ?? 0,
-            target['id'] as int,
-          ],
-        );
-      }
 
-      db.execute('UPDATE books SET favorite=0 WHERE id=?', [oldBookId]);
-      return newBookId;
-    });
+        if (migrateNotes) {
+          final oldNote =
+              (rows('SELECT note FROM book_meta WHERE book=?', [oldBookId])
+                      .firstOrNull?['note'] as String?) ??
+                  '';
+          final newNote =
+              (rows('SELECT note FROM book_meta WHERE book=?', [newBookId])
+                      .firstOrNull?['note'] as String?) ??
+                  '';
+          if (oldNote.isNotEmpty &&
+              (!keepTargetProgressOnConflict || newNote.isEmpty)) {
+            db.execute(
+              '''INSERT INTO book_meta(book,note) VALUES(?,?)
+                 ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
+              [newBookId, oldNote],
+            );
+          }
+        }
+
+        if (migrateProgress || migrateBookmarks) {
+          final oldChapters = rows('''
+            SELECT c.id, c.name, c.active, c.ordinal, c.page, c.total, c.visited,
+                   c.finished, c.bookmark, m.number,
+                   coalesce(m.marked, 0) AS marked,
+                   coalesce(m.scanlator, '') AS scanlator
+            FROM chapters c
+            LEFT JOIN chapter_meta m ON m.chapter=c.id
+            WHERE c.book=?
+            ORDER BY c.active DESC, c.ordinal ASC, c.id ASC
+          ''', [oldBookId]);
+          final newChapters = rows('''
+            SELECT c.id, c.name, c.ordinal, c.page, c.total, c.visited,
+                   c.finished, c.bookmark, m.number,
+                   coalesce(m.marked, 0) AS marked,
+                   coalesce(m.scanlator, '') AS scanlator
+            FROM chapters c
+            LEFT JOIN chapter_meta m ON m.chapter=c.id
+            WHERE c.book=? AND c.active=1
+            ORDER BY c.ordinal ASC, c.id ASC
+          ''', [newBookId]);
+
+          double? posNumber(JsonMap row) {
+            final raw = row['number'];
+            return (raw is num && raw.isFinite && raw > 0) ? raw.toDouble() : null;
+          }
+
+          String normScanlator(JsonMap row) =>
+              ((row['scanlator'] as String?) ?? '').trim().toLowerCase();
+
+          String normName(JsonMap row) {
+            final raw = (row['name'] as String?) ?? '';
+            final normalized = _normalizeTitle(raw);
+            return normalized.isNotEmpty ? normalized : raw.trim().toLowerCase();
+          }
+
+          bool hasProgress(JsonMap row) =>
+              ((row['finished'] as int?) ?? 0) != 0 ||
+              ((row['visited'] as int?) ?? 0) > 0 ||
+              ((row['page'] as int?) ?? 1) > 1;
+
+          bool hasBookmark(JsonMap row) =>
+              ((row['bookmark'] as int?) ?? 0) != 0;
+
+          final byNumber = <double, List<JsonMap>>{};
+          final byNormName = <String, List<JsonMap>>{};
+          for (final ch in newChapters) {
+            final numVal = posNumber(ch);
+            if (numVal != null) {
+              byNumber.putIfAbsent(numVal, () => <JsonMap>[]).add(ch);
+            }
+            final nameKey = normName(ch);
+            if (nameKey.isNotEmpty) {
+              byNormName.putIfAbsent(nameKey, () => <JsonMap>[]).add(ch);
+            }
+          }
+
+          final matchedTargetIds = <int>{};
+          final matchedOldIds = <int>{};
+
+          void applyMatch(JsonMap oldCh, JsonMap target) {
+            final oldId = oldCh['id'] as int;
+            final targetId = target['id'] as int;
+            matchedOldIds.add(oldId);
+            matchedTargetIds.add(targetId);
+
+            if (migrateProgress && hasProgress(oldCh)) {
+              if (!keepTargetProgressOnConflict || !hasProgress(target)) {
+                final oldPage = ((oldCh['page'] as int?) ?? 1).clamp(1, 1 << 30);
+                final oldTotal = ((oldCh['total'] as int?) ?? 0).clamp(0, 1 << 30);
+                final oldVisited = ((oldCh['visited'] as int?) ?? 0);
+                final oldFinished = ((oldCh['finished'] as int?) ?? 0) != 0 ? 1 : 0;
+                final targetFinished =
+                    ((target['finished'] as int?) ?? 0) != 0 ? 1 : 0;
+                db.execute(
+                  'UPDATE chapters SET page=?, total=?, visited=?, finished=? WHERE id=?',
+                  [
+                    oldPage,
+                    oldTotal,
+                    oldVisited < 0 ? 0 : oldVisited,
+                    oldFinished,
+                    targetId,
+                  ],
+                );
+                if (oldFinished != 0 || oldFinished != targetFinished) {
+                  db.execute(
+                    '''INSERT INTO chapter_meta(chapter,status_updated) VALUES(?,?)
+                       ON CONFLICT(chapter) DO UPDATE SET status_updated=max(status_updated,excluded.status_updated)''',
+                    [targetId, _now],
+                  );
+                }
+              }
+            }
+
+            if (migrateBookmarks && hasBookmark(oldCh)) {
+              if (!keepTargetProgressOnConflict || !hasBookmark(target)) {
+                db.execute(
+                  'UPDATE chapters SET bookmark=1 WHERE id=?',
+                  [targetId],
+                );
+                final oldMarked = (oldCh['marked'] as int?) ?? 0;
+                if (oldMarked > 0) {
+                  db.execute(
+                    '''INSERT INTO chapter_meta(chapter,marked) VALUES(?,?)
+                       ON CONFLICT(chapter) DO UPDATE SET marked=excluded.marked''',
+                    [targetId, oldMarked],
+                  );
+                }
+              }
+            }
+          }
+
+          int compareOldPriority(JsonMap a, JsonMap b) {
+            final finCmp =
+                (((b['finished'] as int?) ?? 0) != 0 ? 1 : 0) -
+                (((a['finished'] as int?) ?? 0) != 0 ? 1 : 0);
+            if (finCmp != 0) return finCmp;
+            final visCmp = ((b['visited'] as int?) ?? 0)
+                .compareTo((a['visited'] as int?) ?? 0);
+            if (visCmp != 0) return visCmp;
+            final pageCmp =
+                ((b['page'] as int?) ?? 1).compareTo((a['page'] as int?) ?? 1);
+            if (pageCmp != 0) return pageCmp;
+            final ordCmp = ((a['ordinal'] as int?) ?? 0)
+                .compareTo((b['ordinal'] as int?) ?? 0);
+            if (ordCmp != 0) return ordCmp;
+            return (a['id'] as int).compareTo(b['id'] as int);
+          }
+
+          void matchTier(List<JsonMap> tier) {
+            if (tier.isEmpty) return;
+            tier.sort(compareOldPriority);
+
+            // Pass 1: positive number + exact case-insensitive trimmed scanlator
+            for (final oldCh in tier) {
+              if (matchedOldIds.contains(oldCh['id'] as int)) continue;
+              final numVal = posNumber(oldCh);
+              final oldScan = normScanlator(oldCh);
+              if (numVal == null || oldScan.isEmpty) continue;
+              final candidates = byNumber[numVal];
+              if (candidates == null) continue;
+              for (final target in candidates) {
+                if (matchedTargetIds.contains(target['id'] as int)) continue;
+                if (normScanlator(target) == oldScan) {
+                  applyMatch(oldCh, target);
+                  break;
+                }
+              }
+            }
+
+            // Pass 2: positive number + matching normalized name
+            for (final oldCh in tier) {
+              if (matchedOldIds.contains(oldCh['id'] as int)) continue;
+              final numVal = posNumber(oldCh);
+              final oldName = normName(oldCh);
+              if (numVal == null || oldName.isEmpty) continue;
+              final candidates = byNumber[numVal];
+              if (candidates == null) continue;
+              for (final target in candidates) {
+                if (matchedTargetIds.contains(target['id'] as int)) continue;
+                if (normName(target) == oldName) {
+                  applyMatch(oldCh, target);
+                  break;
+                }
+              }
+            }
+
+            // Pass 3: positive number -> first unmatched active chapter
+            for (final oldCh in tier) {
+              if (matchedOldIds.contains(oldCh['id'] as int)) continue;
+              final numVal = posNumber(oldCh);
+              if (numVal == null) continue;
+              final candidates = byNumber[numVal];
+              if (candidates == null) continue;
+              for (final target in candidates) {
+                if (matchedTargetIds.contains(target['id'] as int)) continue;
+                applyMatch(oldCh, target);
+                break;
+              }
+            }
+
+            // Pass 4: fallback by normalized name (prefer exact scanlator)
+            for (final oldCh in tier) {
+              if (matchedOldIds.contains(oldCh['id'] as int)) continue;
+              final oldName = normName(oldCh);
+              if (oldName.isEmpty) continue;
+              final candidates = byNormName[oldName];
+              if (candidates == null) continue;
+              final oldScan = normScanlator(oldCh);
+              JsonMap? chosen;
+              if (oldScan.isNotEmpty) {
+                for (final target in candidates) {
+                  if (matchedTargetIds.contains(target['id'] as int)) continue;
+                  if (normScanlator(target) == oldScan) {
+                    chosen = target;
+                    break;
+                  }
+                }
+              }
+              chosen ??= candidates
+                  .where((t) => !matchedTargetIds.contains(t['id'] as int))
+                  .firstOrNull;
+              if (chosen != null) {
+                applyMatch(oldCh, chosen);
+              }
+            }
+          }
+
+          final relevantOld = oldChapters
+              .where((ch) =>
+                  (migrateProgress && hasProgress(ch)) ||
+                  (migrateBookmarks && hasBookmark(ch)))
+              .toList();
+          final activeOld =
+              relevantOld.where((ch) => ((ch['active'] as int?) ?? 1) == 1).toList();
+          final inactiveOld =
+              relevantOld.where((ch) => ((ch['active'] as int?) ?? 1) != 1).toList();
+
+          matchTier(activeOld);
+          matchTier(inactiveOld);
+        }
+
+        if (migrateTrackers) {
+          for (final svc in kTrackerServices) {
+            final oldTrack = oldTrackSnapshot[svc];
+            if (oldTrack == null) continue;
+            final targetTrack = targetTrackSnapshot[svc];
+            if (targetTrack == null || !keepTargetProgressOnConflict) {
+              _writeServiceTrackInTx(newBookId, svc, oldTrack);
+            }
+            if (removeOriginal) {
+              _deleteServiceTrackInTx(oldBookId, svc);
+            }
+          }
+        }
+
+        if (removeOriginal) {
+          db.execute('UPDATE books SET favorite=0, unfavorited=1 WHERE id=?',
+              [oldBookId]);
+        }
+        return newBookId;
+      }));
+    } catch (_) {
+      try {
+        _transaction(() {
+          db.execute(
+            'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
+            [oldFavoriteBefore, oldUnfavoritedBefore, oldBookId],
+          );
+          if (existingTarget != null) {
+            db.execute(
+              'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
+              [
+                (existingTarget['favorite'] as int?) ?? 1,
+                (existingTarget['unfavorited'] as int?) ?? 0,
+                newBookId,
+              ],
+            );
+          } else {
+            db.execute(
+              'UPDATE books SET favorite=0, unfavorited=1 WHERE id=?',
+              [newBookId],
+            );
+            if (addedDefaultCategory.isNotEmpty) {
+              db.execute(
+                'DELETE FROM membership WHERE book=? AND category=?',
+                [newBookId, addedDefaultCategory],
+              );
+            }
+          }
+          for (final svc in kTrackerServices) {
+            final oldTrack = oldTrackSnapshot[svc];
+            if (oldTrack == null) {
+              _deleteServiceTrackInTx(oldBookId, svc);
+            } else {
+              _writeServiceTrackInTx(oldBookId, svc, oldTrack);
+            }
+            final targetTrack = targetTrackSnapshot[svc];
+            if (targetTrack == null) {
+              _deleteServiceTrackInTx(newBookId, svc);
+            } else {
+              _writeServiceTrackInTx(newBookId, svc, targetTrack);
+            }
+          }
+        });
+      } catch (_) {}
+      rethrow;
+    }
   }
 }
 
@@ -1781,8 +2112,81 @@ String _sanitizeExportName(String raw,
   return name;
 }
 
+// Reserve the final name after writing the temporary file. Exclusive
+// creation also protects concurrent exports from a second app instance.
+Future<File> _publishExport(File tmp, File proposed) async {
+  final stem = p.withoutExtension(proposed.path);
+  final extension = p.extension(proposed.path);
+  for (var i = 0; ; i++) {
+    final target = i == 0 ? proposed : File('$stem-$i$extension');
+    try {
+      await target.create(exclusive: true);
+    } on PathExistsException {
+      continue;
+    }
+    try {
+      return await tmp.rename(target.path);
+    } on FileSystemException {
+      try {
+        if (await target.length() == 0) await target.delete();
+      } on FileSystemException {
+        // Keep the original export error.
+      }
+      rethrow;
+    }
+  }
+}
+
+const _exportTempSuffixLength = 13; // '.xxxxxxxx.tmp'
+
+String _fitExportStem(
+  String outDirPath,
+  String rawStem,
+  String ext, {
+  String fallback = 'export',
+  int maxLength = 120,
+}) {
+  var limit = maxLength;
+  if (Platform.isWindows) {
+    final sepLen =
+        outDirPath.endsWith(r'\') || outDirPath.endsWith('/') ? 0 : 1;
+    final budget = 240 -
+        outDirPath.length -
+        sepLen -
+        ext.length -
+        _exportTempSuffixLength;
+    if (budget < 1) {
+      throw FileSystemException('导出目录路径过长', outDirPath);
+    }
+    if (budget < limit) limit = budget;
+  }
+  var stem = _sanitizeExportName(rawStem, fallback: fallback, maxLength: limit);
+  if (Platform.isWindows && stem.length > limit) {
+    final buf = StringBuffer();
+    var used = 0;
+    for (final rune in stem.runes) {
+      final chunk = String.fromCharCode(rune);
+      if (used + chunk.length > limit) break;
+      buf.write(chunk);
+      used += chunk.length;
+    }
+    stem = buf.toString().replaceAll(RegExp(r'^[.\s]+|[.\s]+$'), '');
+    if (stem.isEmpty) {
+      stem = fallback.length <= limit ? fallback : fallback.substring(0, limit);
+    }
+    if (_windowsReservedName.hasMatch(stem)) {
+      if (stem.length + 1 <= limit) {
+        stem = '_$stem';
+      } else {
+        stem = limit > 1 ? '_${stem.substring(0, limit - 1)}' : '_';
+      }
+    }
+  }
+  return stem;
+}
+
 File _uniqueTempFile(String targetPath) => File(
-      '$targetPath.${DateTime.now().microsecondsSinceEpoch}.${Random().nextInt(1 << 32)}.tmp',
+      '$targetPath.${Random().nextInt(1 << 32).toRadixString(16).padLeft(8, '0')}.tmp',
     );
 
 String _normalizedFsPath(String path) {
@@ -1890,6 +2294,12 @@ String _normalizeBookFlag(String raw) {
     case 'completed':
     case '已读完':
       return 'completed';
+    case '已完结':
+      return 'published';
+    case '自定义更新频率':
+      return 'customUpdate';
+    case '已追踪':
+      return 'tracked';
     case 'hashistory':
     case '有历史':
     case '读过':

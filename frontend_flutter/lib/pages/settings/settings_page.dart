@@ -5,7 +5,7 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -53,6 +53,7 @@ import 'package:pica_comic/suwayomi/suwayomi_about_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_data_storage_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_input_settings_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_privacy_advanced_pages.dart';
+import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/suwayomi/suwayomi_settings_sections.dart';
 import 'user_comments_page.dart';
 import 'pikacg_leavemsg_page.dart';
@@ -1145,6 +1146,13 @@ class _SettingsPageState extends State<SettingsPage> {
     "自定义键盘快捷键与 Xbox 手柄按键",
   ];
 
+  String _categoryDescription(int index) {
+    if (index == _backendSyncIndex && SuwayomiService.instance.isEmbeddedMode) {
+      return "嵌入式模式已启用，旧版 Suwayomi-Server 连接已禁用";
+    }
+    return _categoryDescriptions[index].tl;
+  }
+
   final _searchController = TextEditingController();
   String _searchQuery = '';
 
@@ -1726,7 +1734,7 @@ class _SettingsPageState extends State<SettingsPage> {
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
           ),
           subtitle: Text(
-            _categoryDescriptions[id].tl,
+            _categoryDescription(id),
             style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
           ),
           trailing: Icon(

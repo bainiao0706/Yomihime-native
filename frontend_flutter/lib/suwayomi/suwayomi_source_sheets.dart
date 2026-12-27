@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
@@ -530,24 +530,26 @@ class _SuwayomiSourceSettingsPageState
             width: 400,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 420),
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: count,
-                itemBuilder: (_, idx) {
-                  final val = pref.entryValues[idx];
-                  return RadioListTile<String>(
-                    title: Text(pref.entries[idx]),
-                    subtitle: val != pref.entries[idx]
-                        ? Text(val, style: const TextStyle(fontSize: 11))
-                        : null,
-                    value: val,
-                    groupValue: selected,
-                    onChanged: (v) {
-                      setDialogState(() => selected = v);
-                      Navigator.pop(ctx, v);
-                    },
-                  );
+              child: RadioGroup<String>(
+                groupValue: selected,
+                onChanged: (v) {
+                  setDialogState(() => selected = v);
+                  Navigator.pop(ctx, v);
                 },
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: count,
+                  itemBuilder: (_, idx) {
+                    final val = pref.entryValues[idx];
+                    return RadioListTile<String>(
+                      title: Text(pref.entries[idx]),
+                      subtitle: val != pref.entries[idx]
+                          ? Text(val, style: const TextStyle(fontSize: 11))
+                          : null,
+                      value: val,
+                    );
+                  },
+                ),
               ),
             ),
           ),

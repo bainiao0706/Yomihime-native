@@ -1,8 +1,8 @@
-import 'dart:async' show Future;
+import 'dart:async' show Future, scheduleMicrotask;
 import 'dart:io' show Platform;
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/download.dart';
@@ -36,36 +36,42 @@ class FileImageProvider extends ImageProvider<FileImageProvider> {
       FileImageProvider key, {
         required ImageDecoderCallback decode,
       }) async {
-    var file = await DownloadManager().getImageAsync(id, ep, index);
-    final int lengthInBytes = await file.length();
-    if (lengthInBytes == 0) {
-      // The file may become available later.
-      PaintingBinding.instance.imageCache.evict(key);
-      throw StateError('$file is empty and cannot be loaded as an image.');
-    }
-    if (Platform.isWindows) {
-      // Workaround: ImmutableBuffer.fromFilePath uses fopen() with an ANSI
-      // path, so it fails when the path exceeds MAX_PATH (260) or contains
-      // characters outside the system code page. dart:io reads via
-      // wide-character APIs with long-path support, so load bytes manually.
-      final bytes = await file.readAsBytes();
-      if (isAvifBytes(bytes)) {
-        try {
-          return await decodeAvifToCodec(bytes);
-        } catch (avifError) {
-          final msg =
-              '本地 AVIF 解码失败 (${file.path}, ${bytes.length}B): $avifError';
-          LogManager.addLog(LogLevel.error, 'AVIF', msg);
+    try {
+      var file = await DownloadManager().getImageAsync(id, ep, index);
+      final int lengthInBytes = await file.length();
+      if (lengthInBytes == 0) {
+        // The file may become available later.
+        throw StateError('$file is empty and cannot be loaded as an image.');
+      }
+      if (Platform.isWindows) {
+        // Workaround: ImmutableBuffer.fromFilePath uses fopen() with an ANSI
+        // path, so it fails when the path exceeds MAX_PATH (260) or contains
+        // characters outside the system code page. dart:io reads via
+        // wide-character APIs with long-path support, so load bytes manually.
+        final bytes = await file.readAsBytes();
+        if (isAvifBytes(bytes)) {
           try {
-            return await decode(await ImmutableBuffer.fromUint8List(bytes));
-          } catch (fallbackError) {
-            throw Exception('$msg (引擎回退错误: $fallbackError)');
+            return await decodeAvifToCodec(bytes);
+          } catch (avifError) {
+            final msg =
+                '本地 AVIF 解码失败 (${file.path}, ${bytes.length}B): $avifError';
+            LogManager.addLog(LogLevel.error, 'AVIF', msg);
+            try {
+              return await decode(await ImmutableBuffer.fromUint8List(bytes));
+            } catch (fallbackError) {
+              throw Exception('$msg (引擎回退错误: $fallbackError)');
+            }
           }
         }
+        return await decode(await ImmutableBuffer.fromUint8List(bytes));
       }
-      return decode(await ImmutableBuffer.fromUint8List(bytes));
+      return await decode(await ImmutableBuffer.fromFilePath(file.path));
+    } catch (_) {
+      scheduleMicrotask(() {
+        PaintingBinding.instance.imageCache.evict(key);
+      });
+      rethrow;
     }
-    return decode(await ImmutableBuffer.fromFilePath(file.path));
   }
 
   @override

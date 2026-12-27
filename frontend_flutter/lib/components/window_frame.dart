@@ -3,22 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
-import 'package:pica_comic/base.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/app.dart';
-import 'package:pica_comic/pages/accounts_page.dart';
-import 'package:pica_comic/pages/history_page.dart';
-import 'package:pica_comic/pages/image_favorites.dart';
-import 'package:pica_comic/pages/main_page.dart';
-import 'package:pica_comic/pages/pre_search_page.dart';
-import 'package:pica_comic/pages/settings/settings_page.dart';
-import 'package:pica_comic/utils/translations.dart';
-import 'package:pica_comic/pages/download_page.dart';
-import 'package:pica_comic/pages/downloading_page.dart';
 import 'package:window_manager/window_manager.dart';
+import '../embedded/bookshelf.dart';
 import '../foundation/comic_source/comic_source.dart';
 import '../suwayomi/suwayomi_service.dart';
-import 'components.dart';
+import '../suwayomi/xbox_gamepad_service.dart';
 
 const _kTitleBarHeight = 36.0;
 
@@ -69,6 +60,7 @@ class _WindowFrameState extends State<WindowFrame> with WindowListener {
   bool isWindowFrameHidden = false;
   bool useDarkTheme = false;
   bool _closing = false;
+  bool _confirmingClose = false;
   var closeListeners = <WindowCloseListener>[];
 
   @override
@@ -112,13 +104,53 @@ class _WindowFrameState extends State<WindowFrame> with WindowListener {
   }
 
   Future<void> _onClose() async {
-    if (_closing) return;
+    if (_closing || _confirmingClose) return;
     for (var listener in closeListeners) {
       if (!listener()) {
         return;
       }
     }
+    final locked = SuwayomiService.instance.appLockEnabled &&
+        !SuwayomiService.instance.appUnlocked;
+    if (hasActiveEmbeddedDownloads() && !locked) {
+      final dialogContext =
+          App.navigatorKey.currentContext ?? App.mainNavigatorKey?.currentContext;
+      if (dialogContext != null) {
+        _confirmingClose = true;
+        bool? confirmClose;
+        try {
+          confirmClose = await showDialog<bool>(
+            context: dialogContext,
+            builder: (ctx) => AlertDialog(
+              title: const Text('仍有下载任务进行中'),
+              content: const Text('当前仍有正在下载或排队中的章节，退出将取消这些任务。确定要退出吗？'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('退出'),
+                ),
+              ],
+            ),
+          );
+        } finally {
+          _confirmingClose = false;
+        }
+        if (confirmClose != true) return;
+      }
+    }
     _closing = true;
+    WindowPlacement.timer?.cancel();
+    WindowPlacement.timer = null;
+    try {
+      XboxGamepadService.instance.dispose();
+    } catch (_) {}
+    try {
+      await disposeEmbeddedLibrary().timeout(const Duration(seconds: 3));
+    } catch (_) {}
     try {
       await SuwayomiService.instance.processManager
           .stop()
@@ -626,7 +658,12 @@ class WindowPlacement {
   }
 
   static bool validate(Rect rect) {
-    return rect.topLeft.dx >= 0 && rect.topLeft.dy >= 0;
+    return rect.topLeft.dx.isFinite &&
+        rect.topLeft.dy.isFinite &&
+        rect.width.isFinite &&
+        rect.height.isFinite &&
+        rect.width >= 400 &&
+        rect.height >= 300;
   }
 }
 
@@ -668,7 +705,7 @@ class _VirtualWindowFrameState extends State<VirtualWindowFrame>
         color: Colors.transparent,
         boxShadow: <BoxShadow>[
           BoxShadow(
-            color: Colors.black.withOpacity(_isFocused ? 0.4 : 0.2),
+            color: Colors.black.withValues(alpha: _isFocused ? 0.4 : 0.2),
             blurRadius: 4,
           )
         ],

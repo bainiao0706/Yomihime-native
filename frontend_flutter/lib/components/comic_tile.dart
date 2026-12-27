@@ -262,7 +262,7 @@ abstract class ComicTile extends StatelessWidget {
                 if (history != null)
                   Container(
                     height: 24,
-                    color: Colors.blue.withOpacity(0.9),
+                    color: Colors.blue.withValues(alpha: 0.9),
                     constraints: const BoxConstraints(minWidth: 24),
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: CustomPaint(
@@ -348,7 +348,7 @@ abstract class ComicTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.2),
+            color: Colors.black.withValues(alpha: 0.2),
             blurRadius: 2,
             offset: const Offset(0, 2),
           ),
@@ -385,8 +385,8 @@ abstract class ComicTile extends StatelessWidget {
                           end: Alignment.bottomCenter,
                           colors: [
                             Colors.transparent,
-                            Colors.black.withOpacity(0.3),
-                            Colors.black.withOpacity(0.5),
+                            Colors.black.withValues(alpha: 0.3),
+                            Colors.black.withValues(alpha: 0.5),
                           ]),
                       borderRadius: const BorderRadius.only(
                           bottomLeft: Radius.circular(8),
@@ -501,7 +501,7 @@ class _ComicDescription extends StatelessWidget {
                       margin: EdgeInsets.zero,
                       color: colors["分类".tl.hashCode.abs() % colors.length]
                           .shade100
-                          .withOpacity(0.6),
+                          .withValues(alpha: 0.6),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                       elevation: 0,
                       child: Padding(
@@ -584,7 +584,7 @@ class _ComicDescription extends StatelessWidget {
                       margin: EdgeInsets.zero,
                       color: colors["标签".tl.hashCode.abs() % colors.length]
                           .shade100
-                          .withOpacity(0.6),
+                          .withValues(alpha: 0.6),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                       elevation: 0,
                       child: Padding(
@@ -1010,7 +1010,7 @@ class CustomComicTile extends ComicTile {
     // 标签(character/artist/cosplayer/group)置后, 标签数量
     var res = <String>[];
     var res2 = <String>[];
-    for (var tag in comic.tags ?? const <String>[]) {
+    for (var tag in comic.tags) {
       if (tag.contains(":")) {
         var splits = tag.split(":");
         if (splits[0] == "language") {
@@ -1409,7 +1409,7 @@ class _BlockingPaneState extends State<_BlockingPane> {
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(16),
-          color: context.colorScheme.primaryContainer.withOpacity(0.4),
+          color: context.colorScheme.primaryContainer.withValues(alpha: 0.4),
         ),
         child: Text(text),
       );

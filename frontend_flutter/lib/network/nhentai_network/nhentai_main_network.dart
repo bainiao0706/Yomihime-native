@@ -160,22 +160,33 @@ class NhentaiNetwork {
     }
     try {
       final headers = withAuth ? await _buildAuthHeaders() : null;
-      var res = await dio.get<dynamic>(
-        url,
-        options: Options(followRedirects: false, headers: headers),
-      );
-      if (res.statusCode == 302) {
-        var path = res.headers["Location"]?.first ??
-            res.headers["location"]?.first ??
-            "";
-        return get(Uri.parse(url).replace(path: path).toString(),
-            withAuth: withAuth, retried: retried);
+      var current = Uri.parse(url);
+      final visited = <Uri>{current};
+      late Response<dynamic> res;
+      while (true) {
+        res = await dio.getUri<dynamic>(
+          current,
+          options: Options(followRedirects: false, headers: headers),
+        );
+        if (res.statusCode != 302) break;
+        final location = res.headers.value('location')?.trim();
+        if (location == null || location.isEmpty || visited.length >= 6) {
+          return const Res.error('Invalid or excessive redirects');
+        }
+        // Keep cookies and authentication headers on the original origin.
+        final next = current.resolve(location).removeFragment();
+        if (next.origin != current.origin ||
+            next.userInfo.isNotEmpty ||
+            !visited.add(next)) {
+          return const Res.error('Unexpected redirect');
+        }
+        current = next;
       }
       if (res.statusCode == 401) {
         if (withAuth && !retried) {
           final refreshed = await _refreshAccessToken();
           if (refreshed) {
-            return get(url, withAuth: withAuth, retried: true);
+            return await get(url, withAuth: withAuth, retried: true);
           }
         }
         logged = false;
@@ -200,7 +211,7 @@ class NhentaiNetwork {
         if (withAuth && !retried) {
           final refreshed = await _refreshAccessToken();
           if (refreshed) {
-            return post(url, data, withAuth: withAuth, retried: true);
+            return await post(url, data, withAuth: withAuth, retried: true);
           }
         }
         logged = false;
@@ -255,7 +266,7 @@ class NhentaiNetwork {
       return Res(_dedupeNhentaiFilterTerms(suggestions));
     } on DioException catch (e) {
       if (CancelToken.isCancel(e)) {
-        return Res(null, errorMessage: 'cancelled');
+        return const Res(null, errorMessage: 'cancelled');
       }
       return Res(null, errorMessage: e.toString());
     } catch (e) {
@@ -279,7 +290,7 @@ class NhentaiNetwork {
         ),
     ]);
     if (cancelToken?.isCancelled ?? false) {
-      return Res(null, errorMessage: 'cancelled');
+      return const Res(null, errorMessage: 'cancelled');
     }
     final suggestions = <NhentaiFilterTerm>[];
     for (final response in responses) {
@@ -304,7 +315,7 @@ class NhentaiNetwork {
         if (withAuth && !retried) {
           final refreshed = await _refreshAccessToken();
           if (refreshed) {
-            return delete(url, withAuth: withAuth, retried: true);
+            return await delete(url, withAuth: withAuth, retried: true);
           }
         }
         logged = false;
@@ -482,7 +493,7 @@ class NhentaiNetwork {
         // 忽略错误，继续尝试其他方式
       }
       if (id == "") {
-        return Res(null, errorMessage: "Failed to get random comic");
+        return const Res(null, errorMessage: "Failed to get random comic");
       }
     }
 

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'dart:io';
 
@@ -481,23 +481,6 @@ class _HistoryPageState extends State<HistoryPage> {
       delegate:
           SliverChildBuilderDelegate(childCount: comics_.length, (context, i) {
         final isLocal = isLocalHistoryEntry(comics_[i]);
-        final cover = isLocal
-            ? (comics_[i].cover.isNotEmpty
-                ? comics_[i].cover
-                : resolveLocalComicCoverSync(comics_[i].target) ?? "")
-            : (comics_[i].cover != ""
-                ? comics_[i].cover
-                : getJmCoverUrl(comics_[i].target));
-        final comic = ComicItemBrief(
-          comics_[i].title,
-          comics_[i].subtitle,
-          0,
-          comics_[i].cover != ""
-              ? comics_[i].cover
-              : getJmCoverUrl(comics_[i].target),
-          comics_[i].target,
-          [],
-        );
         if (isLocal) {
           return _LocalHistoryComicTile(
             key: Key(comics_[i].target),
@@ -551,9 +534,19 @@ class _HistoryPageState extends State<HistoryPage> {
             },
           );
         }
+        final comic = ComicItemBrief(
+          comics_[i].title,
+          comics_[i].subtitle,
+          0,
+          comics_[i].cover.isNotEmpty
+              ? comics_[i].cover
+              : getJmCoverUrl(comics_[i].target),
+          comics_[i].target,
+          [],
+        );
         return NormalComicTile(
           key: Key(comics_[i].target),
-          sourceKey: isLocal ? null : comics_[i].type.comicSource?.key,
+          sourceKey: comics_[i].type.comicSource?.key,
           onLongTap: () {
             if (App.isFluent) {
               fluent.showDialog(
@@ -599,7 +592,7 @@ class _HistoryPageState extends State<HistoryPage> {
             );
           },
           description_: timeToString(comics_[i].time),
-          coverPath: isLocal ? "" : comic.path,
+          coverPath: comic.path,
           name: comic.title,
           subTitle_: comic.author,
           badgeName: isLocal ? "本地".tl : comics_[i].type.name,

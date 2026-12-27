@@ -10,6 +10,8 @@ dependencies {
     implementation(projects.androidCompat.config)
     compileOnly(libs.android.stubs)
     testCompileOnly(libs.android.stubs)
+    testImplementation(libs.bundles.sharedTest)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     implementation(libs.bundles.shared)
     implementation(libs.bundles.okhttp)
     implementation(libs.okio)
@@ -26,5 +28,8 @@ application { mainClass.set("yomihime.WorkerKt") }
 tasks.register<Jar>("fixtureJar") {
     archiveFileName.set("fixture.jar")
     from(sourceSets.test.get().output)
+    exclude("yomihime/**")
 }
 kotlin.sourceSets.main { kotlin.srcDir("../extension-api/src/main/kotlin") }
+
+tasks.test { useJUnitPlatform() }

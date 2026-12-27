@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -39,6 +40,33 @@ class _FakeHost extends ExtensionHost {
   @override
   Future<void> close() async {
     closeCount++;
+  }
+}
+
+class _UpdateHost extends ExtensionHost {
+  _UpdateHost(super.home);
+  final verifying = Completer<void>();
+  final resume = Completer<void>();
+  bool inspected = false;
+
+  @override
+  Future<JsonMap> signature(String path) async {
+    verifying.complete();
+    await resume.future;
+    return {
+      'signatureVerified': true,
+      'scheme': 'v1',
+      'signers': ['a' * 64]
+    };
+  }
+
+  @override
+  Future<List<JsonMap>> inspect(String jar,
+      {String? apk, String? runtime, JsonMap? entry}) async {
+    inspected = true;
+    return [
+      {'id': '10', 'name': 'Test', 'lang': 'zh'}
+    ];
   }
 }
 
@@ -312,6 +340,164 @@ void main() {
     expect(xml, contains('</ComicInfo>'));
   });
 
+  test('automatic update rechecks consent after verification before loading',
+      () async {
+    lib.dispose();
+    final originalOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = originalOverrides);
+    final host = _UpdateHost(root);
+    lib = Library(root, host: host);
+    _registerSource(lib, '10', '源');
+    final oldJar = lib.plugins.single['jar'];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      request.response.write('fixture');
+      await request.response.close();
+    });
+    final repo = 'http://127.0.0.1:${server.port}';
+    lib.db.execute('INSERT INTO repositories VALUES(?,1)', [repo]);
+    lib.db.execute(
+        'INSERT INTO packages VALUES(?,?,1,?)', [repo, 'demo', oldJar]);
+    lib.pinRepoSigners(repo, ['a' * 64]);
+    lib.pinPackageSigners(repo, 'demo', ['a' * 64]);
+    final pending = lib.installEntry(
+        {'repo': repo, 'pkg': 'demo', 'code': 2, 'url': '$repo/demo.jar'},
+        automatic: true);
+    await host.verifying.future.timeout(const Duration(seconds: 5));
+    lib.autoUpdate(repo, false);
+    host.resume.complete();
+    await expectLater(
+        pending,
+        throwsA(isA<StateError>()
+            .having((e) => e.message, 'reason', contains('自动更新已停用'))));
+    expect(host.inspected, isFalse);
+    expect(lib.plugins.single['jar'], oldJar);
+  });
+
+  test('startup preserves unrelated chapter folders in the download root', () {
+    final custom = Directory(p.join(root.path, 'shared'));
+    lib.setCustomDownloadDir(custom.path);
+    final personal = Directory(p.join(custom.path, 'chapter-notes'))
+      ..createSync();
+    final note = File(p.join(personal.path, 'draft.txt'))
+      ..writeAsStringSync('keep');
+    lib.dispose();
+    lib = Library(root, host: fakeHost);
+    expect(note.readAsStringSync(), 'keep');
+  });
+
+  test(
+      'template names remain inside root and bookmark survives automatic cleanup',
+      () async {
+    lib.dispose();
+    final notified = <String>[];
+    lib = Library(root,
+        host: fakeHost,
+        downloadTemplate: () => '../{source}/{manga}/{chapter}',
+        onDownloaded: (title, chapter) => notified.add(chapter));
+    _registerSource(lib, '10', 'CON');
+    final id = _insertBook(lib, source: '10', url: '/p', title: 'A/B');
+    final cid =
+        _insertChapter(lib, id, url: '/1', name: '1', ordinal: 0, bookmark: 1);
+    handler = (_, cmd) async => cmd['op'] == 'pages'
+        ? [
+            {'url': '/a'}
+          ]
+        : base64Encode(_validPngBytes);
+    final book = lib.book(id);
+    await lib.download(book, lib.chapters(id).single);
+    final ch = lib.chapters(id).single;
+    final dir = ch['offline'] as String;
+    expect(p.dirname(dir), p.join(root.path, 'offline', '_CON', 'A_B', '1'));
+    expect(notified, ['1']);
+    lib.setAutoDeleteReadOffline(true);
+    lib.progress(cid, 1, 1, finished: true);
+    expect(lib.chapters(id).single['offline'], dir);
+    expect(await lib.pages(book, ch), hasLength(1));
+    final note = File(p.join(dir, 'notes.txt'))..writeAsStringSync('keep');
+    await lib.deleteOffline(cid);
+    expect(note.readAsStringSync(), 'keep');
+  });
+
+  test('shelf distinguishes finished titles, trackers and update exclusions',
+      () {
+    final id = _insertBook(lib, source: '10', url: '/tracked', title: '已完结');
+    _insertBook(lib, source: '10', url: '/other', title: '连载');
+    lib.createCategory('手动');
+    lib.assign(id, '手动', true);
+    lib.setCategoryMeta('手动', includeInUpdate: false);
+    lib.db.execute(
+        'INSERT OR REPLACE INTO book_meta(book,status) VALUES(?,2)', [id]);
+    lib.bindTrack(id, 123);
+    for (final flag in ['已完结', '已追踪', '自定义更新频率']) {
+      expect(lib.filterAndSortBooks(lib.books, flags: {flag}).single['id'], id);
+    }
+  });
+
+  test(
+      'CBZ downloads reopen offline, support export and repair after corruption',
+      () async {
+    _registerSource(lib, '10', '源');
+    final bookId = _insertBook(lib, source: '10', url: '/book', title: '漫画');
+    _insertChapter(lib, bookId, url: '/ch', name: '1', ordinal: 0);
+    final book = lib.book(bookId);
+    handler = (_, cmd) async => cmd['op'] == 'pages'
+        ? [
+            {'url': '/a'},
+            {'url': '/b'}
+          ]
+        : base64Encode(_validPngBytes);
+    lib.setCustomDownloadDir(p.join(root.path, 'first'));
+    lib.setDownloadAsCbz(true);
+    await lib.download(book, lib.chapters(bookId).single);
+    final ch = lib.chapters(bookId).single;
+    final dir = Directory(ch['offline']);
+    final file = dir.listSync().whereType<File>().single;
+    expect(file.path, endsWith('.cbz'));
+    final zip = ZipDecoder().decodeBytes(file.readAsBytesSync());
+    expect(zip.files.map((f) => f.name),
+        ['0001.png', '0002.png', 'ComicInfo.xml']);
+    lib.setCustomDownloadDir('');
+    lib.dispose();
+    lib = Library(root, host: _FakeHost(root, (s, c) => handler(s, c)));
+    final pages = await lib.pages(book, ch);
+    expect(pages, hasLength(2));
+    expect((await lib.imageWithPath(book, ch, pages.last, 1)).bytes,
+        _validPngBytes);
+    expect(await lib.image(book, ch, pages.first, 0), _validPngBytes);
+    expect((await lib.exportChapterCbz(book, ch)).existsSync(), isTrue);
+    file.writeAsBytesSync([1, 2]);
+    expect(lib.pages(book, ch), throwsStateError);
+    lib.setDownloadAsCbz(false);
+    await lib.download(book, ch);
+    expect(await lib.pages(book, lib.chapters(bookId).single), hasLength(2));
+  });
+
+  test('locked categories excluded from history, updates, downloads and stats',
+      () {
+    final id = _insertBook(lib, source: '10', url: '/hidden', title: '隐藏');
+    _insertChapter(lib, id,
+        url: '/ch',
+        name: '1',
+        ordinal: 0,
+        visited: 1,
+        offline: _createOfflineDir(root, 'chapter-example'));
+    lib.db.execute("INSERT INTO categories VALUES('private')");
+    lib.db.execute("INSERT INTO membership VALUES(?, 'private')", [id]);
+    lib.db.execute(
+        "INSERT INTO category_meta(category,is_hidden) VALUES('private',1)");
+    expect(lib.recent(), isEmpty);
+    expect(lib.recent(history: true), isEmpty);
+    expect(lib.recent(history: true, deduplicateBooks: true), isEmpty);
+    expect(lib.recent(offline: true), isEmpty);
+    expect(lib.readingStats()['totalBooks'], 0);
+    lib.setHiddenCategoriesUnlocked(true);
+    expect(lib.recent(offline: true), hasLength(1));
+    expect(lib.readingStats()['totalBooks'], 1);
+  });
+
   test('download uses customDownloadDir and writes ComicInfo.xml when enabled',
       () async {
     _registerSource(lib, '10', '源');
@@ -342,9 +528,9 @@ void main() {
       book,
       lib.chapters(bookId).singleWhere((c) => c['id'] == ch1),
     );
-    final off1 = lib
-        .rows('SELECT offline FROM chapters WHERE id=?', [ch1])
-        .single['offline'] as String;
+    final off1 = lib.rows(
+            'SELECT offline FROM chapters WHERE id=?', [ch1]).single['offline']
+        as String;
     expect(p.isWithin(customDir.path, off1), isTrue);
     final comicInfo1 = File(p.join(off1, 'ComicInfo.xml'));
     expect(comicInfo1.existsSync(), isTrue);
@@ -359,10 +545,39 @@ void main() {
       book,
       lib.chapters(bookId).singleWhere((c) => c['id'] == ch2),
     );
-    final off2 = lib
-        .rows('SELECT offline FROM chapters WHERE id=?', [ch2])
-        .single['offline'] as String;
+    final off2 = lib.rows(
+            'SELECT offline FROM chapters WHERE id=?', [ch2]).single['offline']
+        as String;
     expect(File(p.join(off2, 'ComicInfo.xml')).existsSync(), isFalse);
+  });
+
+  test('queue limits parallel chapters and respects pause while draining',
+      () async {
+    _registerSource(lib, '10', '源');
+    final id = _insertBook(lib, source: '10', url: '/parallel', title: '并发');
+    for (int i = 0; i < 4; i++) {
+      _insertChapter(lib, id, url: '/$i', name: '$i', ordinal: i);
+    }
+    final barrier = Completer<void>();
+    handler = (_, cmd) async {
+      if (cmd['op'] == 'pages') {
+        await barrier.future;
+        return [
+          {'url': '/a'}
+        ];
+      }
+      return base64Encode(_validPngBytes);
+    };
+    lib.setDownloadConcurrency(2);
+    expect(lib.enqueueUnreadDownloads(id), 4);
+    await _waitUntil(() => lib.downloads.length == 2);
+    lib.pauseDownloads();
+    barrier.complete();
+    await _waitUntil(() => lib.downloads.isEmpty);
+    expect(lib.downloadQueue.map((t) => t.status), ['paused', 'paused']);
+    lib.resumeDownloads();
+    await _waitUntil(() => lib.downloadQueue.isEmpty);
+    expect(lib.recent(offline: true), hasLength(4));
   });
 
   test('reorderDownload moves tasks within bounds without displacing index 0',
@@ -380,16 +595,16 @@ void main() {
     for (final ch in lib.chapters(bookId)) {
       lib.enqueueDownload(book, ch);
     }
-    expect(lib.downloadQueue.map((t) => t.chapterId).toList(),
-        [c1, c2, c3, c4]);
+    expect(
+        lib.downloadQueue.map((t) => t.chapterId).toList(), [c1, c2, c3, c4]);
 
     lib.reorderDownload(c4, -10);
-    expect(lib.downloadQueue.map((t) => t.chapterId).toList(),
-        [c4, c1, c2, c3]);
+    expect(
+        lib.downloadQueue.map((t) => t.chapterId).toList(), [c4, c1, c2, c3]);
 
     lib.reorderDownload(c4, 2);
-    expect(lib.downloadQueue.map((t) => t.chapterId).toList(),
-        [c1, c2, c4, c3]);
+    expect(
+        lib.downloadQueue.map((t) => t.chapterId).toList(), [c1, c2, c4, c3]);
 
     // Now test with an actively downloading task at index 0
     final blockFirst = Completer<void>();
@@ -414,8 +629,8 @@ void main() {
     expect(lib.downloadQueue.first.chapterId, c1);
     // Attempting to move c3 above index 0 clamps to index 1
     lib.reorderDownload(c3, -10);
-    expect(lib.downloadQueue.map((t) => t.chapterId).toList(),
-        [c1, c3, c2, c4]);
+    expect(
+        lib.downloadQueue.map((t) => t.chapterId).toList(), [c1, c3, c2, c4]);
 
     // Attempting to move the currently downloading task is a no-op
     lib.reorderDownload(c1, 2);
@@ -469,8 +684,8 @@ void main() {
     _insertChapter(lib, b5, url: '/b5/1', name: '1', ordinal: 0);
 
     // Book 6: non-favorite (excluded)
-    final b6 =
-        _insertBook(lib, source: '10', url: '/m/6', title: 'Unfav', favorite: 0);
+    final b6 = _insertBook(lib,
+        source: '10', url: '/m/6', title: 'Unfav', favorite: 0);
     _insertChapter(lib, b6, url: '/b6/1', name: '1', ordinal: 0);
 
     lib.pauseDownloads();
@@ -562,7 +777,8 @@ void main() {
     expect(fetchCount, 1);
 
     final key = sha256
-        .convert(utf8.encode(jsonEncode(['10', 'https://example.com/cover.png'])))
+        .convert(
+            utf8.encode(jsonEncode(['10', 'https://example.com/cover.png'])))
         .toString();
     final diskFile = File(p.join(root.path, 'cache', 'covers', '$key.img'));
     expect(diskFile.existsSync(), isTrue);
@@ -573,7 +789,8 @@ void main() {
     expect(refreshed, base64Encode(_validPngBytes2));
   });
 
-  test('clearAllSessions clears secret.session.*, rotates profile.*, closes host',
+  test(
+      'clearAllSessions clears secret.session.*, rotates profile.*, closes host',
       () async {
     lib.setSecret('session.10', jsonEncode({'cookies': []}));
     lib.setSecret('session.20', jsonEncode({'cookies': []}));

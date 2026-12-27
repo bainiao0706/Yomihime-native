@@ -1,11 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 //import 'package:file_picker_ohos/file_picker_ohos.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_file_dialog/flutter_file_dialog.dart';
@@ -335,8 +333,8 @@ Future<String?> _exportData(String path, String appdataString,
     }
 
     void addOptionalDirectoryWithMarker(String name) {
-      final directory = Directory("$path${pathSep}$name");
-      final marker = File("$path${pathSep}$name.marker");
+      final directory = Directory("$path$pathSep$name");
+      final marker = File("$path$pathSep$name.marker");
       if (directory.existsSync()) {
         marker.writeAsStringSync("");
         encode.addFile(marker.name, marker.path);
@@ -431,7 +429,7 @@ Future<String?> _exportData(String path, String appdataString,
       'chapter_comments.marker',
       'comic_comments.marker'
     ]) {
-      final marker = File("$path${pathSep}$markerName");
+      final marker = File("$path$pathSep$markerName");
       if (marker.existsSync()) {
         marker.deleteSync();
       }
@@ -749,7 +747,7 @@ Future<bool> importData([String? filePath]) async {
         "The data file version is $fileVersion, while the app data version is "
             "$appVersion\nStop importing data");
   }
-  var dataReadRes = await appdata.readDataFromJson(json);
+  var dataReadRes = appdata.readDataFromJson(json);
   if (!dataReadRes) {
     LogManager.addLog(
         LogLevel.error, "Appdata", "appdata.readDataFromJson(json) failed");

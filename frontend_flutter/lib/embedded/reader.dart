@@ -25,7 +25,29 @@ class EmbeddedReadingData extends ReadingData {
   final List<JsonMap> chapters;
   bool _private;
   final _pages = <int, List<JsonMap>>{};
+  final _activeChapterIds = <int>{};
+  int? _currentChapterId;
+  bool _disposed = false;
   int _generation = 0;
+
+  int? _chapterIdForEp(int ep) {
+    final raw = chapters.elementAtOrNull(ep - 1)?['id'];
+    return raw is int ? raw : (raw is num ? raw.toInt() : null);
+  }
+
+  void _activateChapter(int chapterId) {
+    if (_disposed) return;
+    final previous = _currentChapterId;
+    if (previous != null && previous != chapterId) {
+      if (_activeChapterIds.remove(previous)) {
+        library.unregisterActiveChapter(previous);
+      }
+    }
+    _currentChapterId = chapterId;
+    if (_activeChapterIds.add(chapterId)) {
+      library.registerActiveChapter(chapterId);
+    }
+  }
 
   bool get _isPrivate {
     if (!_private && SuwayomiService.instance.incognitoMode) {
@@ -120,18 +142,39 @@ class EmbeddedReadingData extends ReadingData {
 
   @override
   void dispose() {
+    _disposed = true;
     invalidateEpisodeLoad();
+    _pages.clear();
+    final ids = List<int>.of(_activeChapterIds);
+    _activeChapterIds.clear();
+    _currentChapterId = null;
+    for (final id in ids) {
+      library.unregisterActiveChapter(id);
+    }
   }
 
   @override
   Future<Res<List<String>>> loadEpNetwork(int ep) async {
     final ch = chapters.elementAtOrNull(ep - 1);
     if (ch == null) return const Res.error('章节已移除');
+    final chId = _chapterIdForEp(ep);
+    if (chId != null) {
+      _activateChapter(chId);
+      final latest = library
+          .rows('SELECT offline FROM chapters WHERE id=?', [chId]).firstOrNull;
+      if (latest != null) {
+        ch['offline'] = latest['offline'];
+      }
+    }
     final current = ++_generation;
     try {
       final list = await library.pages(book, ch);
       if (current != _generation) return const Res.error('已切换章节');
+      _pages.remove(ep);
       _pages[ep] = list;
+      while (_pages.length > 3) {
+        _pages.remove(_pages.keys.first);
+      }
       if (!_isPrivate) {
         try {
           TranslationStore().recordChapterPageCount(
@@ -154,10 +197,21 @@ class EmbeddedReadingData extends ReadingData {
       int ep, int page, String url) async* {
     final item = _pages[ep]?.elementAtOrNull(page);
     if (item == null) throw StateError('章节目录已过期');
-    final result =
-        await library.imageWithPath(book, chapters[ep - 1], item, page);
-    yield DownloadProgress(result.bytes.length, result.bytes.length, url,
-        result.filePath, result.bytes);
+    final ch = chapters.elementAtOrNull(ep - 1);
+    if (ch == null) throw StateError('章节已移除');
+    final chId = _chapterIdForEp(ep);
+    if (chId != null) {
+      library.beginChapterRead(chId);
+    }
+    try {
+      final result = await library.imageWithPath(book, ch, item, page);
+      yield DownloadProgress(result.bytes.length, result.bytes.length, url,
+          result.filePath, result.bytes);
+    } finally {
+      if (chId != null) {
+        library.endChapterRead(chId);
+      }
+    }
   }
 
   @override
@@ -172,6 +226,10 @@ class EmbeddedReadingData extends ReadingData {
       return;
     }
     final chapter = chapters[ep - 1];
+    final chId = _chapterIdForEp(ep);
+    if (chId != null) {
+      _activateChapter(chId);
+    }
     final done = page == totalPages || (isTwoPage && page + 1 == totalPages);
     library.progress(chapter['id'], page, totalPages, finished: done);
     chapter['page'] = page;

@@ -50,11 +50,8 @@ class _MultiPagesFilterState extends State<MultiPagesFilter> {
         bottom: MediaQuery.of(context).padding.bottom + 24,
       ),
       itemCount: keys.length,
-      onReorder: (oldIndex, newIndex) {
+      onReorderItem: (oldIndex, newIndex) {
         setState(() {
-          if (newIndex > oldIndex) {
-            newIndex -= 1;
-          }
           final item = keys.removeAt(oldIndex);
           keys.insert(newIndex, item);
         });

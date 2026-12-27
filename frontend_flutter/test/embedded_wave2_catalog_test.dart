@@ -331,9 +331,9 @@ void main() {
         expect(
           lib
               .filterAndSortBooks(
-                all,
-                includeCategories: {'Action'},
-                excludeCategories: {'Hidden'},
+            all,
+            includeCategories: {'Action'},
+            excludeCategories: {'Hidden'},
               )
               .map((b) => b['id']),
           [b2],
@@ -596,6 +596,21 @@ void main() {
       }
     });
 
+    test('a broken second page cannot silently replace a complete PDF',
+        () async {
+      final lib = Library(root, host: _FakeHost(root));
+      addTearDown(lib.dispose);
+      final off = _createOfflineChapter(root, 'chapter-pdf-mixed', [
+        _validPngBytes1,
+        Uint8List.fromList([1, 2, 3, 4])
+      ]);
+      await expectLater(
+          lib.exportChapterPdf(
+              {'title': 'Mixed'}, {'name': 'Bad', 'offline': off}),
+          throwsStateError);
+      expect(Directory(p.join(root.path, 'exports')).existsSync(), isFalse);
+    });
+
     test('exportChapterPdf throws when chapter has no valid images', () async {
       final lib = Library(root, host: _FakeHost(root));
       try {
@@ -658,7 +673,14 @@ void main() {
 
         // Disabled embedComicInfo == false
         lib.setEmbedComicInfo(false);
-        final cbzWithout = await lib.exportChapterCbz(book, ch);
+        final original = await cbzWith.readAsBytes();
+        final copies = await Future.wait([
+          lib.exportChapterCbz(book, ch),
+          lib.exportChapterCbz(book, ch),
+        ]);
+        expect({cbzWith.path, ...copies.map((f) => f.path)}, hasLength(3));
+        expect(await cbzWith.readAsBytes(), original);
+        final cbzWithout = copies.first;
         final archWithout =
             ZipDecoder().decodeBytes(await cbzWithout.readAsBytes());
         expect(

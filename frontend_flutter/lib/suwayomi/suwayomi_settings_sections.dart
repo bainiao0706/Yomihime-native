@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/base.dart' show appdata;
 import 'package:pica_comic/main.dart' show MyApp;
 import 'package:pica_comic/pages/welcome_page.dart';
@@ -159,6 +159,9 @@ class _SuwayomiBackendSyncSettingsSectionState
       });
 
   Future<void> _exportBackup() => run('导出备份失败', () async {
+        if (service.isEmbeddedMode) {
+          throw StateError(SuwayomiService.embeddedModeDisabledMessage);
+        }
         final client = service.client;
         final url = await client.createBackupUrl();
         if (!mounted) return;
@@ -174,6 +177,9 @@ class _SuwayomiBackendSyncSettingsSectionState
       });
 
   Future<void> _restoreBackup() => run('恢复备份失败', () async {
+        if (service.isEmbeddedMode) {
+          throw StateError(SuwayomiService.embeddedModeDisabledMessage);
+        }
         final client = service.client;
         final result = await FilePicker.platform.pickFiles(
           dialogTitle: '导入恢复备份',
@@ -395,6 +401,47 @@ class _SuwayomiBackendSyncSettingsSectionState
 
   @override
   Widget build(BuildContext context) {
+    if (service.isEmbeddedMode) {
+      final cs = Theme.of(context).colorScheme;
+      return section([
+        _SettingsCard(
+          title: '嵌入式本地引擎已启用',
+          icon: Icons.dns_outlined,
+          children: [
+            Text(
+              '当前版本已完全切换为嵌入式本地引擎，不再需要外部 Suwayomi-Server。'
+              '旧版服务器地址、端口、JAR 路径与本地后端自动启动/托管设置已禁用。',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodyMedium
+                  ?.copyWith(color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              SuwayomiService.embeddedModeDisabledMessage,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _SettingsCard(
+          title: '备份与恢复（旧版服务器入口已停用）',
+          icon: Icons.backup_outlined,
+          children: [
+            Text(
+              '嵌入式模式下请前往内置书架的数据/备份入口导入或导出备份，无需连接旧版后端服务器。',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ]);
+    }
     final enabled = !busy && service.status.connected;
     return section([
       _connectionCard(),
@@ -620,7 +667,8 @@ class _SuwayomiTrackingSettingsSectionState
     extends _SettingsSectionState<SuwayomiTrackingSettingsSection> {
   @override
   Widget build(BuildContext context) {
-    final enabled = !busy && service.status.connected;
+    final isEmbedded = service.isEmbeddedMode;
+    final enabled = !busy && !isEmbedded && service.status.connected;
     void openTrackers() => Navigator.of(context).push(
           _slideRoute(const SuwayomiTrackersSettingsPage()),
         );
@@ -629,7 +677,9 @@ class _SuwayomiTrackingSettingsSectionState
       _SettingsActionCard(
         icon: Icons.track_changes_outlined,
         title: '追踪器账号',
-        subtitle: '登录第三方追踪平台，同步阅读进度与评分',
+        subtitle: isEmbedded
+            ? '嵌入式模式下旧版后端追踪器入口不可用，请使用内置书架追踪设置'
+            : '登录第三方追踪平台，同步阅读进度与评分',
         onTap: enabled ? openTrackers : null,
         trailing: FilledButton.tonal(
           onPressed: enabled ? openTrackers : null,
@@ -665,7 +715,9 @@ class _SuwayomiTrackingSettingsSectionState
       _SettingsActionCard(
         icon: Icons.sync_outlined,
         title: 'KOReader 同步',
-        subtitle: '管理同步账号与阅读进度同步策略',
+        subtitle: isEmbedded
+            ? '嵌入式模式下旧版后端同步入口不可用，请使用内置书架同步设置'
+            : '管理同步账号与阅读进度同步策略',
         onTap: enabled
             ? () => Navigator.of(context).push(
                   _slideRoute(const SuwayomiKoSyncPage()),
@@ -710,14 +762,18 @@ class _SuwayomiDownloadUpdateSettingsSectionState
 
   @override
   Widget build(BuildContext context) {
-    final path = service.effectiveDownloadsPath;
-    final enabled = !busy && service.status.connected;
+    final isEmbedded = service.isEmbeddedMode;
+    final path = isEmbedded ? '' : service.effectiveDownloadsPath;
+    final enabled = !busy && !isEmbedded && service.status.connected;
     return section([
       _SettingsCard(
         title: '下载目录与格式',
         icon: Icons.folder_outlined,
         children: [
-          Text(path.isEmpty ? '未连接后端' : path,
+          Text(
+              isEmbedded
+                  ? '当前为嵌入式本地引擎模式，下载目录与任务由内置引擎管理（旧版 Suwayomi 后端入口已停用）'
+                  : (path.isEmpty ? '未连接后端' : path),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   )),
@@ -824,15 +880,17 @@ class _SuwayomiDownloadUpdateSettingsSectionState
           ),
         ],
       ),
-      const SizedBox(height: 12),
-      _SettingsActionCard(
-        icon: Icons.tune_outlined,
-        title: '更新策略与缓存清理',
-        subtitle: '并发下载、自动更新与缓存清理',
-        onTap: () => Navigator.of(context).push(
-          _slideRoute(const SuwayomiServerSettingsPage()),
+      if (!isEmbedded) ...[
+        const SizedBox(height: 12),
+        _SettingsActionCard(
+          icon: Icons.tune_outlined,
+          title: '更新策略与缓存清理',
+          subtitle: '并发下载、自动更新与缓存清理',
+          onTap: () => Navigator.of(context).push(
+            _slideRoute(const SuwayomiServerSettingsPage()),
+          ),
         ),
-      ),
+      ],
       if (Platform.isWindows) ...[
         const SizedBox(height: 12),
         _SettingsCard(
@@ -1005,7 +1063,9 @@ class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
       await widget.service.setDownloadPathPolicy(pathTemplate: value);
       if (!mounted) return;
       final syncErr = widget.service.lastDownloadPathPolicySyncError;
-      if (!widget.service.status.connected) {
+      if (widget.service.isEmbeddedMode) {
+        widget.notify('命名模板已本地保存（嵌入式模式无需同步到旧版后端）');
+      } else if (!widget.service.status.connected) {
         widget.notify('命名模板已本地保存，连接后端后自动同步');
       } else if (syncErr != null) {
         widget.notify('命名模板已保存（后端同步失败：$syncErr）');
@@ -1024,11 +1084,13 @@ class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
     final preview = s.previewDownloadPath(pathTemplate: _templateCtrl.text);
     final ext = s.backendDownloadAsCbz ? '.cbz' : '/';
     final usingCustom = _templateCtrl.text.trim().isNotEmpty;
-    final syncText = !s.status.connected
-        ? '后端未连接，连接后自动同步'
-        : s.lastDownloadPathPolicySyncError != null
-            ? '后端同步失败：${s.lastDownloadPathPolicySyncError}'
-            : '已同步到后端（仅影响新下载）';
+    final syncText = s.isEmbeddedMode
+        ? '嵌入式模式：仅本地保存规则，无需连接旧版 Suwayomi-Server'
+        : !s.status.connected
+            ? '后端未连接，连接后自动同步'
+            : s.lastDownloadPathPolicySyncError != null
+                ? '后端同步失败：${s.lastDownloadPathPolicySyncError}'
+                : '已同步到后端（仅影响新下载）';
 
     return _SettingsCard(
       title: '下载路径与命名规则',

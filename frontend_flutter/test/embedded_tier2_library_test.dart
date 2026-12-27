@@ -367,8 +367,13 @@ void main() {
       expect(afterRead[1]['finished'], 1);
       expect(afterRead[2]['finished'], 1);
       expect(afterRead[3]['finished'], 0);
-      expect(afterRead[0]['visited'], greaterThanOrEqualTo(500));
-      expect(afterRead[1]['visited'], greaterThan(0));
+      expect(afterRead[0]['visited'], 500);
+      expect(afterRead[1]['visited'], 0);
+      expect(
+        lib.rows('SELECT status_updated FROM chapter_meta WHERE chapter=?',
+            [ids[1]]).single['status_updated'],
+        greaterThan(0),
+      );
       expect(afterRead[1]['bookmark'], 1);
       expect(afterRead[2]['offline'], 'C:/offline/2');
       expect(afterRead[2]['page'], 4);

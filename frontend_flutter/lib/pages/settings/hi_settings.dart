@@ -43,6 +43,7 @@ class _HitomiSettingsState extends State<HitomiSettings> {
           appdata.updateSettings();
           setState(() {});
         }
+        return null;
       },
     );
   }

@@ -19,16 +19,15 @@ import suwayomi.tachidesk.manga.impl.util.ConstructorRepairReader
 import xyz.nulldev.androidcompat.*
 import xyz.nulldev.ts.config.configManagerModule
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.CookieHandler
 import java.net.CookieManager
-import java.net.URL
 import java.net.URLClassLoader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.FileSystems
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.Security
 import java.util.Base64
@@ -40,22 +39,54 @@ import org.w3c.dom.Element
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.system.exitProcess
 
+private const val CONVERT_APK_MAX_BYTES = 64L * 1024 * 1024
+
 private fun convert(apk: File, target: File) {
     require(!target.exists() && target.parentFile == apk.parentFile)
+    require(apk.isFile && apk.length() in 1..CONVERT_APK_MAX_BYTES) { "APK file exceeds 64 MiB limit" }
     val handler = BaksmaliBaseDexExceptionHandler()
     try {
         Dex2jar.from(ConstructorRepairReader(MultiDexFileReader.open(apk.readBytes())))
             .withExceptionHandler(handler).skipDebug(true).dontSanitizeNames(true).computeFrames(true).to(target.toPath())
         check(!handler.hasException()) { "DEX conversion failed" }
         FileSystems.newFileSystem(target.toPath()).use { fs ->
-            ApkFile(apk).use { Files.writeString(fs.getPath("/AndroidManifest.xml"), it.manifestXml) }
             ZipFile(apk).use { z ->
+                val manifestEntry = requireNotNull(z.getEntry("AndroidManifest.xml")) { "Missing AndroidManifest.xml" }
+                if (manifestEntry.size > META_MANIFEST_MAX_BYTES) {
+                    throw IOException("AndroidManifest.xml exceeds 2 MiB limit")
+                }
+                val rawManifest = z.getInputStream(manifestEntry).use { it.readNBytes(META_MANIFEST_MAX_BYTES + 1) }
+                if (rawManifest.isEmpty() || rawManifest.size > META_MANIFEST_MAX_BYTES) {
+                    throw IOException("AndroidManifest.xml missing or exceeds 2 MiB limit")
+                }
+                val manifestXml = ApkFile(apk).use { it.manifestXml }
+                if (manifestXml == null ||
+                    manifestXml.length > META_MANIFEST_MAX_BYTES ||
+                    manifestXml.toByteArray(Charsets.UTF_8).size > META_MANIFEST_MAX_BYTES
+                ) {
+                    throw IOException("AndroidManifest.xml missing or exceeds 2 MiB limit")
+                }
+                Files.writeString(fs.getPath("/AndroidManifest.xml"), manifestXml)
+                var totalCopied = 0L
+                val buffer = ByteArray(8192)
                 for (e in z.entries()) {
                     if (e.isDirectory || !(e.name.startsWith("assets/") || e.name.startsWith("res/") || e.name == "resources.arsc")) continue
                     require('\\' !in e.name && ".." !in e.name.split('/'))
                     val dst = fs.getPath("/" + e.name)
                     Files.createDirectories(dst.parent)
-                    z.getInputStream(e).use { Files.copy(it, dst, StandardCopyOption.REPLACE_EXISTING) }
+                    z.getInputStream(e).use { input ->
+                        Files.newOutputStream(dst).use { out ->
+                            var n = input.read(buffer)
+                            while (n >= 0) {
+                                totalCopied += n
+                                if (totalCopied > JAR_SIG_MAX_TOTAL_BYTES) {
+                                    throw IOException("APK decompressed resources exceed 256 MiB limit")
+                                }
+                                out.write(buffer, 0, n)
+                                n = input.read(buffer)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -70,7 +101,15 @@ private fun entry(file: File, expectedPackage: String?, expectedCode: String?): 
         setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
         isNamespaceAware = true
     }.newDocumentBuilder()
-    val doc = z.getInputStream(requireNotNull(z.getEntry("AndroidManifest.xml"))).use { parser.parse(it) }
+    val manifestEntry = requireNotNull(z.getEntry("AndroidManifest.xml"))
+    if (manifestEntry.size > META_MANIFEST_MAX_BYTES) {
+        throw IOException("AndroidManifest.xml exceeds 2 MiB limit")
+    }
+    val manifestBytes = z.getInputStream(manifestEntry).use { it.readNBytes(META_MANIFEST_MAX_BYTES + 1) }
+    if (manifestBytes.isEmpty() || manifestBytes.size > META_MANIFEST_MAX_BYTES) {
+        throw IOException("AndroidManifest.xml missing or exceeds 2 MiB limit")
+    }
+    val doc = manifestBytes.inputStream().use { parser.parse(it) }
     val pkg = doc.documentElement.getAttribute("package")
     val meta = doc.getElementsByTagName("meta-data")
     val ns = "http://schemas.android.com/apk/res/android"
@@ -857,73 +896,6 @@ private fun inspectMeta(file: File): JsonObject {
         put("nsfw", nsfw)
         put("iconBase64", iconBase64)
         if (error != null) put("error", error)
-    }
-}
-
-private class ChildFirstURLClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassLoader(urls, parent) {
-    init {
-        registerAsParallelCapable()
-    }
-
-    override fun loadClass(name: String, resolve: Boolean): Class<*> {
-        if (PARENT_FIRST_PREFIXES.any { name.startsWith(it) }) {
-            return super.loadClass(name, resolve)
-        }
-        synchronized(getClassLoadingLock(name)) {
-            var clazz = findLoadedClass(name)
-            if (clazz == null) {
-                clazz = try {
-                    findClass(name)
-                } catch (_: ClassNotFoundException) {
-                    null
-                }
-            }
-            if (clazz != null) {
-                if (resolve) resolveClass(clazz)
-                return clazz
-            }
-            return super.loadClass(name, resolve)
-        }
-    }
-
-    private companion object {
-        init {
-            runCatching { ClassLoader.registerAsParallelCapable() }
-        }
-
-        val PARENT_FIRST_PREFIXES = arrayOf(
-            "java.",
-            "javax.",
-            "sun.",
-            "com.sun.",
-            "jdk.",
-            "org.w3c.",
-            "org.xml.",
-            "org.ietf.",
-            "org.omg.",
-            "org.koin.",
-            "org.json.",
-            "kotlin.",
-            "kotlinx.",
-            "android.",
-            "androidx.",
-            "eu.kanade.tachiyomi.",
-            "okhttp3.",
-            "okio.",
-            "org.jsoup.",
-            "rx.",
-            "org.slf4j.",
-            "ch.qos.logback.",
-            "org.bouncycastle.",
-            "com.android.apksig.",
-            "xyz.nulldev.",
-            "suwayomi.",
-            "uy.kohesive.",
-            "yomihime.",
-            "app.cash.quickjs.",
-            "org.graalvm.",
-            "com.oracle.",
-        )
     }
 }
 

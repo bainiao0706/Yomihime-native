@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/network/base_comic.dart';
 import 'package:pica_comic/network/res.dart';
@@ -304,6 +304,13 @@ class _CreateFolderDialogState extends State<_CreateFolderDialog> {
   bool loading = false;
 
   @override
+  void dispose() {
+    controller.dispose();
+    focusNode.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     focusNode.requestFocus();
     return SimpleDialog(
@@ -340,6 +347,7 @@ class _CreateFolderDialogState extends State<_CreateFolderDialog> {
                         loading = true;
                       });
                       widget.data.addFolder!(controller.text).then((b) {
+                        if (!mounted || !context.mounted) return;
                         if (b.error) {
                           showToast(message: b.errorMessage!);
                           setState(() {

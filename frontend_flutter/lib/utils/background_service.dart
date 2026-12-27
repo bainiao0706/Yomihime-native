@@ -1,5 +1,5 @@
 import 'dart:ui';
-import 'package:flutter/cupertino.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:pica_comic/foundation/comic_source/built_in/picacg.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:workmanager/workmanager.dart';

@@ -643,7 +643,7 @@ class ComicChapters {
       : _chapters = null;
 
   factory ComicChapters.fromJson(dynamic json) {
-    if (json is! Map) return ComicChapters(const {});
+    if (json is! Map) return const ComicChapters({});
     var chapters = <String, String>{};
     var groupedChapters = <String, Map<String, String>>{};
     for (var entry in json.entries) {
@@ -670,7 +670,7 @@ class ComicChapters {
     } else if (chapters.isNotEmpty) {
       return ComicChapters(chapters);
     } else {
-      return ComicChapters(const {});
+      return const ComicChapters({});
     }
   }
 
@@ -693,7 +693,7 @@ class ComicChapters {
   Iterable<String> get groups => _groupedChapters?.keys ?? [];
 
   Map<String, String> get allChapters {
-    if (_chapters != null) return _chapters!;
+    if (_chapters != null) return _chapters;
     var res = <String, String>{};
     for (var entry in _groupedChapters!.values) {
       res.addAll(entry);

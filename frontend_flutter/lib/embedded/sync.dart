@@ -232,21 +232,31 @@ String _pickAniTitle(dynamic raw) {
 
 final _clocks = Expando<DateTime Function()>('libraryClock');
 
-typedef _OnlineState = ({
-  Set<String> categories,
-  Set<int> bookIds,
-  Set<int> chapterIds,
-  Set<(int, String)> memberships,
-  Map<int, ({int page, int total, int visited, int finished, int bookmark})>
-      chapters,
-  Map<int, ({num? number, int marked})> chapterMeta,
-});
-
 int _retryBackoffUs(int fails, int cycleUs) {
   final shift = (fails - 1).clamp(0, 4);
   final minutes = (5 * (1 << shift)).clamp(5, 60);
   final backoff = Duration(minutes: minutes).inMicroseconds;
   return backoff < cycleUs ? backoff : cycleUs;
+}
+
+class MergeReport {
+  const MergeReport({
+    required this.added,
+    required this.updated,
+    required this.skipped,
+    this.restoredFavorites = 0,
+    this.skippedReasons = const <String>[],
+    this.restoredFields = const <String>[],
+  });
+
+  final int added;
+  final int updated;
+  final int skipped;
+  final int restoredFavorites;
+  final List<String> skippedReasons;
+  final List<String> restoredFields;
+
+  int get total => added + updated + restoredFavorites;
 }
 
 extension LocalSync on Library {
@@ -257,120 +267,44 @@ extension LocalSync on Library {
     _clocks[this] = clock;
   }
 
-  _OnlineState _captureOnlineState() {
-    final categories = rows('SELECT name FROM categories')
-        .map((r) => r['name'] as String)
-        .toSet();
-    final onlineBooks =
-        rows("SELECT id FROM books WHERE source!='local'").map((r) => r['id'] as int).toSet();
-    final memberships = <(int, String)>{};
-    final chapters =
-        <int, ({int page, int total, int visited, int finished, int bookmark})>{};
-    final chapterMeta = <int, ({num? number, int marked})>{};
-    if (onlineBooks.isNotEmpty) {
-      for (final m in rows(
-          "SELECT m.book, m.category FROM membership m JOIN books b ON m.book=b.id WHERE b.source!='local'")) {
-        memberships.add((m['book'] as int, m['category'] as String));
-      }
-      for (final c in rows(
-          "SELECT c.id, c.page, c.total, c.visited, c.finished, c.bookmark FROM chapters c JOIN books b ON c.book=b.id WHERE b.source!='local'")) {
-        chapters[c['id'] as int] = (
-          page: c['page'] as int,
-          total: c['total'] as int,
-          visited: c['visited'] as int,
-          finished: c['finished'] as int,
-          bookmark: c['bookmark'] as int,
-        );
-      }
-      for (final m in rows(
-          "SELECT m.chapter, m.number, m.marked FROM chapter_meta m JOIN chapters c ON m.chapter=c.id JOIN books b ON c.book=b.id WHERE b.source!='local'")) {
-        chapterMeta[m['chapter'] as int] = (
-          number: m['number'] as num?,
-          marked: m['marked'] as int,
-        );
-      }
-    }
-    return (
-      categories: categories,
-      bookIds: onlineBooks,
-      chapterIds: chapters.keys.toSet(),
-      memberships: memberships,
-      chapters: chapters,
-      chapterMeta: chapterMeta,
-    );
+  int _globalHistoryClearedAt() {
+    final v = int.tryParse(option('history.clearedAt')) ?? 0;
+    return v > 0 ? v : 0;
   }
 
-  void _restoreOnlineState(_OnlineState pre) {
-    _transaction(() {
-      final currentBooks = rows("SELECT id FROM books WHERE source!='local'")
-          .map((r) => r['id'] as int)
-          .toList();
-      final addedBooks =
-          currentBooks.where((id) => !pre.bookIds.contains(id)).toSet();
-
-      final currentChapters = rows(
-              "SELECT c.id, c.book FROM chapters c JOIN books b ON c.book=b.id WHERE b.source!='local'")
-          .toList();
-      for (final row in currentChapters) {
-        final cid = row['id'] as int;
-        if (!pre.chapterIds.contains(cid)) {
-          db.execute('DELETE FROM chapter_meta WHERE chapter=?', [cid]);
-          db.execute('DELETE FROM chapters WHERE id=?', [cid]);
-        }
-      }
-
-      for (final m in rows(
-          "SELECT m.book, m.category FROM membership m JOIN books b ON m.book=b.id WHERE b.source!='local'")) {
-        final key = (m['book'] as int, m['category'] as String);
-        if (!pre.memberships.contains(key)) {
-          db.execute('DELETE FROM membership WHERE book=? AND category=?',
-              [key.$1, key.$2]);
-        }
-      }
-
-      for (final bid in addedBooks) {
-        db.execute('DELETE FROM books WHERE id=?', [bid]);
-      }
-
-      for (final cat in rows('SELECT name FROM categories')
-          .map((r) => r['name'] as String)
-          .toList()) {
-        if (!pre.categories.contains(cat)) {
-          db.execute(
-              'DELETE FROM categories WHERE name=? AND NOT EXISTS(SELECT 1 FROM membership WHERE category=?)',
-              [cat, cat]);
-        }
-      }
-
-      for (final entry in pre.chapters.entries) {
-        final cid = entry.key;
-        final c = entry.value;
-        db.execute(
-            'UPDATE chapters SET page=?, total=?, visited=?, finished=?, bookmark=? WHERE id=?',
-            [c.page, c.total, c.visited, c.finished, c.bookmark, cid]);
-        final meta = pre.chapterMeta[cid];
-        if (meta != null) {
-          db.execute(
-              'INSERT OR REPLACE INTO chapter_meta(chapter, number, marked) VALUES(?,?,?)',
-              [cid, meta.number, meta.marked]);
-        } else {
-          db.execute('DELETE FROM chapter_meta WHERE chapter=?', [cid]);
-        }
-      }
-    });
+  int _bookHistoryClearedAt(String source, String url) {
+    final v = int.tryParse(option('history.cleared.$source::$url')) ?? 0;
+    return v > 0 ? v : 0;
   }
 
-  void _mergeLabels(int book, List names) {
+  bool _mergeLabels(int book, List names) {
+    var changed = false;
     for (final s in names.cast<String>().toSet()) {
       if (s.trim().isEmpty) continue;
       db.execute('INSERT OR IGNORE INTO categories VALUES(?)', [s]);
       db.execute('INSERT OR IGNORE INTO membership VALUES(?,?)', [book, s]);
+      if (db.getUpdatedRows() > 0) changed = true;
     }
+    return changed;
+  }
+
+  JsonMap _bookTracksForSnapshot(int bookId) {
+    final result = <String, dynamic>{};
+    for (final svc in kTrackerServices) {
+      final binding = serviceTrack(bookId, svc);
+      if (binding == null) continue;
+      result[svc] = {
+        ...binding,
+        'hasMeta': _hasStoredMeta(bookId, svc),
+      };
+    }
+    return result;
   }
 
   // Online identifiers only. No local paths, executable files or credentials.
   JsonMap snapshot({Set<(String, String)> preserve = const {}}) => {
         'format': 'yomihime/1',
+        'clearedAt': _globalHistoryClearedAt(),
         'books': [
           for (final b in rows(
                   "SELECT * FROM books WHERE source!='local' ORDER BY id DESC")
@@ -378,87 +312,534 @@ extension LocalSync on Library {
                   b['favorite'] == 1 ||
                   preserve
                       .contains((b['source'] as String, b['url'] as String))))
-            {
-              'title': b['title'],
-              'source': b['source'],
-              'url': b['url'],
-              'cover': b['cover'],
-              'labels': labels(b['id']),
-              'chapters': rows(
-                  '''SELECT c.url,c.name,c.ordinal,c.added,c.page,c.total,c.visited,c.finished,c.bookmark,
-        coalesce(m.marked,0) marked,m.number FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
-        WHERE c.book=? ORDER BY c.ordinal''', [b['id']])
-            }
+            () {
+              final int bookId = b['id'] as int;
+              final String source = b['source'] as String;
+              final String url = b['url'] as String;
+              final note = (rows(
+                        'SELECT note FROM book_meta WHERE book=?',
+                        [bookId],
+                      ).firstOrNull?['note'] as String?) ??
+                  '';
+              return <String, dynamic>{
+                'title': b['title'],
+                'source': source,
+                'url': url,
+                'cover': b['cover'],
+                'favorite': b['favorite'],
+                'clearedAt': _bookHistoryClearedAt(source, url),
+                'note': note,
+                'tracks': _bookTracksForSnapshot(bookId),
+                'labels': labels(bookId),
+                'chapters': [
+                  for (final c in rows(
+                      '''SELECT c.url,c.name,c.ordinal,c.added,c.active,c.page,c.total,c.visited,c.finished,c.bookmark,
+        coalesce(m.marked,0) marked,m.number,coalesce(m.status_updated,0) status_updated
+        FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
+        WHERE c.book=? ORDER BY c.ordinal''', [bookId]))
+                    <String, dynamic>{
+                      'url': c['url'],
+                      'name': c['name'],
+                      'ordinal': c['ordinal'],
+                      'added': c['added'],
+                      'active': c['active'],
+                      'page': c['page'],
+                      'total': c['total'],
+                      'visited': c['visited'],
+                      'finished': c['finished'],
+                      'bookmark': c['bookmark'],
+                      'marked': c['marked'],
+                      'number': c['number'],
+                      'statusUpdated': c['status_updated'] ?? 0,
+                    },
+                ],
+              };
+            }()
         ]
       };
 
-  int merge(JsonMap data) {
+  MergeReport mergeDetailed(
+    JsonMap data, {
+    bool restoreFavorites = false,
+    bool manualRestore = false,
+  }) =>
+      _transaction(
+        () => _mergeRows(
+          data,
+          restoreFavorites: restoreFavorites,
+          manualRestore: manualRestore,
+        ),
+      );
+
+  int merge(
+    JsonMap data, {
+    bool restoreFavorites = false,
+    bool manualRestore = false,
+  }) =>
+      mergeDetailed(
+        data,
+        restoreFavorites: restoreFavorites,
+        manualRestore: manualRestore,
+      ).total;
+
+  // Build a consistent upload without publishing provisional rows to the UI.
+  // No transaction spans network I/O. Failed PUTs cannot undo local edits.
+  JsonMap _previewMerge(JsonMap data, Set<(String, String)> preserve) {
+    db.execute('SAVEPOINT dav_preview');
+    try {
+      _mergeRows(data);
+      return snapshot(preserve: preserve);
+    } finally {
+      db.execute('ROLLBACK TO dav_preview');
+      db.execute('RELEASE dav_preview');
+    }
+  }
+
+  MergeReport _mergeRows(
+    JsonMap data, {
+    bool restoreFavorites = false,
+    bool manualRestore = false,
+  }) {
     if (data['format'] != 'yomihime/1' || data['books'] is! List) {
       throw const FormatException('未知的同步文件');
     }
-    return _transaction(() {
-      int count = 0;
-      for (final b in (data['books'] as List).cast<JsonMap>()) {
-        final source = b['source'] as String, url = b['url'] as String;
-        if (int.tryParse(source) == null || url.isEmpty || source == '0') {
-          throw const FormatException('无效的在线漫画标识');
-        }
+    var added = 0;
+    var updated = 0;
+    var skipped = 0;
+    var restoredFavorites = 0;
+    final skippedReasons = <String>[];
+    final restoredFields = <String>{};
+
+    final rawRemoteGlobalCleared = _asInt(data['clearedAt']) ?? 0;
+    final remoteGlobalClearedAt =
+        rawRemoteGlobalCleared > 0 ? rawRemoteGlobalCleared : 0;
+    final localGlobalClearedAt = _globalHistoryClearedAt();
+    if (!manualRestore && remoteGlobalClearedAt > localGlobalClearedAt) {
+      setOption('history.clearedAt', '$remoteGlobalClearedAt');
+      db.execute(
+        '''UPDATE chapters SET visited=0
+           WHERE visited>0 AND visited<=?
+             AND book IN (SELECT id FROM books WHERE source!='local')''',
+        [remoteGlobalClearedAt],
+      );
+      restoredFields.add('historyTombstones');
+    }
+
+    for (final b in (data['books'] as List).cast<JsonMap>()) {
+      final source = b['source'] as String, url = b['url'] as String;
+      if (int.tryParse(source) == null || url.isEmpty || source == '0') {
+        throw const FormatException('无效的在线漫画标识');
+      }
+      final title = b['title'] as String;
+      final cover = b['cover'] as String;
+      final remoteIsFav = b['favorite'] != 0 && b['favorite'] != false;
+
+      final existingBook = rows(
+        'SELECT id, favorite, unfavorited FROM books WHERE source=? AND url=?',
+        [source, url],
+      ).firstOrNull;
+
+      final int id;
+      if (existingBook == null) {
         db.execute(
-            'INSERT OR IGNORE INTO books(source,url,title,cover) VALUES(?,?,?,?)',
-            [source, url, b['title'] as String, b['cover'] as String]);
-        final id =
-            rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
-                .single['id'] as int;
-        _mergeLabels(id, b['labels'] as List);
-        for (final c in (b['chapters'] as List).cast<JsonMap>()) {
-          if ((c['page'] as int) < 1 ||
-              (c['total'] as int) < 0 ||
-              (c['visited'] as int) < 0 ||
-              ![0, 1].contains(c['finished']) ||
-              ![0, 1].contains(c['bookmark'])) {
-            throw const FormatException('阅读记录无效');
+          'INSERT INTO books(source,url,title,cover,favorite,unfavorited) VALUES(?,?,?,?,?,?)',
+          [source, url, title, cover, remoteIsFav ? 1 : 0, 0],
+        );
+        id = db.lastInsertRowId;
+        added++;
+        restoredFields.add('books');
+      } else {
+        id = existingBook['id'] as int;
+        final localFav = (existingBook['favorite'] as int?) ?? 1;
+        final localUnfav = (existingBook['unfavorited'] as int?) ?? 0;
+        if (localFav == 0 && localUnfav == 0) {
+          if (remoteIsFav) {
+            db.execute('UPDATE books SET favorite=1 WHERE id=?', [id]);
+            restoredFavorites++;
+            restoredFields.add('books');
+          } else {
+            updated++;
+          }
+        } else if (localFav == 0 && localUnfav == 1) {
+          if (restoreFavorites && remoteIsFav) {
+            db.execute(
+              'UPDATE books SET favorite=1, unfavorited=0 WHERE id=?',
+              [id],
+            );
+            restoredFavorites++;
+            restoredFields.add('books');
+          } else {
+            skipped++;
+            skippedReasons.add('跳过恢复收藏：$title（用户已手动取消收藏）');
+          }
+        } else {
+          updated++;
+        }
+      }
+
+      if (_mergeLabels(id, (b['labels'] as List?) ?? const [])) {
+        restoredFields.add('categories');
+      }
+
+      // A1: per-book & global history clear tombstones
+      final rawRemoteBookCleared = _asInt(b['clearedAt']) ?? 0;
+      final remoteBookClearedAt =
+          rawRemoteBookCleared > 0 ? rawRemoteBookCleared : 0;
+      final localBookClearedAt = _bookHistoryClearedAt(source, url);
+      if (!manualRestore && remoteBookClearedAt > localBookClearedAt) {
+        setOption('history.cleared.$source::$url', '$remoteBookClearedAt');
+        restoredFields.add('historyTombstones');
+      }
+      final remoteClearedAt = manualRestore
+          ? 0
+          : (remoteGlobalClearedAt > remoteBookClearedAt
+              ? remoteGlobalClearedAt
+              : remoteBookClearedAt);
+      var effectiveClearedAt = 0;
+      if (!manualRestore) {
+        for (final ts in [
+          localGlobalClearedAt,
+          remoteGlobalClearedAt,
+          localBookClearedAt,
+          remoteBookClearedAt,
+        ]) {
+          if (ts > effectiveClearedAt) effectiveClearedAt = ts;
+        }
+      }
+      if (!manualRestore && remoteClearedAt > 0) {
+        db.execute(
+          'UPDATE chapters SET visited=0 WHERE book=? AND visited>0 AND visited<=?',
+          [id, remoteClearedAt],
+        );
+        if (db.getUpdatedRows() > 0) {
+          restoredFields.add('historyTombstones');
+        }
+      }
+
+      // M6: merge book note (fill empty local note, report conflict otherwise)
+      final rawRemoteNote = b['note'];
+      if (rawRemoteNote is String && rawRemoteNote.trim().isNotEmpty) {
+        final localNote = (rows(
+                  'SELECT note FROM book_meta WHERE book=?',
+                  [id],
+                ).firstOrNull?['note'] as String?) ??
+            '';
+        if (localNote.trim().isEmpty) {
+          db.execute(
+            '''INSERT INTO book_meta(book,note) VALUES(?,?)
+               ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
+            [id, rawRemoteNote],
+          );
+          restoredFields.add('notes');
+        } else if (localNote.trim() != rawRemoteNote.trim()) {
+          skippedReasons.add('保留本地备注（远端备注不同）：$title');
+        }
+      }
+
+      // M6: merge 7-tracker bindings (non-regressive synced, fill unbound)
+      final rawTracks = b['tracks'];
+      if (rawTracks is Map) {
+        for (final entry in rawTracks.entries) {
+          final svc = entry.key;
+          if (svc is! String || !kTrackerServices.contains(svc)) {
+            skippedReasons.add('跳过未知追踪服务：$svc');
+            continue;
+          }
+          final val = entry.value;
+          if (val is! Map) continue;
+          final remoteMedia = _asPositiveInt(val['media']);
+          if (remoteMedia == null) continue;
+          final parsedSynced = _asInt(val['synced']) ?? 0;
+          final remoteSynced = parsedSynced < 0 ? 0 : parsedSynced;
+          final remoteTitle = val['title'] is String ? val['title'] as String : '';
+          final remoteHasMeta = val['hasMeta'] == true ||
+              val.containsKey('status') ||
+              val.containsKey('score') ||
+              val.containsKey('startDate') ||
+              val.containsKey('finishDate') ||
+              val.containsKey('private');
+          final localTrack = serviceTrack(id, svc);
+          if (localTrack == null) {
+            if (svc == 'anilist') {
+              db.execute(
+                'INSERT OR REPLACE INTO tracks(book,media,synced) VALUES(?,?,?)',
+                [id, remoteMedia, remoteSynced],
+              );
+              if (remoteHasMeta || remoteTitle.isNotEmpty) {
+                final meta = <String, dynamic>{
+                  if (remoteTitle.isNotEmpty) 'title': remoteTitle,
+                  if (remoteHasMeta) ...{
+                    'status': _normalizeStatus(val['status']),
+                    'score': _asScore(val['score']),
+                    'startDate': _normalizeDate(val['startDate']),
+                    'finishDate': _normalizeDate(val['finishDate']),
+                    'private': val['private'] == true,
+                  },
+                };
+                setOption('track.anilist.meta.$id', jsonEncode(meta));
+              }
+            } else {
+              final payload = <String, dynamic>{
+                'media': remoteMedia,
+                'synced': remoteSynced,
+                'title': remoteTitle,
+                if (remoteHasMeta) ...{
+                  'status': _normalizeStatus(val['status']),
+                  'score': _asScore(val['score']),
+                  'startDate': _normalizeDate(val['startDate']),
+                  'finishDate': _normalizeDate(val['finishDate']),
+                  'private': val['private'] == true,
+                },
+              };
+              setOption('track.$svc.$id', jsonEncode(payload));
+            }
+            restoredFields.add('tracks');
+          } else if (localTrack['media'] == remoteMedia) {
+            final localSynced = localTrack['synced'] as int;
+            final mergedSynced =
+                remoteSynced > localSynced ? remoteSynced : localSynced;
+            final localTitle = localTrack['title'] as String;
+            final mergedTitle =
+                (localTitle.isEmpty && remoteTitle.isNotEmpty)
+                    ? remoteTitle
+                    : localTitle;
+            final localHasMeta = _hasStoredMeta(id, svc);
+            final fillMeta = !localHasMeta && remoteHasMeta;
+            final trackChanged = mergedSynced != localSynced ||
+                mergedTitle != localTitle ||
+                fillMeta;
+            if (trackChanged) {
+              if (svc == 'anilist') {
+                db.execute(
+                  'UPDATE tracks SET synced=? WHERE book=? AND media=?',
+                  [mergedSynced, id, remoteMedia],
+                );
+                if (fillMeta) {
+                  setOption(
+                    'track.anilist.meta.$id',
+                    jsonEncode({
+                      'title': mergedTitle,
+                      'status': _normalizeStatus(val['status']),
+                      'score': _asScore(val['score']),
+                      'startDate': _normalizeDate(val['startDate']),
+                      'finishDate': _normalizeDate(val['finishDate']),
+                      'private': val['private'] == true,
+                    }),
+                  );
+                } else if (mergedTitle != localTitle) {
+                  final meta = _readJsonOption('track.anilist.meta.$id');
+                  meta['title'] = mergedTitle;
+                  setOption('track.anilist.meta.$id', jsonEncode(meta));
+                }
+              } else {
+                final payload = <String, dynamic>{
+                  'media': remoteMedia,
+                  'synced': mergedSynced,
+                  'title': mergedTitle,
+                };
+                if (fillMeta) {
+                  payload['status'] = _normalizeStatus(val['status']);
+                  payload['score'] = _asScore(val['score']);
+                  payload['startDate'] = _normalizeDate(val['startDate']);
+                  payload['finishDate'] = _normalizeDate(val['finishDate']);
+                  payload['private'] = val['private'] == true;
+                } else if (localHasMeta) {
+                  payload['status'] = localTrack['status'];
+                  payload['score'] = localTrack['score'];
+                  payload['startDate'] = localTrack['startDate'];
+                  payload['finishDate'] = localTrack['finishDate'];
+                  payload['private'] = localTrack['private'];
+                }
+                setOption('track.$svc.$id', jsonEncode(payload));
+              }
+              restoredFields.add('tracks');
+            }
+          } else {
+            skippedReasons.add(
+                '保留本地 ${trackerLabel(svc)} 绑定（远端编号 $remoteMedia 不同）：$title');
+          }
+        }
+      }
+
+      for (final c in (b['chapters'] as List).cast<JsonMap>()) {
+        if ((c['page'] as int) < 1 ||
+            (c['total'] as int) < 0 ||
+            (c['visited'] as int) < 0 ||
+            ![0, 1].contains(c['finished']) ||
+            ![0, 1].contains(c['bookmark'])) {
+          throw const FormatException('阅读记录无效');
+        }
+        final chUrl = c['url'] as String;
+        final chName = c['name'] as String;
+        final chOrdinal = c['ordinal'] as int;
+        final chAdded = c['added'] as int;
+        final chPage = c['page'] as int;
+        final chTotal = c['total'] as int;
+        final rawRemoteVisited = c['visited'] as int;
+        final remoteFinished = c['finished'] as int;
+        final remoteBookmark = c['bookmark'] as int;
+        final mark = (c['marked'] as int?) ?? 0;
+        final hasExplicitActive = c.containsKey('active');
+        final remoteActive = hasExplicitActive
+            ? (c['active'] == 0 || c['active'] == false ? 0 : 1)
+            : 1;
+        final parsedStatusUpdated =
+            _asInt(c['statusUpdated'] ?? c['status_updated']) ?? 0;
+        final remoteStatusUpdated =
+            parsedStatusUpdated > 0 ? parsedStatusUpdated : 0;
+
+        final effectiveRemoteVisited = (!manualRestore &&
+                rawRemoteVisited > 0 &&
+                rawRemoteVisited <= effectiveClearedAt)
+            ? 0
+            : rawRemoteVisited;
+
+        final localCh = rows(
+          '''SELECT c.id, c.added, c.active, c.page, c.total, c.visited, c.finished, c.bookmark,
+             coalesce(m.marked, 0) marked, coalesce(m.status_updated, 0) status_updated
+             FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
+             WHERE c.book=? AND c.url=?''',
+          [id, chUrl],
+        ).firstOrNull;
+
+        final int ch;
+        if (localCh == null) {
+          db.execute(
+            '''INSERT INTO chapters(book,url,name,ordinal,added,active,page,total,visited,finished,bookmark)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+            [
+              id,
+              chUrl,
+              chName,
+              chOrdinal,
+              chAdded,
+              remoteActive,
+              chPage,
+              chTotal,
+              effectiveRemoteVisited,
+              remoteFinished,
+              remoteBookmark,
+            ],
+          );
+          ch = db.lastInsertRowId;
+          restoredFields.add('chapters');
+          if (effectiveRemoteVisited > 0 || remoteFinished == 1) {
+            restoredFields.add('progress');
+          }
+          if (remoteBookmark == 1) {
+            restoredFields.add('bookmarks');
+          }
+          if (hasExplicitActive && remoteActive == 0) {
+            restoredFields.add('activeState');
           }
           db.execute(
-              '''INSERT INTO chapters(book,url,name,ordinal,added,page,total,visited,finished,bookmark)
-            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO UPDATE SET
-            page=excluded.page,total=excluded.total,visited=excluded.visited,finished=max(chapters.finished,excluded.finished)
-            WHERE excluded.visited>chapters.visited''',
-              [
-                id,
-                c['url'] as String,
-                c['name'] as String,
-                c['ordinal'] as int,
-                c['added'] as int,
-                c['page'],
-                c['total'],
-                c['visited'],
-                c['finished'],
-                c['bookmark']
-              ]);
-          final ch = rows('SELECT id FROM chapters WHERE book=? AND url=?',
-              [id, c['url']]).single['id'];
-          final mark = c['marked'] as int;
-          db.execute('''UPDATE chapters SET bookmark=? WHERE id=? AND
-             (? > coalesce((SELECT marked FROM chapter_meta WHERE chapter=?),0)
-             OR (?=0 AND ?=1 AND coalesce((SELECT marked FROM chapter_meta WHERE chapter=?),0)=0))''',
-              [c['bookmark'], ch, mark, ch, mark, c['bookmark'], ch]);
+            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated)
+               VALUES(?,?,?,?)
+               ON CONFLICT(chapter) DO UPDATE SET
+                 marked=max(marked,excluded.marked),
+                 number=coalesce(number,excluded.number),
+                 status_updated=max(status_updated,excluded.status_updated)''',
+            [ch, c['number'] as num?, mark, remoteStatusUpdated],
+          );
+        } else {
+          ch = localCh['id'] as int;
+          var localVisited = (localCh['visited'] as int?) ?? 0;
+          if (!manualRestore &&
+              localVisited > 0 &&
+              localVisited <= effectiveClearedAt) {
+            db.execute('UPDATE chapters SET visited=0 WHERE id=?', [ch]);
+            localVisited = 0;
+            restoredFields.add('historyTombstones');
+          }
+          final localFinished = (localCh['finished'] as int?) ?? 0;
+          final localStatusUpdated = (localCh['status_updated'] as int?) ?? 0;
+          final localActive = (localCh['active'] as int?) ?? 1;
+          final localAdded = (localCh['added'] as int?) ?? 0;
+          final localBookmark = (localCh['bookmark'] as int?) ?? 0;
+          final localMarked = (localCh['marked'] as int?) ?? 0;
+
+          // A1: progress update only when effectiveRemoteVisited > localVisited
+          if (effectiveRemoteVisited > localVisited) {
+            db.execute(
+              'UPDATE chapters SET page=?, total=?, visited=? WHERE id=?',
+              [chPage, chTotal, effectiveRemoteVisited, ch],
+            );
+            restoredFields.add('progress');
+          }
+
+          // A2: bidirectional read/unread convergence independent of visited
+          int nextFinished = localFinished;
+          int nextStatusUpdated = localStatusUpdated;
+          if (remoteStatusUpdated > localStatusUpdated) {
+            nextFinished = remoteFinished;
+            nextStatusUpdated = remoteStatusUpdated;
+          } else if (remoteStatusUpdated == 0 && localStatusUpdated == 0) {
+            nextFinished =
+                (localFinished == 1 || remoteFinished == 1) ? 1 : 0;
+          }
+          if (nextFinished != localFinished) {
+            db.execute(
+              'UPDATE chapters SET finished=? WHERE id=?',
+              [nextFinished, ch],
+            );
+            restoredFields.add('progress');
+          }
+
+          // A8: preserve/update chapter active state
+          if (hasExplicitActive && remoteActive != localActive) {
+            final shouldUpdateActive = chAdded > localAdded ||
+                effectiveRemoteVisited > localVisited ||
+                remoteStatusUpdated > localStatusUpdated ||
+                (remoteActive == 0 && chAdded >= localAdded);
+            if (shouldUpdateActive) {
+              db.execute(
+                'UPDATE chapters SET active=? WHERE id=?',
+                [remoteActive, ch],
+              );
+              restoredFields.add('activeState');
+            }
+          }
+
+          // Bookmark convergence
+          if (mark > localMarked ||
+              (mark == 0 && remoteBookmark == 1 && localMarked == 0)) {
+            if (remoteBookmark != localBookmark) {
+              db.execute(
+                'UPDATE chapters SET bookmark=? WHERE id=?',
+                [remoteBookmark, ch],
+              );
+              restoredFields.add('bookmarks');
+            }
+          }
+
           db.execute(
-              '''INSERT INTO chapter_meta(chapter,number,marked) VALUES(?,?,?) ON CONFLICT(chapter) DO UPDATE SET
-              marked=max(marked,excluded.marked),number=coalesce(number,excluded.number)''',
-              [ch, c['number'] as num?, mark]);
+            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated)
+               VALUES(?,?,?,?)
+               ON CONFLICT(chapter) DO UPDATE SET
+                 marked=max(marked,excluded.marked),
+                 number=coalesce(number,excluded.number),
+                 status_updated=max(status_updated,excluded.status_updated)''',
+            [ch, c['number'] as num?, mark, nextStatusUpdated],
+          );
         }
-        count++;
       }
-      return count;
-    });
+    }
+    return MergeReport(
+      added: added,
+      updated: updated,
+      skipped: skipped,
+      restoredFavorites: restoredFavorites,
+      skippedReasons: skippedReasons,
+      restoredFields: restoredFields.toList(),
+    );
   }
 
   int pruneAutoBackups({int? keep}) {
-    final limit =
-        (keep ?? (int.tryParse(option('backup.keep', '10')) ?? 10)).clamp(1, 500);
+    final limit = (keep ?? (int.tryParse(option('backup.keep', '10')) ?? 10))
+        .clamp(1, 500);
     final dir = Directory(p.join(home.path, 'backups'));
     if (!dir.existsSync()) return 0;
-    final pattern = RegExp(r'^online-.*\.json$');
+    final pattern = RegExp(r'^online-\d{16}\.json$');
     final entries = dir
         .listSync(followLinks: false)
         .whereType<File>()
@@ -512,7 +893,7 @@ extension LocalSync on Library {
                   'Basic ${base64Encode(utf8.encode("$user:${secret('dav')}"))}'
           };
           onProgress?.call(0.1, 'backing up');
-          await backup(now: () => clockNow);
+          await backup(now: () => clockNow, prune: true);
           onProgress?.call(0.3, 'downloading');
           final Reply remote;
           try {
@@ -523,28 +904,29 @@ extension LocalSync on Library {
           }
           int count = 0;
           final preserve = <(String, String)>{};
-          _OnlineState? preMerge;
+          JsonMap? pending;
           var clockSkew = false;
           if (remote.status == 200) {
             final tag = remote.etag?.trim();
             if (tag == null ||
-                tag.isEmpty ||
-                tag.toUpperCase().startsWith('W/')) {
+                !RegExp(r'^"[^"\x00-\x20\x7f]*"$').hasMatch(tag)) {
               throw StateError('WebDAV 未返回强 ETag，已停止以保护远端文件');
             }
             headers['If-Match'] = tag;
             onProgress?.call(0.6, 'merging');
             if (!forceOverwrite) {
-              final JsonMap data;
+              final dynamic decoded;
               try {
-                final decoded = jsonDecode(utf8.decode(remote.bytes));
-                if (decoded is! JsonMap) {
-                  throw const FormatException('未知的同步文件');
-                }
-                data = decoded;
+                decoded = jsonDecode(utf8.decode(remote.bytes));
               } catch (_) {
                 throw const FormatException('远端同步文件格式无效');
               }
+              if (decoded is! JsonMap ||
+                  decoded['format'] != 'yomihime/1' ||
+                  decoded['books'] is! List) {
+                throw const FormatException('未知的同步文件');
+              }
+              final data = decoded;
               final skewLimit =
                   nowUs + const Duration(minutes: 5).inMicroseconds;
               if (data['books'] is List) {
@@ -560,10 +942,14 @@ extension LocalSync on Library {
                   if (clockSkew) break;
                 }
               }
-              preMerge = _captureOnlineState();
-              count = merge(data);
-              for (final b in (data['books'] as List).cast<JsonMap>()) {
-                preserve.add((b['source'] as String, b['url'] as String));
+              pending = data;
+              for (final entry in data['books'] as List) {
+                if (entry is! JsonMap ||
+                    entry['source'] is! String ||
+                    entry['url'] is! String) {
+                  throw const FormatException('未知的同步文件');
+                }
+                preserve.add((entry['source'] as String, entry['url'] as String));
               }
             }
           } else if (remote.status == 404) {
@@ -577,48 +963,315 @@ extension LocalSync on Library {
             throw StateError('读取同步文件失败 HTTP ${remote.status}');
           }
           onProgress?.call(0.85, 'uploading');
-          try {
-            final payload =
-                utf8.encode(jsonEncode(snapshot(preserve: preserve)));
-            if (payload.length > 48 * 1024 * 1024) {
-              throw StateError('同步文件超过 48 MiB');
-            }
-            final Reply put;
-            try {
-              put = await exchange(uri,
-                  method: 'PUT',
-                  headers: {...headers, 'Content-Type': 'application/json'},
-                  body: payload);
-            } on TimeoutException {
-              throw StateError('WebDAV 上传超时，已回滚本次合并');
-            }
-            if (put.status == 412) {
-              throw StateError('其他设备已更新远端文件（HTTP 412），已回滚本次合并，请重新同步');
-            }
-            if (put.status == 401) {
-              throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
-            }
-            if (put.status == 403 || put.status == 405) {
-              throw StateError(
-                  'WebDAV 服务器拒绝写入或为只读（HTTP ${put.status}），已回滚本次合并');
-            }
-            if (put.status < 200 || put.status >= 300) {
-              throw StateError('上传同步文件失败 HTTP ${put.status}');
-            }
-          } catch (_) {
-            if (preMerge != null) _restoreOnlineState(preMerge);
-            rethrow;
+          final outgoing =
+              pending == null ? snapshot() : _previewMerge(pending, preserve);
+          final payload = utf8.encode(jsonEncode(outgoing));
+          if (payload.length > 48 * 1024 * 1024) {
+            throw StateError('同步文件超过 48 MiB');
           }
+          final Reply put;
+          try {
+            put = await exchange(uri,
+                method: 'PUT',
+                headers: {...headers, 'Content-Type': 'application/json'},
+                body: payload);
+          } on TimeoutException {
+            throw StateError('WebDAV 上传超时，已回滚本次合并');
+          }
+          if (put.status == 412) {
+            throw StateError('其他设备已更新远端文件（HTTP 412），已回滚本次合并，请重新同步');
+          }
+          if (put.status == 401) {
+            throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
+          }
+          if (put.status == 403 || put.status == 405) {
+            throw StateError('WebDAV 服务器拒绝写入或为只读（HTTP ${put.status}），已回滚本次合并');
+          }
+          if (put.status < 200 || put.status >= 300) {
+            throw StateError('上传同步文件失败 HTTP ${put.status}');
+          }
+          if (pending != null) count = merge(pending);
           setOption('lastDav', clockNow.toString());
           setOption('lastDavError', '');
-          setOption('lastDavSkew',
-              clockSkew ? '检测到远端时间戳超前本机超过 5 分钟，请检查设备时钟' : '');
+          setOption(
+              'lastDavSkew', clockSkew ? '检测到远端时间戳超前本机超过 5 分钟，请检查设备时钟' : '');
           onProgress?.call(1.0, 'done');
           return count;
         } catch (e) {
           setOption('lastDavError', e.toString());
           rethrow;
         }
+      });
+
+  ({Uri uri, Map<String, String> headers}) _legacyDavTarget() {
+    final folder = checkedEndpoint(option('dav'));
+    if (folder.hasQuery) {
+      throw const FormatException('请填写现有 WebDAV 文件夹');
+    }
+    final basePath = folder.path.replaceFirst(RegExp(r'/+$'), '');
+    final uri = folder.replace(path: '$basePath/yomihime_sync.tachibk');
+    final user = option('davUser');
+    final headers = <String, String>{
+      if (user.isNotEmpty)
+        'Authorization':
+            'Basic ${base64Encode(utf8.encode("$user:${secret('dav')}"))}',
+    };
+    return (uri: uri, headers: headers);
+  }
+
+  Future<JsonMap?> detectLegacyDavSync() async {
+    final target = _legacyDavTarget();
+    Future<({int status, String? etag, int? size, String? lastModified})>
+        probe(String method) async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
+      try {
+        Future<({int status, String? etag, int? size, String? lastModified})>
+            send() async {
+          final req = await client.openUrl(
+              method, checkedEndpoint(target.uri.toString()));
+          req.followRedirects = false;
+          target.headers.forEach((k, v) => req.headers.set(k, v));
+          final res = await req.close();
+          int? bodySize;
+          if (method == 'GET') {
+            var total = 0;
+            await for (final chunk in res) {
+              total += chunk.length;
+              if (total > 48 * 1024 * 1024) {
+                throw const FormatException('响应超出容量限制');
+              }
+            }
+            bodySize = total;
+          } else {
+            await res.drain<void>();
+          }
+          final cl = res.contentLength >= 0
+              ? res.contentLength
+              : int.tryParse(res.headers.value('content-length') ?? '');
+          return (
+            status: res.statusCode,
+            etag: res.headers.value('etag')?.trim(),
+            size: cl ?? bodySize,
+            lastModified: res.headers.value('last-modified')?.trim(),
+          );
+        }
+
+        return await send().timeout(const Duration(seconds: 90));
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    ({int status, String? etag, int? size, String? lastModified}) res;
+    try {
+      res = await probe('HEAD');
+      if (res.status == 405 || res.status == 501) {
+        res = await probe('GET');
+      }
+    } on TimeoutException {
+      throw StateError('WebDAV 检测超时，请稍后重试');
+    }
+    if (res.status == 404) return null;
+    if (res.status == 401) {
+      throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
+    }
+    if (res.status == 403) {
+      throw StateError('WebDAV 服务器拒绝访问（HTTP 403）');
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw StateError('检测旧版 WebDAV 同步文件失败 HTTP ${res.status}');
+    }
+    return {
+      'url': target.uri.toString(),
+      'etag': res.etag,
+      'size': res.size,
+      'lastModified': res.lastModified,
+    };
+  }
+
+  Future<({Reply reply, JsonMap data})> _downloadAndReadLegacyDav() async {
+    final target = _legacyDavTarget();
+    final Reply remote;
+    try {
+      remote = await exchange(
+        target.uri,
+        headers: target.headers,
+        limit: 48 * 1024 * 1024,
+      );
+    } on TimeoutException {
+      throw StateError('WebDAV 读取超时，请稍后重试');
+    }
+    if (remote.status == 404) {
+      throw StateError('未找到旧版 WebDAV 同步文件 yomihime_sync.tachibk');
+    }
+    if (remote.status == 401) {
+      throw StateError('WebDAV 身份验证失败（HTTP 401），请检查用户名和密码');
+    }
+    if (remote.status == 403 || remote.status == 405) {
+      throw StateError('WebDAV 服务器拒绝访问（HTTP ${remote.status}）');
+    }
+    if (remote.status != 200) {
+      throw StateError('读取旧版 WebDAV 同步文件失败 HTTP ${remote.status}');
+    }
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final tmp = File(
+      p.join(Directory.systemTemp.path, 'yomihime_legacy_dav_$stamp.tachibk'),
+    );
+    try {
+      await tmp.writeAsBytes(remote.bytes, flush: true);
+      final data = await host.readBackup(tmp.path);
+      final total = data['total'];
+      final rawBooks = data['books'];
+      if (total is! int || total < 0 || rawBooks is! List) {
+        throw const FormatException('备份数据格式无效');
+      }
+      return (reply: remote, data: data);
+    } finally {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<JsonMap> previewLegacyDavMigration() async {
+    final fetched = await _downloadAndReadLegacyDav();
+    final total = fetched.data['total'] as int;
+    final rawBooks = (fetched.data['books'] as List).cast<JsonMap>();
+    var newBooks = 0;
+    var existingBooks = 0;
+    final conflicts = <JsonMap>[];
+    for (final b in rawBooks) {
+      final source = b['source'];
+      final url = b['url'];
+      final title = b['title'];
+      if (source is! String ||
+          source.isEmpty ||
+          url is! String ||
+          url.isEmpty ||
+          title is! String ||
+          b['chapters'] is! List) {
+        throw const FormatException('备份中的漫画记录无效');
+      }
+      final existing = rows(
+        'SELECT id, title, favorite FROM books WHERE source=? AND url=?',
+        [source, url],
+      ).firstOrNull;
+      if (existing != null) {
+        existingBooks++;
+        conflicts.add({
+          'source': source,
+          'url': url,
+          'title': title,
+          'localTitle': existing['title'],
+          'reason': '本地已存在同源同路径漫画，迁移时将跳过以避免覆盖',
+        });
+      } else {
+        newBooks++;
+      }
+    }
+    final skippedFields = <String>[
+      'notes',
+      'tracks',
+      if (total > rawBooks.length) 'nonOnlineBooks',
+    ];
+    return {
+      'total': total,
+      'newBooks': newBooks,
+      'existingBooks': existingBooks,
+      'conflicts': conflicts,
+      'skippedFields': skippedFields,
+      'etag': fetched.reply.etag?.trim(),
+      'backupFile': 'yomihime_sync.tachibk',
+    };
+  }
+
+  Future<JsonMap> migrateLegacyDavSync({required bool confirmed}) =>
+      _syncLock.synchronized(() async {
+        if (!confirmed) {
+          throw StateError('请先确认迁移');
+        }
+        final backupFile = await backup(prune: true);
+        final fetched = await _downloadAndReadLegacyDav();
+        final total = fetched.data['total'] as int;
+        final rawBooks = (fetched.data['books'] as List).cast<JsonMap>();
+        final skippedReasons = <String>[];
+        final result = _transaction(() {
+          var added = 0;
+          var skipped = 0;
+          for (final b in rawBooks) {
+            final source = b['source'];
+            final url = b['url'];
+            final title = b['title'];
+            final chapters = b['chapters'];
+            if (source is! String ||
+                source.isEmpty ||
+                url is! String ||
+                url.isEmpty ||
+                title is! String ||
+                chapters is! List) {
+              throw const FormatException('备份中的漫画记录无效');
+            }
+            final existing = rows(
+              'SELECT id FROM books WHERE source=? AND url=?',
+              [source, url],
+            );
+            if (existing.isNotEmpty) {
+              skipped++;
+              skippedReasons.add('已存在，跳过覆盖：$title ($source)');
+              continue;
+            }
+            db.execute(
+              'INSERT INTO books(source,url,title,cover) VALUES (?,?,?,?)',
+              [source, url, title, b['cover'] ?? ''],
+            );
+            final bookId = db.lastInsertRowId;
+            _mergeLabels(bookId, (b['labels'] as List?) ?? const []);
+            for (final (i, ch) in chapters.cast<JsonMap>().indexed) {
+              if (ch['url'] is! String ||
+                  (ch['url'] as String).isEmpty ||
+                  ch['name'] is! String ||
+                  ch['page'] is! int ||
+                  (ch['page'] as int) < 1 ||
+                  ch['visited'] is! int ||
+                  (ch['visited'] as int) < 0 ||
+                  ![0, 1].contains(ch['finished']) ||
+                  ![0, 1].contains(ch['bookmark'])) {
+                throw const FormatException('备份中的章节记录无效');
+              }
+              db.execute(
+                '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
+                   VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
+                [
+                  bookId,
+                  ch['url'],
+                  ch['name'],
+                  i,
+                  0,
+                  ch['page'],
+                  ch['visited'],
+                  ch['finished'],
+                  ch['bookmark'],
+                ],
+              );
+            }
+            added++;
+          }
+          if (total > rawBooks.length) {
+            final nonOnline = total - rawBooks.length;
+            skipped += nonOnline;
+            skippedReasons.add('跳过 $nonOnline 本本地或不支持的漫画');
+          }
+          return (added: added, skipped: skipped);
+        });
+        return {
+          'backupPath': backupFile.path,
+          'added': result.added,
+          'skipped': result.skipped,
+          'skippedReasons': skippedReasons,
+          'etag': fetched.reply.etag?.trim(),
+          'backupFile': 'yomihime_sync.tachibk',
+        };
       });
 
   Future<JsonMap> _ani(String query, JsonMap variables) async {
@@ -2057,7 +2710,11 @@ extension LocalSync on Library {
     setOption('ko.tolerance', '${pages.clamp(0, 50)}');
   }
 
-  Future<String> koSync(JsonMap chapter, {required bool push}) =>
+  Future<String> koSync(
+    JsonMap chapter, {
+    required bool push,
+    Future<bool> Function(int localPage, int remotePage)? confirmOverwrite,
+  }) =>
       _syncLock.synchronized(() async {
         final path = chapter['url'] as String;
         if (book(chapter['book'])['source'] != 'local' ||
@@ -2148,6 +2805,17 @@ extension LocalSync on Library {
         if ((next - fresh) <= koTolerance) {
           return '进度差异在容差范围内，已跳过';
         }
+        final policy = koPolicy;
+        if (policy == 'keep_local') {
+          return '已按策略保留本机进度';
+        }
+        if (policy == 'ask') {
+          final confirmed = confirmOverwrite != null &&
+              await confirmOverwrite(fresh, next);
+          if (!confirmed) {
+            return '已取消同步，保留本机进度';
+          }
+        }
         progress(chapter['id'], next, total, finished: next == total);
         _changed();
         return '已同步到第 $next 页';
@@ -2229,6 +2897,8 @@ extension LocalSync on Library {
             case 'refresh':
               for (final b in books) {
                 if (_disposed) return;
+                final id = b['id'] as int;
+                if (!includedInUpdates(id) || isBookHidden(id)) continue;
                 try {
                   await add(b);
                 } catch (_) {

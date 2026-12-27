@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/jm_network/jm_network.dart';
@@ -465,9 +464,7 @@ class Appdata {
               implicitData.add("");
             }
             for (int i = 0; i < data.length && i < implicitData.length; i++) {
-              if (data[i] != null) {
-                implicitData[i] = data[i];
-              }
+              implicitData[i] = data[i];
             }
           } else {
             writeImplicitData();
@@ -494,9 +491,7 @@ class Appdata {
 
         // 发生错误时，重新初始化数据
         for (int i = 0; i < data.length && i < implicitData.length; i++) {
-          if (data[i] != null) {
-            implicitData[i] = data[i];
-          }
+          implicitData[i] = data[i];
         }
       } catch (e) {
         LogManager.addLog(LogLevel.error, "Appdata.readImplicitData",
@@ -816,7 +811,7 @@ class Appdata {
   }
 
   void writeHistory() async {
-    var s = await SharedPreferences.getInstance();
+    await SharedPreferences.getInstance();
   }
 
   Future<void> writeData([bool sync = true]) async {

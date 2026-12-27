@@ -140,7 +140,7 @@ class JmComicInfo with HistoryMixin {
     return res;
   }
 
-  static Map<int, String> jsonMapToSeries(Map<String, dynamic> map) {
+  static Map<int, String> jsonMapToSeries(Map<String, dynamic>? map) {
     var res = <int, String>{};
     if (map == null) return res;
     for (var i in map.entries) {
@@ -179,7 +179,7 @@ class JmComicInfo with HistoryMixin {
         description = map["description"] ?? "",
         likes = 0,
         views = 0,
-        series = map["series"] != null ? jsonMapToSeries(map["series"]) : {},
+        series = jsonMapToSeries(map["series"]),
         tags = map["tags"] != null ? List<String>.from(map["tags"]) : [],
         works = map["works"] != null ? List<String>.from(map["works"]) : [],
         actors = map["actors"] != null ? List<String>.from(map["actors"]) : [],

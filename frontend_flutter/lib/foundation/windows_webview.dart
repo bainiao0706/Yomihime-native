@@ -110,11 +110,21 @@ class _WindowsWebViewEnvironmentPool {
     });
   }
 
-  static void release(String userDataFolder) {
-    final entry = _entries[_key(userDataFolder)];
-    if (entry != null && entry.activeWindows > 0) {
-      entry.activeWindows--;
-    }
+  static Future<void> release(String userDataFolder) {
+    final key = _key(userDataFolder);
+    return _synchronized(key, () async {
+      final entry = _entries[key];
+      if (entry == null) return;
+      if (entry.activeWindows > 0) {
+        entry.activeWindows--;
+      }
+      if (entry.activeWindows == 0) {
+        _entries.remove(key);
+        try {
+          await entry.environment.dispose();
+        } catch (_) {}
+      }
+    });
   }
 }
 
@@ -423,7 +433,7 @@ class SourceBrowser {
     try {
       await view?.dispose();
     } finally {
-      if (leased) _WindowsWebViewEnvironmentPool.release(folder);
+      if (leased) await _WindowsWebViewEnvironmentPool.release(folder);
     }
   }
 }
@@ -463,7 +473,7 @@ class WindowsWebViewWindow extends InAppBrowser {
   void _markClosed() {
     if (!_released) {
       _released = true;
-      _WindowsWebViewEnvironmentPool.release(userDataFolder);
+      unawaited(_WindowsWebViewEnvironmentPool.release(userDataFolder));
     }
     _closed = true;
     if (!_closeCompleter.isCompleted) {

@@ -32,6 +32,9 @@ const _shelfFilterFlags = <String>[
   '已下载',
   '已书签',
   '已读完',
+  '已完结',
+  '已追踪',
+  '自定义更新频率',
   '有历史',
   'NSFW',
 ];
@@ -53,6 +56,27 @@ String _formatErrorTime(dynamic raw) {
   final dot = normalized.indexOf('.');
   return dot > 0 ? normalized.substring(0, dot) : normalized;
 }
+
+String _formatByteSize(int? bytes) {
+  if (bytes == null || bytes < 0) return '未知';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+}
+
+String _syncFieldLabel(String field) => switch (field) {
+      'books' => '书籍 (books)',
+      'categories' => '分类 (categories)',
+      'chapters' => '章节 (chapters)',
+      'progress' => '阅读进度 (progress)',
+      'bookmarks' => '书签 (bookmarks)',
+      'notes' => '备注 (notes)',
+      'tracks' => '追踪绑定 (tracks)',
+      'historyTombstones' => '历史清空记录 (historyTombstones)',
+      'activeState' => '章节状态 (activeState)',
+      'nonOnlineBooks' => '非在线作品 (nonOnlineBooks)',
+      _ => field,
+    };
 
 class _Panel extends StatefulWidget {
   const _Panel(this.title, this.library, this.content);
@@ -457,7 +481,7 @@ extension _Controls on _Shelf {
         final cutoffMs = heatmapStart.millisecondsSinceEpoch;
         final cutoffSec = heatmapStart.millisecondsSinceEpoch ~/ 1000;
         for (final row in lib.rows(
-            'SELECT visited FROM chapters WHERE visited >= ? OR (visited >= ? AND visited < 1000000000000000) OR (visited >= ? AND visited < 1000000000000)',
+            'SELECT visited FROM chapters WHERE book IN (${lib.visibleBookIdsSql}) AND (visited >= ? OR (visited >= ? AND visited < 1000000000000000) OR (visited >= ? AND visited < 1000000000000))',
             [cutoffUs, cutoffMs, cutoffSec])) {
           final rawVisited = row['visited'];
           if (rawVisited is! int || rawVisited <= 0) continue;
@@ -483,7 +507,7 @@ extension _Controls on _Shelf {
           SELECT coalesce(bm.status, 0) AS status, COUNT(*) AS n
           FROM books b
           LEFT JOIN book_meta bm ON bm.book = b.id
-          WHERE b.favorite = 1
+          WHERE b.favorite = 1 AND b.id IN (${lib.visibleBookIdsSql})
           GROUP BY coalesce(bm.status, 0)
           ORDER BY n DESC
         ''');
@@ -493,7 +517,7 @@ extension _Controls on _Shelf {
           SELECT m.category AS name, COUNT(*) AS n
           FROM membership m
           JOIN books b ON m.book = b.id
-          WHERE b.favorite = 1
+          WHERE b.favorite = 1 AND b.id IN (${lib.visibleBookIdsSql})
           GROUP BY m.category
           ORDER BY n DESC
         ''').where((r) {
@@ -747,7 +771,10 @@ extension _Controls on _Shelf {
                   if (source.isNotEmpty)
                     source == 'local' ? '本地漫画' : '图源 $source',
                 ];
-                return ListTile(
+                return _actions({
+                  if (bookMap != null) '作品详情': () => detail(bookMap),
+                  '复制标题': () => Clipboard.setData(ClipboardData(text: title)),
+                }, ListTile(
                   contentPadding: const EdgeInsets.symmetric(vertical: 4),
                   leading: bookMap == null
                       ? const SizedBox(
@@ -775,7 +802,7 @@ extension _Controls on _Shelf {
                           maxLines: 1, overflow: TextOverflow.ellipsis),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: bookMap == null ? null : () => detail(bookMap),
-                );
+                ));
               }),
           ],
         ];
@@ -834,7 +861,10 @@ extension _Controls on _Shelf {
                       if (scoreStr.isNotEmpty) '匹配度 $scoreStr',
                       if (reason.isNotEmpty) reason,
                     ].join(' · ');
-                    return ListTile(
+                    return _actions({
+                      if (recBook != null) '作品详情': () => detail(recBook),
+                      '复制标题': () => Clipboard.setData(ClipboardData(text: item['title']?.toString() ?? '')),
+                    }, ListTile(
                       contentPadding: const EdgeInsets.symmetric(vertical: 4),
                       leading: recBook == null
                           ? const SizedBox(
@@ -862,7 +892,7 @@ extension _Controls on _Shelf {
                               maxLines: 2, overflow: TextOverflow.ellipsis),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: recBook == null ? null : () => detail(recBook),
-                    );
+                    ));
                   }),
               ],
             );
@@ -912,6 +942,13 @@ extension _Controls on _Shelf {
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),
+                trailing: IconButton(
+                    tooltip: '重试更新',
+                    onPressed: () => s.work(() async {
+                          await lib.retryUpdateError(err);
+                          return '更新成功';
+                        }),
+                    icon: const Icon(Icons.refresh)),
                 isThreeLine: true,
               ),
         ];
@@ -1055,8 +1092,13 @@ extension _Controls on _Shelf {
                         icon: Icon(isHidden
                             ? Icons.visibility_off
                             : Icons.visibility_outlined),
-                        onPressed: () =>
-                            lib.setCategoryMeta(name, isHidden: !isHidden)),
+                        onPressed: () {
+                          final nextHidden = !isHidden;
+                          lib.setCategoryMeta(name, isHidden: nextHidden);
+                          if (nextHidden && !lib.hiddenCategoriesUnlocked) {
+                            _clearHiddenCategoryFilters();
+                          }
+                        }),
                     IconButton(
                         tooltip: includeInUpdate ? '自动更新时跳过' : '纳入自动更新',
                         icon: Icon(includeInUpdate
@@ -1427,7 +1469,7 @@ extension _Controls on _Shelf {
         final queue = lib.downloadQueue;
         final paused = lib.downloadsPaused;
         final minMovable =
-            (queue.isNotEmpty && queue.first.status == 'downloading') ? 1 : 0;
+            queue.lastIndexWhere((t) => t.status == 'downloading') + 1;
         return [
           Wrap(spacing: 8, runSpacing: 8, children: [
             FilledButton.tonalIcon(
@@ -1467,7 +1509,12 @@ extension _Controls on _Shelf {
               Builder(builder: (_) {
                 final t = queue[i];
                 final isDownloading = t.status == 'downloading';
-                return ListTile(
+                return _actions({
+                  if (!isDownloading) '置顶': () => lib.moveDownloadToTop(t.chapterId),
+                  if (!isDownloading) '上移': () => lib.reorderDownloadVisible(t.chapterId, -1),
+                  if (!isDownloading) '下移': () => lib.reorderDownloadVisible(t.chapterId, 1),
+                  '取消下载': () => lib.cancelDownload(t.chapterId),
+                }, ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text('${t.bookTitle} · ${t.chapterName}',
                         maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -1527,32 +1574,266 @@ extension _Controls on _Shelf {
                         ]),
                     trailing: Wrap(spacing: 0, children: [
                       IconButton(
+                        tooltip: '置顶',
+                        icon: const Icon(Icons.vertical_align_top),
+                        onPressed: (isDownloading || i <= minMovable)
+                            ? null
+                            : () => lib.moveDownloadToTop(t.chapterId),
+                      ),
+                      IconButton(
                         tooltip: '上移',
                         icon: const Icon(Icons.arrow_upward),
                         onPressed: (isDownloading || i <= minMovable)
                             ? null
-                            : () => lib.reorderDownload(t.chapterId, -1),
+                            : () => lib.reorderDownloadVisible(t.chapterId, -1),
                       ),
                       IconButton(
                         tooltip: '下移',
                         icon: const Icon(Icons.arrow_downward),
                         onPressed: (isDownloading || i >= queue.length - 1)
                             ? null
-                            : () => lib.reorderDownload(t.chapterId, 1),
+                            : () => lib.reorderDownloadVisible(t.chapterId, 1),
                       ),
                       IconButton(
                           tooltip: '取消下载',
                           icon: const Icon(Icons.close),
                           onPressed: () => lib.cancelDownload(t.chapterId)),
-                    ]));
+                    ])));
               }),
         ];
       });
+
+  Future<bool> _showLegacyDavPreviewDialog(JsonMap preview) async {
+    if (!mounted) return false;
+    final total = (preview['total'] as num?)?.toInt() ?? 0;
+    final newBooks = (preview['newBooks'] as num?)?.toInt() ?? 0;
+    final existingBooks = (preview['existingBooks'] as num?)?.toInt() ?? 0;
+    final conflicts = (preview['conflicts'] as List? ?? const [])
+        .whereType<JsonMap>()
+        .toList();
+    final skippedFields = (preview['skippedFields'] as List? ?? const [])
+        .map((e) => e.toString())
+        .toList();
+    final scheme = Theme.of(context).colorScheme;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('预览旧版 WebDAV 迁移'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.secondaryContainer,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '迁移前会自动创建本地备份，且不会修改或删除远端 yomihime_sync.tachibk',
+                    style: TextStyle(color: scheme.onSecondaryContainer),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Chip(label: Text('总计：$total')),
+                    Chip(label: Text('将新增：$newBooks')),
+                    Chip(label: Text('本地已存在：$existingBooks')),
+                    Chip(label: Text('冲突跳过：${conflicts.length}')),
+                  ],
+                ),
+                if (skippedFields.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text('不迁移 / 跳过字段',
+                      style: TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final field in skippedFields)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(_syncFieldLabel(field)),
+                        ),
+                    ],
+                  ),
+                ],
+                if (conflicts.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text('冲突列表（共 ${conflicts.length} 项）',
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  for (final c in conflicts)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        '• ${c['title'] ?? ''}（图源 ${c['source'] ?? ''}）：${c['reason'] ?? '本地已存在，将跳过'}',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认迁移'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  Future<void> _showLegacyDavResultDialog(JsonMap result) async {
+    if (!mounted) return;
+    final backupPath = (result['backupPath'] ?? '').toString();
+    final added = (result['added'] as num?)?.toInt() ?? 0;
+    final skipped = (result['skipped'] as num?)?.toInt() ?? 0;
+    final skippedReasons = (result['skippedReasons'] as List? ?? const [])
+        .map((e) => e.toString())
+        .toList();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('旧版 WebDAV 迁移结果'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Chip(label: Text('新增：$added')),
+                    Chip(label: Text('跳过：$skipped')),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Text('迁移前本地备份路径',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                SelectableText(
+                  backupPath.isEmpty ? '无' : backupPath,
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+                if (skippedReasons.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text('跳过原因（${skippedReasons.length}）',
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  for (final reason in skippedReasons)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text('• $reason',
+                          style: Theme.of(ctx).textTheme.bodySmall),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showMergeReportDialog(MergeReport report) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('JSON 备份合并摘要'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Chip(label: Text('新增：${report.added}')),
+                    Chip(label: Text('更新：${report.updated}')),
+                    Chip(label: Text('恢复收藏：${report.restoredFavorites}')),
+                    Chip(label: Text('跳过：${report.skipped}')),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Text('已恢复 / 合并字段',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 6),
+                if (report.restoredFields.isEmpty)
+                  Text('无字段变更', style: Theme.of(ctx).textTheme.bodySmall)
+                else
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final field in report.restoredFields)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(_syncFieldLabel(field)),
+                        ),
+                    ],
+                  ),
+                if (report.skippedReasons.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text('跳过与保留原因（${report.skippedReasons.length}）',
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  for (final reason in report.skippedReasons)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text('• $reason',
+                          style: Theme.of(ctx).textTheme.bodySmall),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+  }
 
   Future<void> services() {
     var davPushing = false;
     var davProgress = 0.0;
     var davStage = '';
+    JsonMap? legacyDavInfo;
+    var restoreFavorites = false;
+    var manualRestore = false;
     return panel(
         '同步、备份与定时任务',
         (s) => [
@@ -1637,6 +1918,84 @@ extension _Controls on _Shelf {
                   ),
                 ),
               ListTile(
+                  title: const Text('检测旧版 WebDAV 同步文件'),
+                  subtitle: const Text('检查远端是否存在旧版 yomihime_sync.tachibk'),
+                  leading: const Icon(Icons.find_in_page_outlined),
+                  onTap: () => s.work(() async {
+                        final info = await lib.detectLegacyDavSync();
+                        legacyDavInfo = info;
+                        s.update();
+                        if (info == null) {
+                          return '未检测到旧版 WebDAV 同步文件 yomihime_sync.tachibk';
+                        }
+                        return '已检测到旧版同步文件 yomihime_sync.tachibk';
+                      })),
+              if (legacyDavInfo != null)
+                Builder(builder: (ctx) {
+                  final info = legacyDavInfo!;
+                  final scheme = Theme.of(ctx).colorScheme;
+                  final sizeText =
+                      _formatByteSize((info['size'] as num?)?.toInt());
+                  final etagText = (info['etag'] as String?)?.trim();
+                  final lastModText = (info['lastModified'] as String?)?.trim();
+                  return Container(
+                    margin: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 6),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.info_outline,
+                                size: 18, color: scheme.primary),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text(
+                                '检测到旧版同步文件 yomihime_sync.tachibk',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '大小：$sizeText · ETag：${(etagText == null || etagText.isEmpty) ? '无' : etagText}\n最后修改：${(lastModText == null || lastModText.isEmpty) ? '未知' : lastModText}',
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: FilledButton.tonalIcon(
+                            icon: const Icon(Icons.preview_outlined),
+                            label: const Text('预览旧版迁移'),
+                            onPressed: () => s.work(() async {
+                              final preview =
+                                  await lib.previewLegacyDavMigration();
+                              final confirmed =
+                                  await _showLegacyDavPreviewDialog(preview);
+                              if (!confirmed) return null;
+                              final result = await lib.migrateLegacyDavSync(
+                                  confirmed: true);
+                              await _showLegacyDavResultDialog(result);
+                              final added =
+                                  (result['added'] as num?)?.toInt() ?? 0;
+                              final skipped =
+                                  (result['skipped'] as num?)?.toInt() ?? 0;
+                              return '旧版迁移完成：新增 $added 本，跳过 $skipped 项';
+                            }),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ListTile(
                   title: const Text('备份在线书架'),
                   subtitle: Text(p.join(lib.home.path, 'backups')),
                   leading: const Icon(Icons.save_alt),
@@ -1664,6 +2023,7 @@ extension _Controls on _Shelf {
                       })),
               ListTile(
                   title: const Text('合并内置版 JSON 备份'),
+                  subtitle: const Text('选择 JSON 快照并按下方恢复选项合并'),
                   leading: const Icon(Icons.restore),
                   onTap: () => s.work(() async {
                         final path = (await FilePicker.platform.pickFiles())
@@ -1683,8 +2043,32 @@ extension _Controls on _Shelf {
                         final data =
                             jsonDecode(await file.readAsString()) as JsonMap;
                         await lib.backup();
-                        return '已合并 ${lib.merge(data)} 本';
+                        final report = lib.mergeDetailed(
+                          data,
+                          restoreFavorites: restoreFavorites,
+                          manualRestore: manualRestore,
+                        );
+                        await _showMergeReportDialog(report);
+                        return '已合并：新增 ${report.added}、更新 ${report.updated}、恢复收藏 ${report.restoredFavorites}、跳过 ${report.skipped}';
                       })),
+              CheckboxListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                  title: const Text('恢复已取消收藏的作品'),
+                  value: restoreFavorites,
+                  onChanged: (v) {
+                    restoreFavorites = v ?? false;
+                    s.update();
+                  }),
+              CheckboxListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                  title: const Text('手动恢复已清空的旧历史'),
+                  value: manualRestore,
+                  onChanged: (v) {
+                    manualRestore = v ?? false;
+                    s.update();
+                  }),
               _heading('进度服务'),
               ListTile(
                   title: const Text('KOReader 同步设置'),
@@ -1826,20 +2210,42 @@ extension _Controls on _Shelf {
                   final dir = await FilePicker.platform.getDirectoryPath();
                   if (dir == null || dir.trim().isEmpty) return null;
                   final trimmed = dir.trim();
-                  final target = Directory(trimmed);
-                  await target.create(recursive: true);
-                  final probe = File(p.join(
-                    target.path,
-                    '.yomihime-write-test-${DateTime.now().microsecondsSinceEpoch}',
-                  ));
-                  await probe.writeAsString('ok', flush: true);
-                  try {
-                    await probe.delete();
-                  } catch (_) {}
                   lib.setCustomDownloadDir(trimmed);
                   return '下载目录已更新为 $trimmed';
                 }),
               ),
+              ListTile(
+                title: const Text('下载路径模板'),
+                subtitle: Text(prefs.downloadPathTemplate.isEmpty
+                    ? '使用下方文件夹规则'
+                    : prefs.downloadPathTemplate),
+                onTap: () => s.work(() async {
+                  final template = await prompt('下载路径模板',
+                      initial: prefs.downloadPathTemplate,
+                      help:
+                          '例如 {source}/{manga}/{scanlatorPrefix}{chapter}，留空恢复默认');
+                  if (template == null) return null;
+                  await prefs.setDownloadPathPolicy(
+                      pathTemplate: template.trim());
+                  return '已更新路径规则，现有章节保持原位';
+                }),
+              ),
+              if (prefs.downloadPathTemplate.isEmpty) ...[
+                SwitchListTile(
+                    title: const Text('按图源创建子文件夹'),
+                    value: prefs.downloadCreateSourceFolder,
+                    onChanged: (v) async {
+                      await prefs.setDownloadPathPolicy(createSourceFolder: v);
+                      s.update();
+                    }),
+                SwitchListTile(
+                    title: const Text('按漫画名创建子文件夹'),
+                    value: prefs.downloadCreateMangaFolder,
+                    onChanged: (v) async {
+                      await prefs.setDownloadPathPolicy(createMangaFolder: v);
+                      s.update();
+                    }),
+              ],
               SwitchListTile(
                   title: const Text('下载保存为 CBZ 压缩包'),
                   subtitle: const Text('新下载的离线章节打包为单个 CBZ 文件'),
@@ -1854,6 +2260,44 @@ extension _Controls on _Shelf {
                   value: lib.embedComicInfo,
                   onChanged: (v) {
                     lib.setEmbedComicInfo(v);
+                    s.update();
+                  }),
+              ListTile(
+                  title: const Text('同时下载的章节数'),
+                  subtitle: const Text('图源请求按插件顺序执行，解码和写盘可以并行'),
+                  trailing: DropdownButton<int>(
+                    value: lib.downloadConcurrency,
+                    items: [
+                      for (var i = 1; i <= 4; i++)
+                        DropdownMenuItem(value: i, child: Text('$i'))
+                    ],
+                    onChanged: (n) {
+                      if (n != null) lib.setDownloadConcurrency(n);
+                      s.update();
+                    },
+                  )),
+              ListTile(
+                  title: const Text('每章并发图片线程'),
+                  subtitle: Text(lib.conservativeRequests
+                      ? '保守请求限速已开启，当前生效图片线程将固定限制为 1'
+                      : '单章内并发下载图片的线程数（开启保守请求限速时生效线程会限制为 1）'),
+                  trailing: DropdownButton<int>(
+                    value: lib.downloadImageThreads,
+                    items: [
+                      for (var i = 1; i <= 8; i++)
+                        DropdownMenuItem(value: i, child: Text('$i'))
+                    ],
+                    onChanged: (n) {
+                      if (n != null) lib.setDownloadImageThreads(n);
+                      s.update();
+                    },
+                  )),
+              if (lib.autoDeleteReadOffline)
+                SwitchListTile(
+                    title: const Text('允许自动删除有书签的离线章节'),
+                    value: lib.option('dl.deleteBookmarked') == '1',
+                    onChanged: (v) {
+                      lib.setOption('dl.deleteBookmarked', v ? '1' : '0');
                     s.update();
                   }),
               SwitchListTile(
@@ -1880,6 +2324,15 @@ extension _Controls on _Shelf {
                   value: lib.notifyEnabled,
                   onChanged: (v) {
                     lib.setNotifyEnabled(v);
+                    s.update();
+                  }),
+              SwitchListTile(
+                  title: const Text('隐藏通知内容'),
+                  subtitle: const Text('不在系统通知中显示漫画标题与章节详情'),
+                  value: SuwayomiService.instance.hideNotificationContent,
+                  onChanged: (v) async {
+                    await SuwayomiService.instance
+                        .setHideNotificationContent(v);
                     s.update();
                   }),
               _heading('应用运行期间定时执行'),
@@ -2060,7 +2513,15 @@ extension _Controls on _Shelf {
                                     '上传当前页码？', '将覆盖 KOReader 同名文件的远端进度。')) {
                               return null;
                             }
-                            return lib.koSync(c, push: push);
+                            return lib.koSync(
+                              c,
+                              push: push,
+                              confirmOverwrite: (localPage, remotePage) =>
+                                  confirm(
+                                '使用远端进度？',
+                                '本机第 $localPage 页，远端第 $remotePage 页。是否覆盖本机进度？',
+                              ),
+                            );
                           }))
               ]))
       ];

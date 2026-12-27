@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pica_comic/embedded/bookshelf.dart';
 import 'package:pica_comic/embedded/library.dart';
@@ -131,7 +131,7 @@ void main() {
     await tester.tap(btn);
     await tester.pumpAndSettle();
 
-    expect(find.text('搜索页面或书架漫画…'), findsOneWidget);
+    expect(find.text('搜索页面、操作、漫画或图源…'), findsOneWidget);
     expect(find.text('离线与同步'), findsOneWidget);
     expect(find.text('Beta Adventure'), findsWidgets);
     expect(find.text('Gamma Mystery'), findsWidgets);

@@ -20,7 +20,7 @@ class UnboundedViewport extends Viewport {
     double anchor = 0.0,
     required ViewportOffset offset,
     Key? center,
-    double? cacheExtent,
+    ScrollCacheExtent? scrollCacheExtent,
     List<Widget> slivers = const <Widget>[],
   })  : _anchor = anchor,
         super(
@@ -29,7 +29,7 @@ class UnboundedViewport extends Viewport {
             crossAxisDirection: crossAxisDirection,
             offset: offset,
             center: center,
-            cacheExtent: cacheExtent,
+            scrollCacheExtent: scrollCacheExtent,
             slivers: slivers);
 
   // [Viewport] enforces constraints on [Viewport.anchor], so we need our own
@@ -47,7 +47,7 @@ class UnboundedViewport extends Viewport {
           Viewport.getDefaultCrossAxisDirection(context, axisDirection),
       anchor: anchor,
       offset: offset,
-      cacheExtent: cacheExtent,
+      scrollCacheExtent: scrollCacheExtent,
     );
   }
 }
@@ -69,14 +69,14 @@ class UnboundedRenderViewport extends RenderViewport {
     double anchor = 0.0,
     List<RenderSliver>? children,
     RenderSliver? center,
-    double? cacheExtent,
+    ScrollCacheExtent? scrollCacheExtent,
   })  : _anchor = anchor,
         super(
             axisDirection: axisDirection,
             crossAxisDirection: crossAxisDirection,
             offset: offset,
             center: center,
-            cacheExtent: cacheExtent,
+            scrollCacheExtent: scrollCacheExtent,
             children: children);
 
   static const int _maxLayoutCycles = 10;
@@ -88,7 +88,7 @@ class UnboundedRenderViewport extends RenderViewport {
   late double _maxScrollExtent;
   bool _hasVisualOverflow = false;
 
-  /// This value is set during layout based on the [CacheExtentStyle].
+  /// This value is set during layout based on the [scrollCacheExtent].
   ///
   /// When the style is [CacheExtentStyle.viewport], it is the main axis extent
   /// of the viewport multiplied by the requested cache extent, which is still
@@ -238,14 +238,10 @@ class UnboundedRenderViewport extends RenderViewport {
     final double forwardDirectionRemainingPaintExtent =
         (mainAxisExtent - centerOffset).clamp(0.0, mainAxisExtent);
 
-    switch (cacheExtentStyle) {
-      case CacheExtentStyle.pixel:
-        _calculatedCacheExtent = cacheExtent;
-        break;
-      case CacheExtentStyle.viewport:
-        _calculatedCacheExtent = mainAxisExtent * cacheExtent!;
-        break;
-    }
+    _calculatedCacheExtent = switch (scrollCacheExtent.style) {
+      CacheExtentStyle.pixel => scrollCacheExtent.value,
+      CacheExtentStyle.viewport => mainAxisExtent * scrollCacheExtent.value,
+    };
 
     final double fullCacheExtent = mainAxisExtent + 2 * _calculatedCacheExtent!;
     final double centerCacheOffset = centerOffset + _calculatedCacheExtent!;

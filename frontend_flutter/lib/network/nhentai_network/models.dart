@@ -1,4 +1,4 @@
-import 'package:flutter/cupertino.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/network/base_comic.dart';
 
@@ -13,7 +13,6 @@ class NhentaiComicBrief extends BaseComic{
   final String lang;
   @override
   final List<String> tags;
-  @override
   final int? pages;
 
   const NhentaiComicBrief(this.title, this.cover, this.id, this.lang, this.tags, {this.pages} );

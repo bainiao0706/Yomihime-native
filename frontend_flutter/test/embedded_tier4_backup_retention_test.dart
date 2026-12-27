@@ -32,7 +32,16 @@ void main() {
     return backupsDir;
   }
 
-  test('pruneAutoBackups(keep: 3) removes oldest online-*.json and preserves other files',
+  test('retention only deletes generated timestamped names', () {
+    final dir = seedBackups(
+        ['online-1700000000000001.json', 'online-1700000000000002.json'],
+        extras: ['online-personal.json']);
+    expect(lib.pruneAutoBackups(keep: 1), 1);
+    expect(File(p.join(dir.path, 'online-personal.json')).existsSync(), isTrue);
+  });
+
+  test(
+      'pruneAutoBackups(keep: 3) removes oldest online-*.json and preserves other files',
       () {
     final backupsDir = seedBackups(
       const [

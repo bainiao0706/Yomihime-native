@@ -42,11 +42,11 @@ class LogManager {
   static void syncVerboseNetwork(bool value) => verboseNetwork = value;
 
   static void printWarning(String text) {
-    print('\x1B[33m$text\x1B[0m');
+    debugPrint('\x1B[33m$text\x1B[0m');
   }
 
   static void printError(String text) {
-    print('\x1B[31m$text\x1B[0m');
+    debugPrint('\x1B[31m$text\x1B[0m');
   }
 
   static void addLog(LogLevel level, String title, String content) {
@@ -65,7 +65,7 @@ class LogManager {
         case LogLevel.warning:
           printWarning("$title: $content");
         case LogLevel.info:
-          print("$title: $content");
+          debugPrint("$title: $content");
       }
     }
 

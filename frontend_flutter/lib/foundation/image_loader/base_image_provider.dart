@@ -1,10 +1,9 @@
 import 'dart:async' show Future, StreamController, scheduleMicrotask;
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:ui' as ui show Codec;
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
@@ -46,16 +45,15 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       };
 
       Uint8List? data;
+      bool fromCache = false;
 
       while (data == null && !stop) {
         try {
-          if(_cache.containsKey(key.key)){
+          if (_cache.containsKey(key.key)) {
             data = _cache[key.key];
+            fromCache = true;
           } else {
             data = await load(chunkEvents);
-            _checkCacheSize();
-            _cache[key.key] = data;
-            _cacheSize += data.length;
           }
         } catch (e) {
           if(e.toString().contains("Maximum image loading limit reached")) {
@@ -84,20 +82,32 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         throw Exception("Image loading is stopped");
       }
 
-      if(data!.isEmpty) {
+      if (data!.isEmpty) {
+        _removeCache(key.key);
+        await CacheManager().delete(this.key);
         throw Exception("Empty image data");
       }
 
       if (isAvifBytes(data)) {
         try {
-          return await decodeAvifToCodec(data);
+          final codec = await decodeAvifToCodec(data);
+          if (!fromCache) {
+            _putCache(key.key, data);
+          }
+          return codec;
         } catch (avifError) {
           final msg = 'AVIF 解码失败 (${data.length}B): $avifError';
           LogManager.addLog(LogLevel.error, 'AVIF', msg);
           try {
             final buffer = await ImmutableBuffer.fromUint8List(data);
-            return await decode(buffer);
+            final codec = await decode(buffer);
+            if (!fromCache) {
+              _putCache(key.key, data);
+            }
+            return codec;
           } catch (fallbackError) {
+            _removeCache(key.key);
+            await CacheManager().delete(this.key);
             throw Exception('$msg (引擎回退错误: $fallbackError)');
           }
         }
@@ -105,8 +115,13 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
 
       try {
         final buffer = await ImmutableBuffer.fromUint8List(data);
-        return await decode(buffer);
+        final codec = await decode(buffer);
+        if (!fromCache) {
+          _putCache(key.key, data);
+        }
+        return codec;
       } catch (e) {
+        _removeCache(key.key);
         final headerHex = data
             .take(12)
             .map((b) => b.toRadixString(16).padLeft(2, '0'))
@@ -139,14 +154,31 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     }
   }
 
-  static final _cache = LinkedHashMap<String, Uint8List>();
+  static final _cache = <String, Uint8List>{};
 
   static var _cacheSize = 0;
 
   static var _cacheSizeLimit = 50 * 1024 * 1024;
 
+  static void _putCache(String cacheKey, Uint8List data) {
+    final prev = _cache.remove(cacheKey);
+    if (prev != null) {
+      _cacheSize -= prev.length;
+    }
+    _checkCacheSize();
+    _cache[cacheKey] = data;
+    _cacheSize += data.length;
+  }
+
+  static void _removeCache(String cacheKey) {
+    final prev = _cache.remove(cacheKey);
+    if (prev != null) {
+      _cacheSize -= prev.length;
+    }
+  }
+
   static void _checkCacheSize(){
-    while (_cacheSize > _cacheSizeLimit){
+    while (_cacheSize > _cacheSizeLimit && _cache.isNotEmpty){
       var firstKey = _cache.keys.first;
       _cacheSize -= _cache[firstKey]!.length;
       _cache.remove(firstKey);

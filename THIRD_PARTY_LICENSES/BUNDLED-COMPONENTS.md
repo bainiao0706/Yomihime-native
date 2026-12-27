@@ -48,3 +48,5 @@ Resolved versions are recorded in `frontend_flutter/pubspec.lock`.
 | `win32` | `5.15.0` | BSD-3-Clause | Win32 API bindings (transitive dependency) |
 | `pdf` | `3.11.1` | Apache-2.0 | PDF generation for chapter export |
 | `url_launcher` | `6.3.0` | BSD-3-Clause | Opening external URLs (OAuth authorization and source pages) |
+| `material_ui` | `1.14.0` | BSD-3-Clause | Material Design UI library (migrated from `flutter/material.dart`) |
+| `cupertino_ui` | `1.1.8` | BSD-3-Clause | Cupertino Design UI library (migrated from `flutter/cupertino.dart`) |

@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:archive/archive_io.dart';
 import 'package:pica_comic/embedded/library.dart';
 import 'package:pica_comic/embedded/bookshelf.dart';
@@ -196,6 +196,7 @@ void main() {
         .writeAsBytes(ZipEncoder().encode(a)!);
     final id = await lib.importLocal(f.path);
     lib.configure('ko', 'http://127.0.0.1:${srv.port}/', 'reader', 'test');
+    lib.setKoPolicy('use_remote');
     var target = 2;
     srv.listen((r) async {
       expect(r.headers.value('x-auth-user'), 'reader');

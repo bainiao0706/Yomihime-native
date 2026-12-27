@@ -205,16 +205,23 @@ extension ImageExt on ComicReadingPage {
           ImageProvider? imageProvider;
           if (index != 0 && index != logic.urls.length + 1 + extraPage) {
             if (showCommentsAtEnd && index == logic.urls.length + 1) {
-              var source = ComicSource.find(readingData.sourceKey);
-              var epId = readingData.eps!.keys.elementAt(logic.order - 1);
-              var chapterTitle =
-                  readingData.eps!.values.elementAt(logic.order - 1);
+              final source = ComicSource.find(readingData.sourceKey);
+              final eps = readingData.eps;
+              final chapter = logic.order - 1;
+              if (source == null || eps == null || chapter < 0 || chapter >= eps.length) {
+                return PhotoViewGalleryPageOptions.customChild(
+                  child: const SizedBox.shrink(),
+                );
+              }
+              final epId = eps.keys.elementAt(chapter);
+              final chapterTitle = eps.values.elementAt(chapter);
               return PhotoViewGalleryPageOptions.customChild(
                 scaleStateController: PhotoViewScaleStateController(),
                 child: _EmbeddedChapterCommentsPage(
+                  key: ValueKey((source.key, readingData.id, epId)),
                   comicId: readingData.id,
                   epId: epId,
-                  source: source!,
+                  source: source,
                   comicTitle: readingData.title,
                   chapterTitle: chapterTitle,
                 ),
@@ -455,8 +462,8 @@ extension ImageExt on ComicReadingPage {
             logic.jumpToLastChapter(jumpToLast: true);
           } else if (i == calcItemCount() - 1) {
             if (!logic.data.hasEp || logic.order == logic.data.eps?.length) {
-              logic.pageController
-                  .jumpByDeviceType(logic.pageController.page!.round() - 1);
+              logic.jumpByDeviceType(
+                  (logic.pageController.page?.round() ?? i) - 1);
               return;
             }
             logic.jumpToNextChapter();

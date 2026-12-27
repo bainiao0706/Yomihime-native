@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/windows_webview.dart';
@@ -412,14 +412,13 @@ class _SuwayomiPrivacySettingsPageState
             ),
             const SizedBox(height: 4),
           ],
-          if (!isEmbedded)
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('隐藏通知内容'),
-              subtitle: const Text('开启后 Windows 更新通知不显示具体漫画标题'),
-              value: _service.hideNotificationContent,
-              onChanged: _service.setHideNotificationContent,
-            ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('隐藏通知内容'),
+            subtitle: const Text('开启后 Windows 更新通知不显示具体漫画标题'),
+            value: _service.hideNotificationContent,
+            onChanged: _service.setHideNotificationContent,
+          ),
         ],
       ),
       const SizedBox(height: 12),
@@ -584,6 +583,10 @@ class _SuwayomiAdvancedSettingsPageState
   }
 
   Future<void> _clearCookiesAndCache() async {
+    if (_service.isEmbeddedMode) {
+      _notify(SuwayomiService.embeddedModeDisabledMessage);
+      return;
+    }
     if (!_service.status.connected) {
       _notify('当前未连接后端，无法清除全局 Cookie 与缓存');
       return;
@@ -645,7 +648,9 @@ class _SuwayomiAdvancedSettingsPageState
     final base = result.trim().isEmpty
         ? '已恢复系统默认 User-Agent'
         : '已更新默认 User-Agent';
-    if (!_service.status.connected) {
+    if (_service.isEmbeddedMode) {
+      _notify('$base（嵌入式模式：已本地保存并生效）');
+    } else if (!_service.status.connected) {
       _notify('$base（已本地保存，连接后端后自动同步）');
     } else if (_service.lastUserAgentSyncError != null) {
       _notify('$base（后端同步失败：${_service.lastUserAgentSyncError}）');
@@ -658,11 +663,13 @@ class _SuwayomiAdvancedSettingsPageState
     final ua = _service.customUserAgent.isEmpty
         ? '系统默认'
         : _service.customUserAgent;
-    final syncStatus = !_service.status.connected
-        ? '已全局生效（本地请求与 WebView）；后端未连接，连接后将自动同步'
-        : _service.lastUserAgentSyncError != null
-            ? '已全局生效（本地请求与 WebView）；后端同步失败：${_service.lastUserAgentSyncError}'
-            : '已全局生效（本地请求、WebView 与 Suwayomi 后端）';
+    final syncStatus = _service.isEmbeddedMode
+        ? '嵌入式模式：已全局生效（本地请求与 WebView）'
+        : !_service.status.connected
+            ? '已全局生效（本地请求与 WebView）；后端未连接，连接后将自动同步'
+            : _service.lastUserAgentSyncError != null
+                ? '已全局生效（本地请求与 WebView）；后端同步失败：${_service.lastUserAgentSyncError}'
+                : '已全局生效（本地请求、WebView 与 Suwayomi 后端）';
     return '$syncStatus\n$ua';
   }
 
@@ -672,6 +679,9 @@ class _SuwayomiAdvancedSettingsPageState
     }
     final modeText =
         '已开启（间隔 ${_service.cloudflareMinIntervalMs} ms${_service.cloudflareThrottleImages ? '，含图片' : '，仅文档/API'}）';
+    if (_service.isEmbeddedMode) {
+      return '$modeText · 嵌入式模式：仅本地生效';
+    }
     if (!_service.status.connected) {
       return '$modeText · 后端未连接，连接后自动同步';
     }
@@ -777,6 +787,7 @@ class _SuwayomiAdvancedSettingsPageState
       pollTimer.cancel();
 
       if (picked.sourceId != null &&
+          !_service.isEmbeddedMode &&
           _service.status.connected &&
           latestCookies.isNotEmpty) {
         await _service.client.setSourceCookies(
@@ -789,7 +800,9 @@ class _SuwayomiAdvancedSettingsPageState
           _notify('已从内置 WebView 同步 ${latestCookies.length} 条 Cookie 到后端');
         }
       } else if (mounted) {
-        if (picked.sourceId == null) {
+        if (_service.isEmbeddedMode) {
+          _notify('验证窗口已关闭（嵌入式模式仅保留本地 WebView Cookie）');
+        } else if (picked.sourceId == null) {
           _notify('验证窗口已关闭（未绑定具体图源，仅保留本地 WebView Cookie）');
         } else if (latestCookies.isEmpty) {
           _notify('未采集到匹配站点的 Cookie，请确认页面完成加载后再关闭窗口');
@@ -809,7 +822,7 @@ class _SuwayomiAdvancedSettingsPageState
     await _run('刷新书架封面失败', () async {
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
-      if (_service.status.connected) {
+      if (!_service.isEmbeddedMode && _service.status.connected) {
         await _service.refreshLibrary();
       }
       _notify('已清理图片缓存并刷新书架封面');
@@ -846,6 +859,7 @@ class _SuwayomiAdvancedSettingsPageState
 
   @override
   Widget build(BuildContext context) {
+    final isEmbedded = _service.isEmbeddedMode;
     final colors = Theme.of(context).colorScheme;
     final currentDoh = _kDohOptions.any((e) => e.$1 == _service.dohProvider)
         ? _service.dohProvider
@@ -856,16 +870,17 @@ class _SuwayomiAdvancedSettingsPageState
         title: '网络',
         icon: Icons.public_outlined,
         children: [
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.cookie_outlined),
-            title: const Text('清除全局 Cookie 与 WebView 缓存'),
-            subtitle: const Text('向 Suwayomi-Server 发送清理请求'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: _busy || !_service.status.connected
-                ? null
-                : _clearCookiesAndCache,
-          ),
+          if (!isEmbedded)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cookie_outlined),
+              title: const Text('清除全局 Cookie 与 WebView 缓存'),
+              subtitle: const Text('向 Suwayomi-Server 发送清理请求'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _busy || !_service.status.connected
+                  ? null
+                  : _clearCookiesAndCache,
+            ),
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.cleaning_services_outlined),
@@ -973,8 +988,10 @@ class _SuwayomiAdvancedSettingsPageState
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.open_in_browser_outlined),
             title: const Text('打开内置 WebView 手动验证'),
-            subtitle: const Text(
-              '在可见窗口中自行点击完成 Cloudflare / 人机验证，关闭后自动同步 Cookie 到后端（不自动绕过）',
+            subtitle: Text(
+              isEmbedded
+                  ? '在可见窗口中自行点击完成 Cloudflare / 人机验证，关闭后 Cookie 仅保留在本地 WebView（不自动绕过）'
+                  : '在可见窗口中自行点击完成 Cloudflare / 人机验证，关闭后自动同步 Cookie 到后端（不自动绕过）',
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: _busy ? null : _openManualCloudflareVerify,
@@ -1550,6 +1567,7 @@ class _DebugDiagnosticsDialogState extends State<_DebugDiagnosticsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final isEmbedded = _service.isEmbeddedMode;
     final status = _service.status;
     final downloadsPath = _service.effectiveDownloadsPath;
     return AlertDialog(
@@ -1560,44 +1578,52 @@ class _DebugDiagnosticsDialogState extends State<_DebugDiagnosticsDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _row(context, '服务器地址', _service.serverUrl),
-              _row(
-                context,
-                '连接状态 / 版本',
-                status.connected
-                    ? '已连接 (${status.version.isEmpty ? '未知版本' : status.version})'
-                    : '未连接${status.error != null ? '：${status.error}' : ''}',
-              ),
-              _row(
-                context,
-                '有效下载目录',
-                downloadsPath.isEmpty ? '未配置' : downloadsPath,
-              ),
-              const Divider(height: 16),
-              _row(context, '书架漫画数', '${_service.libraryMangas.length}'),
-              _row(context, '分类数', '${_service.categories.length}'),
-              _row(context, '图源数', '${_service.sources.length}'),
-              _row(context, '扩展数', '${_service.extensions.length}'),
-              _row(context, '更新错误数', '${_service.updateErrors.length}'),
-              const Divider(height: 16),
-              _row(context, '最近错误', _service.lastError ?? '无'),
-            ],
+            children: isEmbedded
+                ? [
+                    _row(context, '运行模式', '嵌入式本地引擎（无需 Suwayomi-Server）'),
+                    _row(context, '旧版后端连接', '已禁用（嵌入式模式隔离）'),
+                    const Divider(height: 16),
+                    _row(context, '最近状态', _service.lastError ?? '无'),
+                  ]
+                : [
+                    _row(context, '服务器地址', _service.serverUrl),
+                    _row(
+                      context,
+                      '连接状态 / 版本',
+                      status.connected
+                          ? '已连接 (${status.version.isEmpty ? '未知版本' : status.version})'
+                          : '未连接${status.error != null ? '：${status.error}' : ''}',
+                    ),
+                    _row(
+                      context,
+                      '有效下载目录',
+                      downloadsPath.isEmpty ? '未配置' : downloadsPath,
+                    ),
+                    const Divider(height: 16),
+                    _row(context, '书架漫画数', '${_service.libraryMangas.length}'),
+                    _row(context, '分类数', '${_service.categories.length}'),
+                    _row(context, '图源数', '${_service.sources.length}'),
+                    _row(context, '扩展数', '${_service.extensions.length}'),
+                    _row(context, '更新错误数', '${_service.updateErrors.length}'),
+                    const Divider(height: 16),
+                    _row(context, '最近错误', _service.lastError ?? '无'),
+                  ],
           ),
         ),
       ),
       actions: [
-        TextButton.icon(
-          icon: _refreshing
-              ? const SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.refresh, size: 18),
-          label: const Text('刷新连接'),
-          onPressed: _refreshing ? null : _refresh,
-        ),
+        if (!isEmbedded)
+          TextButton.icon(
+            icon: _refreshing
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh, size: 18),
+            label: const Text('刷新连接'),
+            onPressed: _refreshing ? null : _refresh,
+          ),
         FilledButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('关闭'),

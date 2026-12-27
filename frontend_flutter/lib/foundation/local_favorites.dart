@@ -313,7 +313,6 @@ class FavoriteItemWithUpdateInfo extends FavoriteItem {
           tags: item.tags,
         );
 
-  @override
   String get description {
     var updateTime = this.updateTime ?? "Unknown";
     var sourceName = type.name;

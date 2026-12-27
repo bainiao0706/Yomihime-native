@@ -7,7 +7,7 @@ import 'package:file_selector/file_selector.dart' show getDirectoryPath;
 import 'package:battery_plus/battery_plus.dart';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -286,9 +286,21 @@ class ComicReadingPage extends StatelessWidget {
   }
 
   History _findOrCreateHistory(ReadingData readingData) {
-    final historyManager = HistoryManager();
     final target = readingData.historyTarget;
-    final history = readingData.recordHistory ? historyManager.findSync(target) : null;
+    if (!readingData.recordHistory) {
+      return History(
+        readingData.historyType,
+        DateTime.now(),
+        readingData.title,
+        readingData.historySubTitle,
+        readingData.historyCover,
+        0,
+        0,
+        target,
+      );
+    }
+    final historyManager = HistoryManager();
+    final history = historyManager.findSync(target);
     if (history != null) {
       return history;
     }
@@ -302,7 +314,7 @@ class ComicReadingPage extends StatelessWidget {
       0,
       target,
     );
-    if (readingData.recordHistory) unawaited(historyManager.addHistory(newHistory));
+    unawaited(historyManager.addHistory(newHistory));
     return newHistory;
   }
 
@@ -394,15 +406,19 @@ class ComicReadingPage extends StatelessWidget {
       logic.exportTranslatedCallback = exportTranslatedChapter;
       logic.shareCurrentImageCallback = share;
       logic.continuationIndexCallback ??= (_) {
-        unawaited(syncReaderContinuationState(readingData, logic));
+        if (readingData.recordHistory) {
+          unawaited(syncReaderContinuationState(readingData, logic));
+        }
       };
       logic.addIndexChangeCallback(logic.continuationIndexCallback!);
       logic.attachInputServices();
-      unawaited(syncReaderContinuationState(readingData, logic));
+      if (readingData.recordHistory) {
+        unawaited(syncReaderContinuationState(readingData, logic));
+      }
       OhosDecorBridge.holdDecorDark(this);
       if (App.isDesktop && appdata.appSettings.readerAutoFullscreen) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!logic.isFullScreen) {
+          if (!logic._disposed && !logic.isFullScreen) {
             logic.fullscreen();
           }
         });
@@ -417,6 +433,7 @@ class ComicReadingPage extends StatelessWidget {
       BaseImageProvider.clearCache();
       BaseImageProvider.setCacheSizeLimit(50 * 1024 * 1024);
       logic.clearPhotoViewControllers();
+      TapController.reset();
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       _restoreAppOrientations();
       if (logic.listenVolume != null) {
@@ -493,9 +510,11 @@ class ComicReadingPage extends StatelessWidget {
             if (logic.readingMethod == ReadingMethod.topToBottomContinuously &&
                 !logic.haveUsedInitialPage &&
                 initialPage != 0) {
-              Future.microtask(() {
-                logic.jumpToPage(initialPage);
-                logic.haveUsedInitialPage = true;
+              logic.haveUsedInitialPage = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!logic._disposed) {
+                  logic.jumpToPage(initialPage);
+                }
               });
             }
             //监听音量键

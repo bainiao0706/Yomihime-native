@@ -1,7 +1,7 @@
 import "dart:async";
 
 import "package:collection/collection.dart";
-import "package:flutter/material.dart";
+import "package:material_ui/material_ui.dart";
 import "package:flutter_reorderable_grid_view/widgets/reorderable_builder.dart";
 import "package:liquid_glass_widgets/liquid_glass_widgets.dart";
 import "package:pica_comic/base.dart";
@@ -163,7 +163,7 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
                 Expanded(
                   child: Padding(
                     // 添加顶部内边距，避免内容被顶部栏遮挡
-                    padding: EdgeInsets.only(top: _kTopBarHeight),
+                    padding: const EdgeInsets.only(top: _kTopBarHeight),
                     child: controller.current != null
                         ? buildContent(context)
                         : Container(
@@ -262,9 +262,6 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
 
   Widget buildTopBar(BuildContext context) {
     final iconColor = Theme.of(context).colorScheme.primary;
-    final screenWidth = MediaQuery.of(context).size.width;
-    final isSmallScreen = screenWidth < 1024;
-
     if (controller.isSelectingComics) {
       final content = SizedBox(
         height: _kSecondaryTopBarHeight,
@@ -414,9 +411,6 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
       transitionDuration: const Duration(milliseconds: 300),
       pageBuilder: (BuildContext buildContext, Animation<double> animation,
           Animation<double> secondaryAnimation) {
-        // 保存原始context的引用，用于按钮点击事件
-        final originalContext = context;
-
         return StateBuilder<FavoritesPageController>(
           builder: (controller) => SlideTransition(
             position: Tween<Offset>(
@@ -430,7 +424,7 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
             alignment: Alignment.centerLeft,
             child: Material(
               color: Theme.of(buildContext).colorScheme.surface,
-              child: Container(
+              child: SizedBox(
                 width: 280, // 设置抽屉宽度
                 height: double.infinity,
                 child: Column(
@@ -850,7 +844,7 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
                     ? Theme.of(context)
                         .colorScheme
                         .primaryContainer
-                        .withOpacity(0.3)
+                        .withValues(alpha: 0.3)
                     : null,
                 border: Border(
                   left: BorderSide(
@@ -938,7 +932,7 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
                     ? Theme.of(context)
                         .colorScheme
                         .primaryContainer
-                        .withOpacity(0.3)
+                        .withValues(alpha: 0.3)
                     : null,
                 border: Border(
                   left: BorderSide(
@@ -972,7 +966,7 @@ class FavoritesPage extends StatelessWidget with _LocalFavoritesManager {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                     decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.surfaceVariant,
+                      color: Theme.of(context).colorScheme.surfaceContainerHighest,
                       borderRadius: BorderRadius.circular(10),
                     ),
                     child: Text(
@@ -1505,11 +1499,15 @@ class _FoldersReorderPageState extends State<_FoldersReorderPage> {
   final _key = GlobalKey();
 
   Color lightenColor(Color color, double lightenValue) {
-    int red = (color.red + ((255 - color.red) * lightenValue)).round();
-    int green = (color.green + ((255 - color.green) * lightenValue)).round();
-    int blue = (color.blue + ((255 - color.blue) * lightenValue)).round();
-
-    return Color.fromARGB(color.alpha, red, green, blue);
+    final argb = color.toARGB32();
+    int lighten(int channel) =>
+        (channel + (255 - channel) * lightenValue).round();
+    return Color.fromARGB(
+      argb >> 24,
+      lighten((argb >> 16) & 0xff),
+      lighten((argb >> 8) & 0xff),
+      lighten(argb & 0xff),
+    );
   }
 
   @override
@@ -1571,7 +1569,7 @@ class _FoldersReorderPageState extends State<_FoldersReorderPage> {
               dragChildBoxDecoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(8),
                   color: lightenColor(
-                      Theme.of(context).splashColor.withOpacity(1), 0.2)),
+                      Theme.of(context).splashColor.withValues(alpha: 1), 0.2)),
               builder: (children) {
                 return GridView(
                   key: _key,

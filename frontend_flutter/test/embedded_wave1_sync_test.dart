@@ -480,8 +480,21 @@ void main() {
     expect(lib.chapters(idA).single['page'], 1);
     expect(seenPaths.last, 'GET /syncs/progress/$expectedContentMd5');
 
-    // Remote=5, diff=4 > tolerance(3) -> applied!
+    // Remote=5, diff=4 > tolerance(3): default policy 'ask' refuses without callback,
+    // 'keep_local' preserves local, and 'use_remote' (or confirmed 'ask') applies!
     remotePage = 5;
+    final msgAskDenied =
+        await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(msgAskDenied, '已取消同步，保留本机进度');
+    expect(lib.chapters(idA).single['page'], 1);
+
+    lib.setKoPolicy('keep_local');
+    final msgKeepLocal =
+        await lib.koSync(lib.chapters(idA).single, push: false);
+    expect(msgKeepLocal, '已按策略保留本机进度');
+    expect(lib.chapters(idA).single['page'], 1);
+
+    lib.setKoPolicy('use_remote');
     final msgApplied = await lib.koSync(lib.chapters(idA).single, push: false);
     expect(msgApplied, '已同步到第 5 页');
     expect(lib.chapters(idA).single['page'], 5);

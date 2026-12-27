@@ -280,12 +280,12 @@ class _AppScrollBarState extends State<AppScrollBar> {
                               backgroundColor: context.colorScheme.surface,
                               shadowColor: context.colorScheme.shadow,
                             ),
-                            child: Column(
+                            child: const Column(
                               children: [
-                                const Spacer(),
+                                Spacer(),
                                 Icon(Icons.arrow_drop_up, size: 18),
                                 Icon(Icons.arrow_drop_down, size: 18),
-                                const Spacer(),
+                                Spacer(),
                               ],
                             ).paddingLeft(4),
                           ),
@@ -378,7 +378,6 @@ class NonScrollableSelectableText extends StatelessWidget {
     this.selectionHeightStyle = ui.BoxHeightStyle.tight,
     this.selectionWidthStyle = ui.BoxWidthStyle.tight,
     this.dragStartBehavior = DragStartBehavior.start,
-    this.toolbarOptions,
     this.dataIsRequired = true,
     this.maxLines,
     this.semanticsLabel,
@@ -401,7 +400,6 @@ class NonScrollableSelectableText extends StatelessWidget {
   final ui.BoxHeightStyle selectionHeightStyle;
   final ui.BoxWidthStyle selectionWidthStyle;
   final DragStartBehavior dragStartBehavior;
-  final ToolbarOptions? toolbarOptions;
   final bool dataIsRequired;
   final int? maxLines;
   final String? semanticsLabel;
@@ -431,7 +429,6 @@ class NonScrollableSelectableText extends StatelessWidget {
         selectionHeightStyle: selectionHeightStyle,
         selectionWidthStyle: selectionWidthStyle,
         dragStartBehavior: dragStartBehavior,
-        toolbarOptions: toolbarOptions,
         maxLines: maxLines,
         semanticsLabel: semanticsLabel,
         textWidthBasis: textWidthBasis,
@@ -461,7 +458,6 @@ class NonScrollableSelectableRichText extends StatelessWidget {
     this.selectionHeightStyle = ui.BoxHeightStyle.tight,
     this.selectionWidthStyle = ui.BoxWidthStyle.tight,
     this.dragStartBehavior = DragStartBehavior.start,
-    this.toolbarOptions,
     this.maxLines,
     this.semanticsLabel,
     this.textWidthBasis,
@@ -483,7 +479,6 @@ class NonScrollableSelectableRichText extends StatelessWidget {
   final ui.BoxHeightStyle selectionHeightStyle;
   final ui.BoxWidthStyle selectionWidthStyle;
   final DragStartBehavior dragStartBehavior;
-  final ToolbarOptions? toolbarOptions;
   final int? maxLines;
   final String? semanticsLabel;
   final TextWidthBasis? textWidthBasis;
@@ -512,7 +507,6 @@ class NonScrollableSelectableRichText extends StatelessWidget {
         selectionHeightStyle: selectionHeightStyle,
         selectionWidthStyle: selectionWidthStyle,
         dragStartBehavior: dragStartBehavior,
-        toolbarOptions: toolbarOptions,
         maxLines: maxLines,
         semanticsLabel: semanticsLabel,
         textWidthBasis: textWidthBasis,

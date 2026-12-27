@@ -1,10 +1,8 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:intl/intl.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/history.dart';
@@ -258,11 +256,11 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
       searchMode = true;
     }
     sortType = ImageFavoriteSortType.values.firstWhere(
-        (e) => e.value == appdata.implicitData[4]?.toString(),
+        (e) => e.value == appdata.implicitData[4],
         orElse: () => ImageFavoriteSortType.title);
     timeFilterSelect =
-        TimeRange.fromString(appdata.implicitData[5]?.toString() ?? "");
-    numFilterSelect = int.tryParse(appdata.implicitData[6]?.toString() ?? "") ??
+        TimeRange.fromString(appdata.implicitData[5]);
+    numFilterSelect = int.tryParse(appdata.implicitData[6]) ??
         numFilterList[0];
     updateImageFavorites();
     super.initState();
@@ -438,7 +436,7 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
     if (searchMode) {
       return [
         IconButton(
-          icon: Icon(Icons.close),
+          icon: const Icon(Icons.close),
           onPressed: () {
             setState(() {
               searchMode = false;
@@ -451,19 +449,19 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
     } else if (multiSelectMode) {
       return [
         IconButton(
-          icon: Icon(Icons.select_all),
+          icon: const Icon(Icons.select_all),
           onPressed: selectAll,
         ),
         IconButton(
-          icon: Icon(Icons.deselect),
+          icon: const Icon(Icons.deselect),
           onPressed: deSelect,
         ),
         IconButton(
-          icon: Icon(Icons.delete_outline),
+          icon: const Icon(Icons.delete_outline),
           onPressed: deleteSelected,
         ),
         IconButton(
-          icon: Icon(Icons.close),
+          icon: const Icon(Icons.close),
           onPressed: () {
             setState(() {
               multiSelectMode = false;
@@ -475,7 +473,7 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
     } else {
       return [
         IconButton(
-          icon: Icon(Icons.search),
+          icon: const Icon(Icons.search),
           onPressed: () {
             setState(() {
               searchMode = true;
@@ -483,11 +481,11 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
           },
         ),
         IconButton(
-          icon: Icon(Icons.sort),
+          icon: const Icon(Icons.sort),
           onPressed: sort,
         ),
         IconButton(
-          icon: Icon(Icons.checklist),
+          icon: const Icon(Icons.checklist),
           onPressed: () {
             setState(() {
               multiSelectMode = true;
@@ -891,7 +889,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(
                                           vertical: 2),
-                                      color: Colors.black.withOpacity(0.6),
+                                      color: Colors.black.withValues(alpha: 0.6),
                                       child: Text(
                                         'P${image.page}',
                                         textAlign: TextAlign.center,
@@ -909,11 +907,11 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                                         decoration: BoxDecoration(
                                           color: fluent.FluentTheme.of(context)
                                               .accentColor
-                                              .withOpacity(0.3),
+                                              .withValues(alpha: 0.3),
                                           borderRadius:
                                               BorderRadius.circular(4),
                                         ),
-                                        child: Icon(
+                                        child: const Icon(
                                           fluent.FluentIcons.check_mark,
                                           color: Colors.white,
                                           size: 32,
@@ -936,7 +934,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
       );
     }
     return Card(
-      margin: EdgeInsets.all(8),
+      margin: const EdgeInsets.all(8),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onLongPress: _onLongPress,
@@ -972,7 +970,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
           children: [
             // 漫画标题和统计信息
             Padding(
-              padding: EdgeInsets.all(12),
+              padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
                   Expanded(
@@ -988,7 +986,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        SizedBox(height: 4),
+                        const SizedBox(height: 4),
                         // Text(
                         //"收藏数: ${widget.comic.images.length}".tl,
                         //style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -1032,12 +1030,6 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                 const itemWidth = 90.0; // 固定宽度
                 const itemHeight = 120.0; // 固定高度
                 const spacing = 2.0; // 间距
-
-                final crossAxisCount =
-                    (constraints.maxWidth / (itemWidth + spacing)).floor();
-                final totalWidth =
-                    crossAxisCount * itemWidth + (crossAxisCount - 1) * spacing;
-                final leftMargin = (constraints.maxWidth - totalWidth) / 2;
 
                 return Wrap(
                   alignment: WrapAlignment.start,
@@ -1123,7 +1115,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                               child: Container(
                                 padding:
                                     const EdgeInsets.symmetric(vertical: 2),
-                                color: Colors.black.withOpacity(0.6),
+                                color: Colors.black.withValues(alpha: 0.6),
                                 child: Text(
                                   'P${image.page}',
                                   textAlign: TextAlign.center,
@@ -1142,7 +1134,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
                                     color: Theme.of(context)
                                         .colorScheme
                                         .primary
-                                        .withOpacity(0.3),
+                                        .withValues(alpha: 0.3),
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                   child: Icon(
@@ -1162,7 +1154,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
               },
             ),
 
-            SizedBox(height: 8),
+            const SizedBox(height: 8),
           ],
         ),
       ),
@@ -1174,6 +1166,7 @@ class _ImageFavoritesComicTileState extends State<_ImageFavoritesComicTile> {
     switch (type) {
       case "local-folder":
         LocalLibraryController.instance.loadComicByPath(id).then((comic) {
+          if (!mounted) return;
           if (comic == null) {
             showToast(message: "本地漫画不存在或已移动".tl);
             return;

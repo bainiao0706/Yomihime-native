@@ -13,9 +13,12 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:synchronized/synchronized.dart';
 import 'secrets.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show PaintingBinding;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' show Database;
 import 'package:pica_comic/foundation/sqlite_connection.dart';
+import 'package:pica_comic/foundation/app.dart' show App;
+import 'package:pica_comic/foundation/history.dart' show HistoryManager;
 import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
 import 'package:pica_comic/foundation/log.dart' show LogLevel, LogManager;
 import 'package:pica_comic/network/http_client.dart';
@@ -158,7 +161,11 @@ class DownloadTask {
 }
 
 class Library extends ChangeNotifier {
-  Library(this.home, {String? bundle, ExtensionHost? host}) {
+  Library(this.home,
+      {String? bundle,
+      ExtensionHost? host,
+      this.downloadTemplate,
+      this.onDownloaded}) {
     home.createSync(recursive: true);
     db = openSqliteDatabase(p.join(home.path, 'library.sqlite3'));
     this.host = host ??
@@ -197,6 +204,9 @@ class Library extends ChangeNotifier {
         visited INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0, bookmark INTEGER NOT NULL DEFAULT 0,
         offline TEXT, UNIQUE(book,url));
       CREATE INDEX IF NOT EXISTS recent_reads ON chapters(visited);
+      CREATE INDEX IF NOT EXISTS chapters_book_visited ON chapters(book, visited DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS chapters_added ON chapters(added DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS chapters_offline ON chapters(offline);
       CREATE TABLE IF NOT EXISTS options(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS categories(name TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS membership(book INTEGER REFERENCES books(id), category TEXT REFERENCES categories(name) ON DELETE CASCADE ON UPDATE CASCADE, PRIMARY KEY(book,category));
@@ -212,9 +222,12 @@ class Library extends ChangeNotifier {
         sort_asc INTEGER NOT NULL DEFAULT 0
       );
     ''');
+    _ensureColumn('books', 'unfavorited', 'INTEGER NOT NULL DEFAULT 0');
     _ensureColumn('chapter_meta', 'scanlator', "TEXT NOT NULL DEFAULT ''");
     _ensureColumn('chapter_meta', 'uploaded', 'INTEGER NOT NULL DEFAULT 0');
-    _cleanupStaleOfflineDirs();
+    _ensureColumn('chapter_meta', 'status_updated', 'INTEGER NOT NULL DEFAULT 0');
+    _sweepOrphanedStagingDirsSync();
+    unawaited(_sweepStaleWorkerHttpCaches().catchError((_) => 0));
   }
 
   void _ensureColumn(String table, String column, String definition) {
@@ -224,13 +237,18 @@ class Library extends ChangeNotifier {
   }
 
   final Directory home;
+  final String Function()? downloadTemplate;
+  final void Function(String title, String chapter)? onDownloaded;
   late final ExtensionHost host;
   late final Database db;
   final downloads = <int, double>{};
   final _downloadQueue = <DownloadTask>[];
   bool _downloadsPaused = false;
-  bool _drainingQueue = false;
+  int _activeDownloadWorkers = 0;
   final _cancelledDownloads = <int>{};
+  final _activeChapterIds = <int, int>{};
+  final _activeChapterReads = <int, int>{};
+  final _pendingAutoDelete = <int>{};
   final _stopping = <String>{};
   final _pluginLock = Lock();
   final _syncLock = Lock();
@@ -366,10 +384,20 @@ class Library extends ChangeNotifier {
   }
 
   String get customDownloadDir => option('dl.dir');
+  void _rememberDownloadRoot(String next) {
+    final old = customDownloadDir;
+    if (old.isNotEmpty && old != next) {
+      final key =
+          'dl.previous.${sha256.convert(utf8.encode(_normalizedFsPath(_canonicalPath(old))))}';
+      setOption(key, '1');
+    }
+    setOption('dl.dir', next);
+  }
+
   void setCustomDownloadDir(String dir) {
     final trimmed = dir.trim();
     if (trimmed.isEmpty) {
-      setOption('dl.dir', '');
+      _rememberDownloadRoot('');
       _changed();
       return;
     }
@@ -398,7 +426,7 @@ class Library extends ChangeNotifier {
         if (probe.existsSync()) probe.deleteSync();
       } catch (_) {}
     }
-    setOption('dl.dir', trimmed);
+    _rememberDownloadRoot(trimmed);
     _changed();
   }
 
@@ -525,7 +553,39 @@ class Library extends ChangeNotifier {
     _changed();
   }
 
+  String get visibleBookIdsSql => hiddenCategoriesUnlocked
+      ? 'SELECT id FROM books'
+      : '''SELECT id FROM books WHERE id NOT IN (
+           SELECT m.book FROM membership m JOIN category_meta cm ON cm.category=m.category
+           WHERE cm.is_hidden!=0 AND m.book IS NOT NULL)''';
+
+  bool isBookHidden(int id) =>
+      !hiddenCategoriesUnlocked &&
+      rows(
+          'SELECT 1 FROM membership m JOIN category_meta cm ON cm.category=m.category WHERE m.book=? AND cm.is_hidden!=0 LIMIT 1',
+          [id]).isNotEmpty;
+
+  bool includedInUpdates(int id) {
+    final cats = labels(id);
+    return cats.isEmpty ||
+        cats.any((name) => categoryMeta(name)['includeInUpdate'] != false);
+  }
+
   List<JsonMap> get updateErrors {
+    final records = _storedErrors;
+    if (hiddenCategoriesUnlocked || records.isEmpty) return records;
+    final hidden =
+        rows('SELECT title FROM books WHERE id NOT IN ($visibleBookIdsSql)')
+            .map((row) => row['title'])
+            .toSet();
+    return records
+        .where((e) => e['bookId'] is int
+            ? !isBookHidden(e['bookId'])
+            : !hidden.contains(e['book']))
+        .toList();
+  }
+
+  List<JsonMap> get _storedErrors {
     final raw = option('updates.errors');
     if (raw.isEmpty) return const <JsonMap>[];
     try {
@@ -537,10 +597,11 @@ class Library extends ChangeNotifier {
     }
   }
 
-  void recordUpdateError(String bookTitle, String message) {
-    final current = List<JsonMap>.from(updateErrors);
+  void recordUpdateError(String bookTitle, String message, {int? bookId}) {
+    final current = List<JsonMap>.from(_storedErrors);
     current.insert(0, {
       'book': bookTitle,
+      if (bookId != null) 'bookId': bookId,
       'message': message,
       'time': DateTime.now().toIso8601String(),
     });
@@ -548,6 +609,25 @@ class Library extends ChangeNotifier {
       current.removeRange(100, current.length);
     }
     setOption('updates.errors', jsonEncode(current));
+    _changed();
+  }
+
+  Future<void> retryUpdateError(JsonMap entry) async {
+    final id = entry['bookId'];
+    final matches = id is int
+        ? rows('SELECT * FROM books WHERE id=? AND favorite=1', [id])
+        : rows('SELECT * FROM books WHERE title=? AND favorite=1',
+            [entry['book']]);
+    if (matches.length != 1 || isBookHidden(matches.single['id'])) {
+      throw StateError('无法唯一定位原作品，请在书架中手动刷新');
+    }
+    await add(matches.single);
+    final records = _storedErrors;
+    records.removeWhere((e) =>
+        e['time'] == entry['time'] &&
+        e['book'] == entry['book'] &&
+        e['bookId'] == id);
+    setOption('updates.errors', jsonEncode(records));
     _changed();
   }
 
@@ -564,7 +644,18 @@ class Library extends ChangeNotifier {
 
   Future<int> exportTachibk(String path) => host.writeBackup(path, snapshot());
 
-  List<DownloadTask> get downloadQueue => List.unmodifiable(_downloadQueue);
+  List<DownloadTask> get downloadQueue {
+    if (_downloadQueue.isEmpty || hiddenCategoriesUnlocked) {
+      return List.unmodifiable(_downloadQueue);
+    }
+    final hidden = rows(
+            'SELECT DISTINCT m.book FROM membership m JOIN category_meta cm ON cm.category=m.category WHERE cm.is_hidden!=0')
+        .map((r) => r['book'])
+        .toSet();
+    return List.unmodifiable(
+        _downloadQueue.where((task) => !hidden.contains(task.bookId)));
+  }
+
   bool get downloadsPaused => _downloadsPaused;
 
   bool _enqueueSingle(JsonMap book, JsonMap ch) {
@@ -686,9 +777,8 @@ class Library extends ChangeNotifier {
     final index = _downloadQueue.indexWhere((t) => t.chapterId == chapterId);
     if (index < 0) return;
     if (_downloadQueue[index].status == 'downloading') return;
-    final downloadingIdx =
-        _downloadQueue.indexWhere((t) => t.status == 'downloading');
-    final minIndex = downloadingIdx >= 0 ? downloadingIdx + 1 : 0;
+    final minIndex =
+        _downloadQueue.lastIndexWhere((t) => t.status == 'downloading') + 1;
     if (minIndex >= _downloadQueue.length) return;
     final target = (index + delta).clamp(minIndex, _downloadQueue.length - 1);
     if (target == index) return;
@@ -697,10 +787,46 @@ class Library extends ChangeNotifier {
     _changed();
   }
 
+  void moveDownloadToTop(int chapterId) {
+    final index = _downloadQueue.indexWhere((t) => t.chapterId == chapterId);
+    if (index < 0) return;
+    if (_downloadQueue[index].status == 'downloading') return;
+    final minIndex =
+        _downloadQueue.lastIndexWhere((t) => t.status == 'downloading') + 1;
+    if (minIndex >= _downloadQueue.length || index <= minIndex) return;
+    final task = _downloadQueue.removeAt(index);
+    _downloadQueue.insert(minIndex, task);
+    _changed();
+  }
+
+  void reorderDownloadVisible(int chapterId, int delta) {
+    if (delta == 0) return;
+    final visible = downloadQueue;
+    final visibleIdx = visible.indexWhere((t) => t.chapterId == chapterId);
+    if (visibleIdx < 0) return;
+    final targetVisibleIdx = visibleIdx + (delta < 0 ? -1 : 1);
+    if (targetVisibleIdx < 0 || targetVisibleIdx >= visible.length) return;
+    final moving = visible[visibleIdx];
+    final neighbor = visible[targetVisibleIdx];
+    if (moving.status == 'downloading' || neighbor.status == 'downloading') {
+      return;
+    }
+    final fromIndex =
+        _downloadQueue.indexWhere((t) => t.chapterId == chapterId);
+    final neighborIndex =
+        _downloadQueue.indexWhere((t) => t.chapterId == neighbor.chapterId);
+    if (fromIndex < 0 || neighborIndex < 0 || fromIndex == neighborIndex) {
+      return;
+    }
+    final task = _downloadQueue.removeAt(fromIndex);
+    _downloadQueue.insert(neighborIndex, task);
+    _changed();
+  }
+
   int rebuildDownloadAll() {
     final eligibleBooks = rows('''
       SELECT b.* FROM books b
-      WHERE b.favorite=1 AND b.source!='local'
+      WHERE b.favorite=1 AND b.source!='local' AND b.id IN ($visibleBookIdsSql)
         AND (
           NOT EXISTS (SELECT 1 FROM membership m WHERE m.book=b.id)
           OR EXISTS (
@@ -732,11 +858,38 @@ class Library extends ChangeNotifier {
     return added;
   }
 
+  int get downloadConcurrency =>
+      (int.tryParse(option('dl.concurrent')) ?? 1).clamp(1, 4);
+
+  void setDownloadConcurrency(int limit) {
+    setOption('dl.concurrent', limit.clamp(1, 4).toString());
+    _changed();
+    unawaited(_drainDownloadQueue());
+  }
+
+  int get downloadImageThreads =>
+      (int.tryParse(option('dl.imageThreads', '2')) ?? 2).clamp(1, 8);
+
+  void setDownloadImageThreads(int count) {
+    setOption('dl.imageThreads', count.clamp(1, 8).toString());
+    _changed();
+  }
+
   Future<void> _drainDownloadQueue() async {
-    if (_drainingQueue || _downloadsPaused || _disposed) return;
-    _drainingQueue = true;
+    while (!_downloadsPaused &&
+        !_disposed &&
+        _activeDownloadWorkers < downloadConcurrency &&
+        _downloadQueue.any((t) => t.status == 'queued')) {
+      _activeDownloadWorkers++;
+      unawaited(_consumeDownloads());
+    }
+  }
+
+  Future<void> _consumeDownloads() async {
     try {
-      while (!_downloadsPaused && !_disposed) {
+      while (!_downloadsPaused &&
+          !_disposed &&
+          _activeDownloadWorkers <= downloadConcurrency) {
         final task =
             _downloadQueue.where((t) => t.status == 'queued').firstOrNull;
         if (task == null) break;
@@ -773,6 +926,10 @@ class Library extends ChangeNotifier {
           } else {
             task.status = 'failed';
             task.error = e.toString();
+            final code = e is FileSystemException ? e.osError?.errorCode : null;
+            if (code == 112 || code == 28 || code == 39) {
+              pauseDownloads();
+            }
           }
         } finally {
           _cancelledDownloads.remove(id);
@@ -780,9 +937,10 @@ class Library extends ChangeNotifier {
         }
       }
     } finally {
-      _drainingQueue = false;
+      _activeDownloadWorkers--;
     }
   }
+
   static const _maxCoverCacheEntries = 64;
   final _inFlight = <String, Future<Uint8List>>{};
   final _coverCache = <String, Uint8List>{};
@@ -897,14 +1055,89 @@ class Library extends ChangeNotifier {
         if (customDownloadDir.trim().isNotEmpty) customDownloadDir.trim(),
       ];
       for (final root in roots) {
-        if (p.isWithin(_canonicalPath(root), resolved)) {
+        if (p.equals(_canonicalPath(root), p.dirname(resolved))) {
           return true;
         }
       }
-      return false;
+      final parent = _normalizedFsPath(p.dirname(resolved));
+      return option('dl.previous.${sha256.convert(utf8.encode(parent))}') ==
+          '1';
     } catch (_) {
       return false;
     }
+  }
+
+  Directory _chapterParent(JsonMap book, JsonMap ch) {
+    final root = _offlineRootDir();
+    final template = downloadTemplate?.call().trim() ?? '';
+    if (template.isEmpty) return root;
+    final scanlator = (ch['scanlator'] ?? '').toString().trim();
+    final values = <String, Object?>{
+      'source': rows('SELECT name FROM sources WHERE id=?', [book['source']])
+              .firstOrNull?['name'] ??
+          book['source'],
+      'sourceId': book['source'],
+      'manga': book['title'],
+      'mangaId': book['id'],
+      'author': bookMeta(book['id'])['author'],
+      'chapter': ch['name'],
+      'chapterId': ch['id'],
+      'chapterNumber': ch['number'],
+      'scanlator': scanlator,
+      'scanlatorPrefix': scanlator.isEmpty ? '' : '${scanlator}_',
+    };
+    final rawParts = template
+        .replaceAll('\\', '/')
+        .split('/')
+        .map((part) => part.replaceAllMapped(
+            RegExp(r'\{(\w+)\}'), (m) => values[m[1]]?.toString() ?? ''))
+        .toList();
+    final rawNonEmpty = rawParts
+        .map((part) => _sanitizeExportName(part, fallback: '', maxLength: 52))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (rawNonEmpty.isEmpty) return root;
+    if (rawNonEmpty.length > 8) throw const FormatException('下载路径模板层级过多');
+    final base = _canonicalPath(root.path);
+    final segments = <String>[];
+    if (Platform.isWindows) {
+      // Reserve space for chapter stage dir and leaf filenames under MAX_PATH (260).
+      var remainingBudget = 240 - base.length - 40;
+      for (final part in rawParts) {
+        final avail = remainingBudget - 1;
+        if (avail <= 0) break;
+        var maxLen = avail < 52 ? avail : 52;
+        var sanitized =
+            _sanitizeExportName(part, fallback: '', maxLength: maxLen);
+        while (sanitized.length > maxLen && maxLen > 0) {
+          maxLen--;
+          sanitized =
+              _sanitizeExportName(part, fallback: '', maxLength: maxLen);
+        }
+        if (sanitized.isEmpty) continue;
+        segments.add(sanitized);
+        remainingBudget -= sanitized.length + 1;
+      }
+      if (segments.isEmpty) return root;
+    } else {
+      segments.addAll(rawNonEmpty);
+    }
+    var current = root;
+    for (final name in segments) {
+      final child = Directory(p.join(current.path, name));
+      if (FileSystemEntity.typeSync(child.path, followLinks: false) ==
+          FileSystemEntityType.link) {
+        throw StateError('下载路径中包含链接，已停止下载');
+      }
+      child.createSync();
+      if (!p.isWithin(base, child.resolveSymbolicLinksSync())) {
+        throw StateError('下载目录超出指定范围');
+      }
+      current = child;
+    }
+    final parent = _normalizedFsPath(current.resolveSymbolicLinksSync());
+    setOption('dl.previous.${sha256.convert(utf8.encode(parent))}', '1');
+    return current;
   }
 
   Directory _offlineRootDir() {
@@ -943,6 +1176,15 @@ class Library extends ChangeNotifier {
   }
 
   int? _readValidOfflineCount(String dir) {
+    final cbz = p.join(dir, 'chapter.cbz');
+    if (File(cbz).existsSync()) {
+      try {
+        final pages = _localPages(cbz);
+        return pages.isEmpty ? null : pages.length;
+      } catch (_) {
+        return null;
+      }
+    }
     final indexFile = File(p.join(dir, 'index.json'));
     if (!indexFile.existsSync()) return null;
     try {
@@ -963,41 +1205,90 @@ class Library extends ChangeNotifier {
     return dir != null && _readValidOfflineCount(dir) != null;
   }
 
-  void _cleanupStaleOfflineDirs() {
-    final roots = <String>[
+  static final _offlineArtifactName = RegExp(
+    r'^(?:\d+\.img|index\.json(?:\.tmp)?|ComicInfo\.xml|chapter\.cbz)$',
+  );
+
+  void _sweepOrphanedStagingDirsSync() {
+    final roots = <String>{
       p.join(home.path, 'offline'),
       if (customDownloadDir.trim().isNotEmpty) customDownloadDir.trim(),
-    ];
-    final live = rows('SELECT offline FROM chapters WHERE offline IS NOT NULL')
-        .map((r) => _normalizedFsPath(r['offline'] as String))
-        .toSet();
-    final liveNames = live
-        .map((path) => Platform.isWindows
-            ? p.basename(path).toLowerCase()
-            : p.basename(path))
-        .toSet();
-    final visitedRoots = <String>{};
+    };
+    final referenced = <String>{};
+    try {
+      for (final row
+          in rows('SELECT offline FROM chapters WHERE offline IS NOT NULL')) {
+        final raw = row['offline'];
+        if (raw is String && raw.isNotEmpty) {
+          referenced.add(_normalizedFsPath(_canonicalPath(raw)));
+        }
+      }
+    } catch (_) {
+      return;
+    }
     for (final rootPath in roots) {
-      final normRoot = _normalizedFsPath(rootPath);
-      if (!visitedRoots.add(normRoot)) continue;
       final root = Directory(rootPath);
       if (!root.existsSync()) continue;
-      try {
-        for (final entity
-            in root.listSync(followLinks: false).whereType<Directory>()) {
-          final name = p.basename(entity.path);
-          if (!name.startsWith('chapter-')) continue;
-          final normName = Platform.isWindows ? name.toLowerCase() : name;
-          if (live.contains(_normalizedFsPath(entity.path)) ||
-              liveNames.contains(normName)) {
+      final stack = <(Directory, int)>[(root, 0)];
+      while (stack.isNotEmpty) {
+        final (current, depth) = stack.removeLast();
+        if (depth > 8) continue;
+        List<FileSystemEntity> children;
+        try {
+          children = current.listSync(followLinks: false);
+        } catch (_) {
+          continue;
+        }
+        for (final entity in children) {
+          if (entity is! Directory) continue;
+          final base = p.basename(entity.path);
+          if (!base.startsWith('chapter-')) {
+            if (depth < 8) stack.add((entity, depth + 1));
             continue;
           }
-          if (!_isManagedOfflineDir(entity.path)) continue;
+          final canonical = _normalizedFsPath(_canonicalPath(entity.path));
+          if (referenced.contains(canonical)) continue;
           try {
-            entity.deleteSync(recursive: true);
-          } catch (_) {}
+            final files = entity.listSync(followLinks: false);
+            if (files.isNotEmpty &&
+                files.any((f) =>
+                    f is! File ||
+                    !_offlineArtifactName.hasMatch(p.basename(f.path)))) {
+              continue;
+            }
+            for (final file in files) {
+              file.deleteSync();
+            }
+            entity.deleteSync();
+          } on FileSystemException {
+            // Skip locked staging artifacts.
+          }
         }
-      } catch (_) {}
+      }
+    }
+  }
+
+  // Never sweep a shared download root. A chapter- prefix is not proof
+  // of ownership. Only remove recognized payloads of a detached chapter.
+  Future<void> _removeDetachedDownload(String dir) async {
+    if (!_isManagedOfflineDir(dir)) return;
+    if (rows('SELECT 1 FROM chapters WHERE offline=? LIMIT 1', [dir])
+        .isNotEmpty) {
+      return;
+    }
+    final folder = Directory(dir);
+    try {
+      final files = folder.listSync(followLinks: false);
+      if (files.any((f) =>
+          f is! File || !_offlineArtifactName.hasMatch(p.basename(f.path)))) {
+        return;
+      }
+      for (final file in files) {
+        await file.delete();
+      }
+      await folder.delete();
+    } on FileSystemException {
+      // A reader may still hold the file on Windows.
     }
   }
 
@@ -1116,48 +1407,278 @@ class Library extends ChangeNotifier {
     return bookMeta(id);
   }
 
+  ({String whereClause, List<Object?> args}) _recentWhere({
+    required bool history,
+    required bool offline,
+    required bool deduplicateBooks,
+    required String query,
+    required bool unfinishedOnly,
+    required bool notInLibraryOnly,
+    required bool unreadOnly,
+    required bool bookmarkedOnly,
+    required bool offlineOnly,
+    required Iterable<String> excludedScanlators,
+  }) {
+    final conditions = <String>['c.book IN ($visibleBookIdsSql)'];
+    final args = <Object?>[];
+    if (offline) {
+      conditions.add('c.offline IS NOT NULL');
+    } else if (history) {
+      conditions.add('c.visited>0');
+    } else {
+      conditions.add('b.favorite=1 AND c.active=1');
+    }
+    if (history && !offline && deduplicateBooks) {
+      conditions.add('''NOT EXISTS (
+        SELECT 1 FROM chapters c2
+        WHERE c2.book=c.book AND c2.visited>0
+          AND (c2.visited>c.visited OR (c2.visited=c.visited AND c2.id>c.id))
+      )''');
+    }
+    final q = query.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      final escaped = q
+          .replaceAll(r'\', r'\\')
+          .replaceAll('%', r'\%')
+          .replaceAll('_', r'\_');
+      final pattern = '%$escaped%';
+      conditions.add(
+          "(lower(b.title) LIKE ? ESCAPE '\\' OR lower(c.name) LIKE ? ESCAPE '\\')");
+      args.add(pattern);
+      args.add(pattern);
+    }
+    if (unfinishedOnly) {
+      conditions.add('c.finished!=1');
+    }
+    if (notInLibraryOnly) {
+      conditions.add('b.favorite!=1');
+    }
+    if (unreadOnly) {
+      if (history) {
+        conditions.add('''EXISTS (
+          SELECT 1 FROM chapters cu
+          WHERE cu.book=c.book AND (cu.active=1 OR cu.offline IS NOT NULL) AND cu.finished!=1
+        )''');
+      } else {
+        conditions.add('c.finished!=1');
+      }
+    }
+    if (bookmarkedOnly) {
+      conditions.add('c.bookmark=1');
+    }
+    if (offlineOnly) {
+      conditions.add('c.offline IS NOT NULL');
+    }
+    final excluded = excludedScanlators
+        .map((s) => s.trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .toList();
+    if (excluded.isNotEmpty) {
+      final placeholders = List.filled(excluded.length, '?').join(',');
+      conditions.add(
+        "NOT EXISTS (SELECT 1 FROM chapter_meta cmx WHERE cmx.chapter=c.id AND lower(trim(coalesce(cmx.scanlator,''))) IN ($placeholders))",
+      );
+      args.addAll(excluded);
+    }
+    return (whereClause: conditions.join(' AND '), args: args);
+  }
+
   List<JsonMap> recent({
     bool history = false,
     bool offline = false,
     bool deduplicateBooks = false,
+    String query = '',
+    bool unfinishedOnly = false,
+    bool notInLibraryOnly = false,
+    bool unreadOnly = false,
+    bool bookmarkedOnly = false,
+    bool offlineOnly = false,
+    Iterable<String> excludedScanlators = const [],
+    int limit = 0,
+    int offset = 0,
   }) {
-    if (history && !offline && deduplicateBooks) {
-      return rows('''
-        SELECT c.*, b.title FROM chapters c JOIN books b ON c.book=b.id
-        WHERE c.visited>0 AND NOT EXISTS (
-          SELECT 1 FROM chapters c2
-          WHERE c2.book=c.book AND c2.visited>0
-            AND (c2.visited>c.visited OR (c2.visited=c.visited AND c2.id>c.id))
-        )
-        ORDER BY c.visited DESC, c.id DESC LIMIT 1000
-      ''');
+    final filter = _recentWhere(
+      history: history,
+      offline: offline,
+      deduplicateBooks: deduplicateBooks,
+      query: query,
+      unfinishedOnly: unfinishedOnly,
+      notInLibraryOnly: notInLibraryOnly,
+      unreadOnly: unreadOnly,
+      bookmarkedOnly: bookmarkedOnly,
+      offlineOnly: offlineOnly,
+      excludedScanlators: excludedScanlators,
+    );
+    final args = List<Object?>.from(filter.args);
+    final safeOffset = offset < 0 ? 0 : offset;
+    final pagination = StringBuffer();
+    if (limit > 0) {
+      pagination.write(' LIMIT ?');
+      args.add(limit);
+      if (safeOffset > 0) {
+        pagination.write(' OFFSET ?');
+        args.add(safeOffset);
+      }
+    } else if (safeOffset > 0) {
+      pagination.write(' LIMIT -1 OFFSET ?');
+      args.add(safeOffset);
     }
     return rows('''
-      SELECT c.*, b.title FROM chapters c JOIN books b ON c.book=b.id
-      WHERE ${offline ? 'c.offline IS NOT NULL' : history ? 'c.visited>0' : 'b.favorite=1 AND c.active=1'}
-      ORDER BY ${history ? 'c.visited' : 'c.added'} DESC,c.id DESC LIMIT 1000
-    ''');
+      SELECT c.*, b.title, b.favorite, b.source, b.url AS book_url, b.cover, coalesce(cm.scanlator,'') AS scanlator
+      FROM chapters c
+      JOIN books b ON c.book=b.id
+      LEFT JOIN chapter_meta cm ON cm.chapter=c.id
+      WHERE ${filter.whereClause}
+      ORDER BY ${history ? 'c.visited' : 'c.added'} DESC, c.id DESC$pagination
+    ''', args);
   }
 
-  void clearHistory({int? bookId, int? chapterId}) => _transaction(() {
-        if (chapterId != null) {
-          db.execute('UPDATE chapters SET visited=0 WHERE id=?', [chapterId]);
-        } else if (bookId != null) {
-          db.execute('UPDATE chapters SET visited=0 WHERE book=?', [bookId]);
-        } else {
-          db.execute('UPDATE chapters SET visited=0 WHERE visited>0');
-        }
-      });
+  int recentCount({
+    bool history = false,
+    bool offline = false,
+    bool deduplicateBooks = false,
+    String query = '',
+    bool unfinishedOnly = false,
+    bool notInLibraryOnly = false,
+    bool unreadOnly = false,
+    bool bookmarkedOnly = false,
+    bool offlineOnly = false,
+    Iterable<String> excludedScanlators = const [],
+  }) {
+    final filter = _recentWhere(
+      history: history,
+      offline: offline,
+      deduplicateBooks: deduplicateBooks,
+      query: query,
+      unfinishedOnly: unfinishedOnly,
+      notInLibraryOnly: notInLibraryOnly,
+      unreadOnly: unreadOnly,
+      bookmarkedOnly: bookmarkedOnly,
+      offlineOnly: offlineOnly,
+      excludedScanlators: excludedScanlators,
+    );
+    final row = rows('''
+      SELECT COUNT(*) AS cnt
+      FROM chapters c
+      JOIN books b ON c.book=b.id
+      WHERE ${filter.whereClause}
+    ''', filter.args).firstOrNull;
+    return (row?['cnt'] as int?) ?? 0;
+  }
 
-  void favorite(int id, bool value) => _transaction(() => db
-      .execute('UPDATE books SET favorite=? WHERE id=?', [value ? 1 : 0, id]));
+  void _purgeNativeHistorySync({Iterable<String>? targets}) {
+    String? dbPath;
+    try {
+      final dataPath = App.dataPath;
+      if (dataPath.isNotEmpty) {
+        dbPath = '$dataPath/history.db';
+      }
+    } catch (_) {
+      return;
+    }
+    if (dbPath == null) return;
+    final file = File(dbPath);
+    if (file.existsSync()) {
+      Database? historyDb;
+      try {
+        historyDb = openSqliteDatabase(dbPath);
+        if (targets == null) {
+          historyDb.execute("DELETE FROM history WHERE target LIKE 'native-%'");
+        } else {
+          for (final target in targets) {
+            historyDb.execute('DELETE FROM history WHERE target = ?', [target]);
+          }
+        }
+      } catch (_) {
+        // Ignore if history.db schema is absent or unavailable.
+      } finally {
+        try {
+          historyDb?.dispose();
+        } catch (_) {}
+      }
+    }
+    try {
+      final manager = HistoryManager.cache;
+      if (manager != null) {
+        unawaited(manager.updateCache().catchError((_) {}));
+      }
+    } catch (_) {}
+  }
+
+  void clearHistory({int? bookId, int? chapterId, Iterable<int>? bookIds}) {
+    final now = _now;
+    List<String>? targetsToPurge;
+    var purgeAllNative = false;
+    _transaction(() {
+      if (chapterId != null) {
+        final row = rows('SELECT book FROM chapters WHERE id=?', [chapterId])
+            .firstOrNull;
+        db.execute('UPDATE chapters SET visited=0 WHERE id=?', [chapterId]);
+        if (row != null && row['book'] is int) {
+          final bId = row['book'] as int;
+          final remaining = rows(
+            'SELECT 1 FROM chapters WHERE book=? AND visited>0 LIMIT 1',
+            [bId],
+          );
+          if (remaining.isEmpty) {
+            targetsToPurge = ['native-$bId'];
+          }
+        }
+      } else if (bookId != null || bookIds != null) {
+        final ids = <int>{
+          if (bookId != null) bookId,
+          ...?bookIds,
+        };
+        if (ids.isEmpty) return;
+        targetsToPurge = <String>[];
+        for (final id in ids) {
+          final bRow = rows(
+            'SELECT source, url FROM books WHERE id=?',
+            [id],
+          ).firstOrNull;
+          if (bRow != null) {
+            final source = bRow['source'] as String? ?? '';
+            final url = bRow['url'] as String? ?? '';
+            if (source.isNotEmpty && url.isNotEmpty) {
+              setOption('history.cleared.$source::$url', '$now');
+            }
+          }
+          db.execute('UPDATE chapters SET visited=0 WHERE book=?', [id]);
+          targetsToPurge!.add('native-$id');
+        }
+      } else {
+        setOption('history.clearedAt', '$now');
+        db.execute(
+            'UPDATE chapters SET visited=0 WHERE visited>0 AND book IN ($visibleBookIdsSql)');
+        purgeAllNative = true;
+      }
+    });
+    if (purgeAllNative) {
+      _purgeNativeHistorySync();
+    } else if (targetsToPurge != null && targetsToPurge!.isNotEmpty) {
+      _purgeNativeHistorySync(targets: targetsToPurge);
+    }
+  }
+
+  void clearBookHistories(Iterable<int> ids) {
+    final visible = ids.toSet().where((id) => !isBookHidden(id)).toList();
+    if (visible.isEmpty) return;
+    clearHistory(bookIds: visible);
+  }
+
+  void favorite(int id, bool value) => _transaction(() => db.execute(
+      'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
+      [value ? 1 : 0, value ? 0 : 1, id]));
   void batchFavorite(Iterable<int> bookIds, bool value) {
     final ids = bookIds.toSet().toList();
     if (ids.isEmpty) return;
     final fav = value ? 1 : 0;
+    final unfav = value ? 0 : 1;
     _transaction(() {
       for (final id in ids) {
-        db.execute('UPDATE books SET favorite=? WHERE id=?', [fav, id]);
+        db.execute('UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
+            [fav, unfav, id]);
       }
     });
   }
@@ -1189,14 +1710,13 @@ class Library extends ChangeNotifier {
     if (ids.isEmpty) return;
     _transaction(() {
       final now = _now;
+      final finished = read ? 1 : 0;
       for (final id in ids) {
-        if (read) {
-          db.execute(
-              'UPDATE chapters SET finished=1, visited=max(visited,?) WHERE id=?',
-              [now, id]);
-        } else {
-          db.execute('UPDATE chapters SET finished=0 WHERE id=?', [id]);
-        }
+        db.execute('UPDATE chapters SET finished=? WHERE id=?', [finished, id]);
+        db.execute(
+            '''INSERT INTO chapter_meta(chapter,status_updated) VALUES(?,?)
+               ON CONFLICT(chapter) DO UPDATE SET status_updated=excluded.status_updated''',
+            [id, now]);
       }
     });
   }
@@ -1211,6 +1731,72 @@ class Library extends ChangeNotifier {
         .map((c) => c['id'] as int);
     markChaptersRead(targetIds, read);
   }
+
+  bool _isChapterBusy(int chapterId) =>
+      (_activeChapterIds[chapterId] ?? 0) > 0 ||
+      (_activeChapterReads[chapterId] ?? 0) > 0;
+
+  bool _isAutoDeleteEligible(int chapterId) {
+    if (_disposed || !autoDeleteReadOffline) return false;
+    final ch = rows(
+      'SELECT offline, bookmark, finished FROM chapters WHERE id=?',
+      [chapterId],
+    ).firstOrNull;
+    if (ch == null) return false;
+    return ch['offline'] != null &&
+        ch['finished'] == 1 &&
+        (ch['bookmark'] != 1 || option('dl.deleteBookmarked') == '1');
+  }
+
+  void registerActiveChapter(int chapterId) {
+    _activeChapterIds[chapterId] = (_activeChapterIds[chapterId] ?? 0) + 1;
+  }
+
+  void unregisterActiveChapter(int chapterId) {
+    final next = (_activeChapterIds[chapterId] ?? 0) - 1;
+    if (next <= 0) {
+      _activeChapterIds.remove(chapterId);
+      _flushPendingAutoDelete(chapterId);
+    } else {
+      _activeChapterIds[chapterId] = next;
+    }
+  }
+
+  void beginChapterRead(int chapterId) {
+    _activeChapterReads[chapterId] = (_activeChapterReads[chapterId] ?? 0) + 1;
+  }
+
+  void endChapterRead(int chapterId) {
+    final next = (_activeChapterReads[chapterId] ?? 0) - 1;
+    if (next <= 0) {
+      _activeChapterReads.remove(chapterId);
+      _flushPendingAutoDelete(chapterId);
+    } else {
+      _activeChapterReads[chapterId] = next;
+    }
+  }
+
+  void scheduleAutoDeleteIfEligible(int chapterId) {
+    if (_disposed || !autoDeleteReadOffline) return;
+    if (_isChapterBusy(chapterId)) {
+      _pendingAutoDelete.add(chapterId);
+      return;
+    }
+    if (_isAutoDeleteEligible(chapterId)) {
+      unawaited(deleteOffline(chapterId));
+    }
+  }
+
+  void _flushPendingAutoDelete(int chapterId) {
+    if (_disposed) return;
+    if (!_pendingAutoDelete.contains(chapterId)) return;
+    if (_isChapterBusy(chapterId)) return;
+    _pendingAutoDelete.remove(chapterId);
+    if (_isAutoDeleteEligible(chapterId)) {
+      unawaited(deleteOffline(chapterId));
+    }
+  }
+
   void bookmark(int id, bool value) => _transaction(() {
         db.execute(
             'UPDATE chapters SET bookmark=? WHERE id=?', [value ? 1 : 0, id]);
@@ -1220,45 +1806,76 @@ class Library extends ChangeNotifier {
       });
   void progress(int chapter, int page, int total, {bool finished = false}) {
     if (total < 1 || page < 1 || page > total) return;
-    db.execute(
-        'UPDATE chapters SET page=?, total=?, visited=?, finished=max(finished,?) WHERE id=?',
-        [page, total, _now, finished ? 1 : 0, chapter]);
-    if (!_disposed && finished && autoDeleteReadOffline) {
-      final ch = rows('SELECT offline FROM chapters WHERE id=?', [chapter])
-          .firstOrNull;
-      if (ch != null && ch['offline'] != null) {
-        unawaited(deleteOffline(chapter));
+    final now = _now;
+    db.execute('BEGIN IMMEDIATE');
+    try {
+      db.execute(
+          'UPDATE chapters SET page=?, total=?, visited=?, finished=max(finished,?) WHERE id=?',
+          [page, total, now, finished ? 1 : 0, chapter]);
+      if (finished) {
+        db.execute(
+            '''INSERT INTO chapter_meta(chapter,status_updated) VALUES(?,?)
+               ON CONFLICT(chapter) DO UPDATE SET status_updated=excluded.status_updated''',
+            [chapter, now]);
       }
+      db.execute('COMMIT');
+    } catch (_) {
+      try {
+        db.execute('ROLLBACK');
+      } catch (_) {}
+      rethrow;
+    }
+    if (!_disposed && finished) {
+      scheduleAutoDeleteIfEligible(chapter);
     }
   }
 
   String? get _runtime =>
       rows('SELECT jar FROM plugins WHERE runtime=1').firstOrNull?['jar'];
   Future<void> install(File file, {JsonMap? entry}) =>
+      _install(file, entry: entry);
+
+  Future<void> _install(File file, {JsonMap? entry, bool automatic = false}) =>
       _pluginLock.synchronized(() async {
         final old = entry == null ? null : package(entry);
         if (old != null && (old['code'] as int) >= (entry!['code'] as int)) {
           throw StateError('已安装相同或更新版本');
         }
         final previous = old?['jar'];
-        final digest = (await sha256.bind(file.openRead()).first).toString();
         final dir = Directory(p.join(home.path, 'extensions'))
           ..createSync(recursive: true);
-        final jar = p.join(dir.path, '$digest.jar');
-        if (rows('SELECT 1 FROM plugins WHERE jar=?', [jar]).isNotEmpty) {
-          throw StateError('已安装该插件');
-        }
-        PluginSignature? sig;
-        if (entry != null) {
-          sig = PluginSignature.fromJson(await host.signature(file.path));
-        }
         final temp = await dir.createTemp('check-');
         final target = p.join(temp.path, 'plugin.jar');
         try {
           final apk = p.extension(file.path).toLowerCase() == '.apk'
               ? p.join(temp.path, 'plugin.apk')
               : null;
-          await file.copy(apk ?? target);
+          final staged = await file.copy(apk ?? target);
+          final digest = (await sha256.bind(staged.openRead()).first).toString();
+          if (entry?['sha256'] != null &&
+              entry!['sha256'].toString().trim().toLowerCase() != digest) {
+            throw const FormatException('插件校验失败');
+          }
+          final jar = p.join(dir.path, '$digest.jar');
+          if (rows('SELECT 1 FROM plugins WHERE jar=?', [jar]).isNotEmpty) {
+            throw StateError('已安装该插件');
+          }
+          final sig = entry == null ? null : await inspectSignature(staged);
+          void checkAuthorization() {
+            if (!automatic) return;
+            final repo = entry!['repo'] as String;
+            if (old == null || !repos.any((r) =>
+                r['url'] == repo && r['automatic'] == 1)) {
+              throw StateError('自动更新已停用或插件已卸载');
+            }
+            final check = checkAutoUpdateSignature(
+              candidate: sig!,
+              repoPinnedSigners: repoPinnedSigners(repo),
+              installedPinnedSigners: packagePinnedSigners(repo, entry['pkg']),
+            );
+            if (!check.allowed) throw StateError(check.reason);
+          }
+          checkAuthorization();
           final runtime = _runtime == previous ? null : _runtime;
           final result = await host.inspect(target,
               apk: apk, runtime: runtime, entry: entry);
@@ -1275,29 +1892,50 @@ class Library extends ChangeNotifier {
             throw StateError('更新将移除已有图源，已保留旧版本');
           }
           await File(target).rename(jar);
-          _transaction(() {
-            if (previous != null) {
-              db.execute('DELETE FROM plugins WHERE jar=?', [previous]);
-            }
-            db.execute('INSERT INTO plugins VALUES(?,?,?)',
-                [jar, p.basename(file.path), result.isEmpty ? 1 : 0]);
-            if (entry != null) {
-              db.execute('INSERT INTO packages VALUES(?,?,?,?)',
-                  [entry['repo'], entry['pkg'], entry['code'], jar]);
-              if (sig != null && sig.verified && sig.signers.isNotEmpty) {
-                setOption(
-                  'pkg.signers.${entry['repo']}::${entry['pkg']}',
-                  jsonEncode(sig.signers),
-                );
+          try {
+            _transaction(() {
+              checkAuthorization();
+              if (previous != null) {
+                db.execute('DELETE FROM plugins WHERE jar=?', [previous]);
               }
+              db.execute('INSERT INTO plugins VALUES(?,?,?)',
+                  [jar, p.basename(file.path), result.isEmpty ? 1 : 0]);
+              if (entry != null) {
+                db.execute('INSERT INTO packages VALUES(?,?,?,?)',
+                    [entry['repo'], entry['pkg'], entry['code'], jar]);
+                if (sig != null && sig.verified && sig.signers.isNotEmpty) {
+                  setOption(
+                    'pkg.signers.${entry['repo']}::${entry['pkg']}',
+                    jsonEncode(sig.signers),
+                  );
+                }
+              }
+              for (final s in result) {
+                db.execute('INSERT INTO sources VALUES(?,?,?,?)',
+                    [s['id'], s['name'], s['lang'], jar]);
+              }
+            });
+          } catch (_) {
+            try {
+              final moved = File(jar);
+              if (moved.existsSync()) await moved.delete();
+            } on FileSystemException {
+              // Best-effort rollback cleanup.
             }
-            for (final s in result) {
-              db.execute('INSERT INTO sources VALUES(?,?,?,?)',
-                  [s['id'], s['name'], s['lang'], jar]);
+            rethrow;
+          }
+          if (previous != null && previous != jar) {
+            try {
+              final oldFile = File(previous);
+              if (oldFile.existsSync()) await oldFile.delete();
+            } on FileSystemException {
+              // Old JAR may still be locked or already removed.
             }
-          });
+          }
         } finally {
-          await temp.delete(recursive: true);
+          try {
+            await temp.delete(recursive: true);
+          } catch (_) {}
         }
       });
 
@@ -1305,14 +1943,47 @@ class Library extends ChangeNotifier {
         if (!plugins.any((e) => e['jar'] == jar) || !_stopping.add(jar)) return;
         try {
           await host.close();
-          _transaction(
-              () => db.execute('DELETE FROM plugins WHERE jar=?', [jar]));
+          final sourceIds = rows('SELECT id FROM sources WHERE jar=?', [jar])
+              .map((r) => (r['id'] as String?) ?? '')
+              .where((id) => id.isNotEmpty)
+              .toSet();
+          _transaction(() {
+            db.execute('DELETE FROM plugins WHERE jar=?', [jar]);
+            if (sourceIds.isNotEmpty) {
+              for (final id in sourceIds) {
+                db.execute(
+                    'DELETE FROM options WHERE key=?', ['secret.session.$id']);
+              }
+              for (final key in const ['sources.hidden', 'sources.pinned']) {
+                final raw = option(key);
+                if (raw.isEmpty) continue;
+                try {
+                  final decoded = jsonDecode(raw);
+                  if (decoded is! List) continue;
+                  final current = decoded.whereType<String>().toList();
+                  final filtered = current
+                      .where((id) => !sourceIds.contains(id))
+                      .toList();
+                  if (filtered.length != current.length) {
+                    filtered.sort();
+                    setOption(key, filtered.isEmpty ? '' : jsonEncode(filtered));
+                  }
+                } catch (_) {}
+              }
+            }
+          });
+          try {
+            final jarFile = File(jar);
+            if (jarFile.existsSync()) await jarFile.delete();
+          } on FileSystemException {
+            // JAR may still be locked or already removed.
+          }
         } finally {
           _stopping.remove(jar);
         }
       });
 
-  Future<dynamic> _call(String source, JsonMap message) =>
+  Future<dynamic> _call(String source, JsonMap message, {Duration? timeout}) =>
       _pluginLock.synchronized(() async {
         final row =
             rows('SELECT jar FROM sources WHERE id=?', [source]).firstOrNull;
@@ -1321,9 +1992,10 @@ class Library extends ChangeNotifier {
         if (_stopping.contains(row['jar']) || _stopping.contains(runtime)) {
           throw StateError('插件正在停用');
         }
-        return host.request(row['jar'], source, message,
+        return host.requestWithTimeout(row['jar'], source, message,
             profileId: option('profile.$source', '0'),
             runtime: runtime,
+            timeout: timeout,
             session: message['op'] == 'site'
                 ? null
                 : () {
@@ -1429,62 +2101,146 @@ class Library extends ChangeNotifier {
           });
         }
         await host.close();
+        final webviewRoot = Directory(p.join(home.path, 'webview'));
+        if (webviewRoot.existsSync()) {
+          try {
+            for (final entity in webviewRoot.listSync(followLinks: false)) {
+              if (entity is Directory) {
+                try {
+                  await entity.delete(recursive: true);
+                } catch (_) {
+                  // Ignore locked WebView2 profile files on Windows.
+                }
+              }
+            }
+          } catch (_) {}
+        }
         return cleared;
       });
 
   Future<JsonMap> search(String source, String text, int page,
-          {JsonMap? filters, bool latest = false}) async =>
-      await _call(source, {
-        'op': 'search',
-        'query': text,
-        'page': page,
-        'latest': latest,
-        if (filters != null) 'filters': filters
-      }) as JsonMap;
+          {JsonMap? filters, bool latest = false, Duration? timeout}) async =>
+      await _call(
+        source,
+        {
+          'op': 'search',
+          'query': text,
+          'page': page,
+          'latest': latest,
+          if (filters != null) 'filters': filters
+        },
+        timeout: timeout,
+      ) as JsonMap;
 
-  Future<List<({JsonMap source, List<JsonMap> items, String? error})>>
-      globalSearch(
-    String query, {
+  List<JsonMap> _resolveGlobalSearchTargets({
     List<String>? sourceIds,
-  }) async {
-    final trimmed = query.trim();
-    if (trimmed.isEmpty) return const [];
+    bool includeHidden = false,
+  }) {
     if (sourceIds != null && sourceIds.isEmpty) return const [];
+    final hidden = includeHidden ? const <String>{} : hiddenSources;
     final requested = sourceIds ?? searchSourceIds;
-    final List<JsonMap> targets;
     if (requested.isNotEmpty) {
       final byId = <String, JsonMap>{
         for (final s in sources)
           if (s['id'] is String) s['id'] as String: s,
       };
       final seen = <String>{};
-      targets = <JsonMap>[
+      return <JsonMap>[
         for (final id in requested)
-          if (seen.add(id) && byId.containsKey(id)) byId[id]!,
+          if (seen.add(id) && !hidden.contains(id) && byId.containsKey(id))
+            byId[id]!,
       ];
-    } else {
-      final hidden = hiddenSources;
-      targets = sources
-          .where((s) => !hidden.contains(s['id'] as String? ?? ''))
-          .toList();
     }
-    final results = <({JsonMap source, List<JsonMap> items, String? error})>[];
-    for (final source in targets) {
+    return sources
+        .where((s) => !hidden.contains(s['id'] as String? ?? ''))
+        .toList();
+  }
+
+  Stream<({JsonMap source, List<JsonMap> items, String? error, int index})>
+      globalSearchStream(
+    String query, {
+    List<String>? sourceIds,
+    bool includeHidden = false,
+    Duration perSourceTimeout = const Duration(seconds: 20),
+    bool Function()? isCancelled,
+  }) async* {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    if (isCancelled?.call() == true) return;
+    final targets = _resolveGlobalSearchTargets(
+      sourceIds: sourceIds,
+      includeHidden: includeHidden,
+    );
+    for (var i = 0; i < targets.length; i++) {
+      if (_disposed || isCancelled?.call() == true) return;
+      final source = targets[i];
       final sourceId = source['id'] as String;
+      var inFlight = true;
       try {
-        final res = await search(sourceId, trimmed, 1);
+        final future = search(
+          sourceId,
+          trimmed,
+          1,
+          timeout: perSourceTimeout > Duration.zero ? perSourceTimeout : null,
+        );
+        final res = perSourceTimeout > Duration.zero
+            ? await future.timeout(perSourceTimeout)
+            : await future;
+        inFlight = false;
+        if (_disposed || isCancelled?.call() == true) return;
         final rawItems = res['items'];
         final items = rawItems is List
             ? rawItems.whereType<JsonMap>().toList()
             : const <JsonMap>[];
-        results.add((source: source, items: items, error: null));
+        yield (source: source, items: items, error: null, index: i);
+      } on TimeoutException catch (e) {
+        inFlight = false;
+        host.abortInFlight();
+        unawaited(host.close().catchError((_) {}));
+        if (_disposed || isCancelled?.call() == true) return;
+        yield (
+          source: source,
+          items: const <JsonMap>[],
+          error: e.toString(),
+          index: i,
+        );
       } catch (e) {
-        results.add(
-            (source: source, items: const <JsonMap>[], error: e.toString()));
+        inFlight = false;
+        if (_disposed || isCancelled?.call() == true) return;
+        yield (
+          source: source,
+          items: const <JsonMap>[],
+          error: e.toString(),
+          index: i,
+        );
+      } finally {
+        if (inFlight) {
+          host.abortInFlight();
+          unawaited(host.close().catchError((_) {}));
+        }
       }
+    }
+  }
+
+  Future<List<({JsonMap source, List<JsonMap> items, String? error})>>
+      globalSearch(
+    String query, {
+    List<String>? sourceIds,
+    bool includeHidden = false,
+  }) async {
+    final results = <({JsonMap source, List<JsonMap> items, String? error})>[];
+    await for (final entry in globalSearchStream(
+      query,
+      sourceIds: sourceIds,
+      includeHidden: includeHidden,
+      perSourceTimeout: Duration.zero,
+    )) {
+      results.add(
+          (source: entry.source, items: entry.items, error: entry.error));
     }
     return results;
   }
+
   Future<({int added, int skipped})> importBackup(String path) async {
     final data = await host.readBackup(path);
     final total = data['total'];
@@ -1575,7 +2331,7 @@ class Library extends ChangeNotifier {
       final fav = favorite ? 1 : 0;
       db.execute(
           '''INSERT INTO books(source,url,title,cover,favorite) VALUES(?,?,?,?,?)
-        ON CONFLICT(source,url) DO UPDATE SET title=excluded.title,cover=excluded.cover,favorite=${favorite ? '1' : 'books.favorite'}''',
+        ON CONFLICT(source,url) DO UPDATE SET title=excluded.title,cover=excluded.cover,favorite=${favorite ? '1' : 'books.favorite'},unfavorited=${favorite ? '0' : 'books.unfavorited'}''',
           [source, url, info['title'], info['cover'] ?? '', fav]);
       final int id =
           rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
@@ -1636,6 +2392,13 @@ class Library extends ChangeNotifier {
       if (resolved == null || count == null) {
         throw StateError('离线章节文件缺失或损坏，请重新下载');
       }
+      final cbz = p.join(resolved, 'chapter.cbz');
+      if (File(cbz).existsSync()) {
+        return [
+          for (final entry in await _pagesAsync(cbz))
+            {'offline': cbz, 'entry': entry['url']}
+        ];
+      }
       return List.generate(
           count, (i) => {'offline': p.join(resolved, '$i.img')});
     }
@@ -1653,11 +2416,20 @@ class Library extends ChangeNotifier {
       JsonMap book, JsonMap ch, JsonMap page, int index,
       {bool useCache = true}) async {
     if (page['offline'] != null) {
-      final file = File(page['offline']);
-      if (!file.existsSync()) {
-        throw StateError('离线页面文件缺失：${p.basename(file.path)}');
+      final chapterId = ch['id'] is int ? ch['id'] as int : null;
+      if (chapterId != null) beginChapterRead(chapterId);
+      try {
+        if (page['entry'] != null) {
+          return await _readAsync(page['offline'], page['entry']);
+        }
+        final file = File(page['offline']);
+        if (!file.existsSync()) {
+          throw StateError('离线页面文件缺失：${p.basename(file.path)}');
+        }
+        return await file.readAsBytes();
+      } finally {
+        if (chapterId != null) endChapterRead(chapterId);
       }
-      return file.readAsBytes();
     }
     final String path = ch['url'] as String? ?? '';
     final String name = page['url'] as String? ?? '';
@@ -1696,12 +2468,22 @@ class Library extends ChangeNotifier {
   Future<({Uint8List bytes, String filePath})> imageWithPath(
       JsonMap book, JsonMap ch, JsonMap page, int index) async {
     if (page['offline'] != null) {
-      final String offlinePath = page['offline'] as String;
-      final file = File(offlinePath);
-      if (!file.existsSync()) {
-        throw StateError('离线页面文件缺失：${p.basename(file.path)}');
+      final chapterId = ch['id'] is int ? ch['id'] as int : null;
+      if (chapterId != null) beginChapterRead(chapterId);
+      try {
+        if (page['entry'] != null) {
+          return await imageWithPath(const {'source': 'local'},
+              {'url': page['offline']}, {'url': page['entry']}, index);
+        }
+        final String offlinePath = page['offline'] as String;
+        final file = File(offlinePath);
+        if (!file.existsSync()) {
+          throw StateError('离线页面文件缺失：${p.basename(file.path)}');
+        }
+        return (bytes: await file.readAsBytes(), filePath: offlinePath);
+      } finally {
+        if (chapterId != null) endChapterRead(chapterId);
       }
-      return (bytes: await file.readAsBytes(), filePath: offlinePath);
     }
     final String path = ch['url'] as String? ?? '';
     final String name = page['url'] as String? ?? '';
@@ -1755,6 +2537,35 @@ class Library extends ChangeNotifier {
     return (bytes: bytes, filePath: written ?? '');
   }
 
+  Future<int> _sweepStaleWorkerHttpCaches() async {
+    var deleted = 0;
+    final root = Directory(p.join(home.path, 'http-cache'));
+    if (!root.existsSync()) return 0;
+    try {
+      for (final entity in root.listSync(followLinks: false)) {
+        if (entity is! Directory ||
+            !p.basename(entity.path).startsWith('worker-')) {
+          continue;
+        }
+        try {
+          for (final child
+              in entity.listSync(recursive: true, followLinks: false)) {
+            if (child is File) {
+              try {
+                await child.delete();
+                deleted++;
+              } catch (_) {}
+            }
+          }
+          await entity.delete(recursive: true);
+        } catch (_) {
+          // Active worker may hold files open on Windows; skip locked dirs.
+        }
+      }
+    } catch (_) {}
+    return deleted;
+  }
+
   Future<int> clearImageCache() async {
     var deleted = 0;
     for (final dirPath in [_imageCacheDir, _coverCacheDir]) {
@@ -1773,7 +2584,11 @@ class Library extends ChangeNotifier {
         await dir.delete(recursive: true);
       } catch (_) {}
     }
+    deleted += await _sweepStaleWorkerHttpCaches();
     _coverCache.clear();
+    try {
+      PaintingBinding.instance.imageCache.clear();
+    } catch (_) {}
     _changed();
     return deleted;
   }
@@ -1800,11 +2615,7 @@ class Library extends ChangeNotifier {
       db.execute('UPDATE chapters SET offline=NULL WHERE id=?', [chapterId]);
     });
     for (final dirPath in dirsToDelete) {
-      if (!_isManagedOfflineDir(dirPath)) continue;
-      final dir = Directory(dirPath);
-      try {
-        await dir.delete(recursive: true);
-      } catch (_) {}
+      await _removeDetachedDownload(dirPath);
     }
   }
 
@@ -1841,11 +2652,7 @@ class Library extends ChangeNotifier {
       });
     }
     for (final dirPath in dirsToDelete) {
-      if (!_isManagedOfflineDir(dirPath)) continue;
-      final dir = Directory(dirPath);
-      try {
-        await dir.delete(recursive: true);
-      } catch (_) {}
+      await _removeDetachedDownload(dirPath);
     }
   }
 
@@ -1863,63 +2670,135 @@ class Library extends ChangeNotifier {
     downloads[id] = 0;
     if (!_disposed) notifyListeners();
     Directory? stage;
+    ZipFileEncoder? writer;
+    final asCbz = downloadAsCbz;
+    final withMetadata = embedComicInfo;
     try {
-      final list = await pages(book, ch);
+      // Broken offline data must never be the input to its own repair.
+      final list = await pages(book, {...ch, 'offline': null});
       if (_disposed || _cancelledDownloads.contains(id)) {
         throw const _DownloadCancelled();
       }
-      final dir = _offlineRootDir();
+      final dir = _chapterParent(book, ch);
       stage = await dir.createTemp('chapter-$id-');
-      for (final (i, page) in list.indexed) {
-        if (_disposed || _cancelledDownloads.contains(id)) {
-          throw const _DownloadCancelled();
-        }
-        final data = await image(book, ch, page, i, useCache: false);
-        if (_disposed || _cancelledDownloads.contains(id)) {
-          throw const _DownloadCancelled();
-        }
-        try {
-          final codec = isAvifBytes(data)
-              ? await decodeAvifToCodec(data)
-              : await ui.instantiateImageCodec(data,
-                  targetWidth: 1, targetHeight: 1);
+      final effectiveThreads = conservativeRequests ? 1 : downloadImageThreads;
+      final workerCount =
+          list.length < effectiveThreads ? list.length : effectiveThreads;
+      var nextIndex = 0;
+      var completed = 0;
+      Object? firstError;
+      StackTrace? firstStack;
+      final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
+
+      Future<void> runWorker() async {
+        while (true) {
+          if (firstError != null) return;
+          if (_disposed || _cancelledDownloads.contains(id)) {
+            firstError ??= const _DownloadCancelled();
+            return;
+          }
+          final i = nextIndex++;
+          if (i >= list.length) return;
+          final page = list[i];
           try {
-            (await codec.getNextFrame()).image.dispose();
-          } finally {
-            codec.dispose();
-          }
-        } catch (_) {
-          final badCache = File(p.join(
-              _imageCacheDir, '${_onlineImageKey(book, ch, page, i)}.img'));
-          if (badCache.existsSync()) {
+            final data = await image(book, ch, page, i, useCache: false);
+            if (firstError != null) return;
+            if (_disposed || _cancelledDownloads.contains(id)) {
+              firstError ??= const _DownloadCancelled();
+              return;
+            }
             try {
-              await badCache.delete();
-            } catch (_) {}
+              final codec = isAvifBytes(data)
+                  ? await decodeAvifToCodec(data)
+                  : await ui.instantiateImageCodec(data,
+                      targetWidth: 1, targetHeight: 1);
+              try {
+                (await codec.getNextFrame()).image.dispose();
+              } finally {
+                codec.dispose();
+              }
+            } catch (_) {
+              final badCache = File(p.join(
+                  _imageCacheDir, '${_onlineImageKey(book, ch, page, i)}.img'));
+              if (badCache.existsSync()) {
+                try {
+                  await badCache.delete();
+                } catch (_) {}
+              }
+              throw FormatException('第 ${i + 1} 页无法解码，下载未保存');
+            }
+            if (firstError != null) return;
+            if (_disposed || _cancelledDownloads.contains(id)) {
+              firstError ??= const _DownloadCancelled();
+              return;
+            }
+            if (cbzExts != null) {
+              final ext = _sniffImageExtension(data);
+              if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
+              cbzExts[i] = ext;
+            }
+            await File(p.join(stage!.path, '$i.img'))
+                .writeAsBytes(data, flush: true);
+            completed++;
+            final nextProgress = completed / list.length;
+            downloads[id] = nextProgress;
+            for (final t in _downloadQueue) {
+              if (t.chapterId == id && t.status == 'downloading') {
+                t.progress = nextProgress;
+              }
+            }
+            if (!_disposed) notifyListeners();
+          } catch (e, st) {
+            firstError ??= e;
+            firstStack ??= st;
+            return;
           }
-          throw FormatException('第 ${i + 1} 页无法解码，下载未保存');
         }
-        await File(p.join(stage.path, '$i.img'))
-            .writeAsBytes(data, flush: true);
-        final nextProgress = (i + 1) / list.length;
-        downloads[id] = nextProgress;
-        for (final t in _downloadQueue) {
-          if (t.chapterId == id && t.status == 'downloading') {
-            t.progress = nextProgress;
-          }
-        }
-        if (!_disposed) notifyListeners();
+      }
+
+      await Future.wait(List.generate(workerCount, (_) => runWorker()));
+      if (firstError != null) {
+        if (firstError is _DownloadCancelled) throw firstError!;
+        Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
       }
       if (_disposed || _cancelledDownloads.contains(id)) {
         throw const _DownloadCancelled();
       }
-      if (embedComicInfo) {
-        final xml = buildComicInfoXml(book, ch, list.length);
-        await File(p.join(stage.path, 'ComicInfo.xml'))
-            .writeAsString(xml, flush: true);
+      final xml =
+          withMetadata ? buildComicInfoXml(book, ch, list.length) : null;
+      if (asCbz) {
+        writer = ZipFileEncoder()..create(p.join(stage.path, 'chapter.cbz'));
+        for (var i = 0; i < list.length; i++) {
+          if (_disposed || _cancelledDownloads.contains(id)) {
+            throw const _DownloadCancelled();
+          }
+          final imgFile = File(p.join(stage.path, '$i.img'));
+          final data = await imgFile.readAsBytes();
+          final name = '${(i + 1).toString().padLeft(4, '0')}${cbzExts![i]!}';
+          writer.addArchiveFile(
+              ArchiveFile(name, data.length, data)..compress = false);
+          await imgFile.delete();
+        }
+        if (xml != null) {
+          final data = utf8.encode(xml);
+          writer
+              .addArchiveFile(ArchiveFile('ComicInfo.xml', data.length, data));
+        }
+        final archive = writer;
+        writer = null;
+        await archive.close();
+        if (_readValidOfflineCount(stage.path) != list.length) {
+          throw const FormatException('CBZ 页数校验失败');
+        }
+      } else {
+        if (xml != null) {
+          await File(p.join(stage.path, 'ComicInfo.xml'))
+              .writeAsString(xml, flush: true);
+        }
+        final indexTmp = await File(p.join(stage.path, 'index.json.tmp'))
+            .writeAsString(jsonEncode(list.length), flush: true);
+        await indexTmp.rename(p.join(stage.path, 'index.json'));
       }
-      final indexTmp = await File(p.join(stage.path, 'index.json.tmp'))
-          .writeAsString(jsonEncode(list.length), flush: true);
-      await indexTmp.rename(p.join(stage.path, 'index.json'));
       if (_disposed || _cancelledDownloads.contains(id)) {
         throw const _DownloadCancelled();
       }
@@ -1929,10 +2808,15 @@ class Library extends ChangeNotifier {
       ).firstOrNull?['offline'] as String?;
       db.execute('UPDATE chapters SET offline=? WHERE id=?', [stage.path, id]);
       stage = null;
-      if (previousOffline != null && _isManagedOfflineDir(previousOffline)) {
+      if (notifyEnabled && !isBookHidden(book['id'])) {
         try {
-          await Directory(previousOffline).delete(recursive: true);
-        } catch (_) {}
+          onDownloaded?.call(book['title'] ?? '', ch['name'] ?? '');
+        } catch (_) {
+          // A notification failure must not invalidate a committed download.
+        }
+      }
+      if (previousOffline != null) {
+        await _removeDetachedDownload(previousOffline);
       }
     } on _DownloadCancelled {
       rethrow;
@@ -1945,6 +2829,11 @@ class Library extends ChangeNotifier {
       downloads.remove(id);
       _cancelledDownloads.remove(id);
       if (!_disposed) notifyListeners();
+      if (writer != null) {
+        try {
+          await writer.close();
+        } catch (_) {}
+      }
       if (stage != null) {
         try {
           await stage.delete(recursive: true);

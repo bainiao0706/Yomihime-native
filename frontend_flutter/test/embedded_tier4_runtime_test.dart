@@ -230,7 +230,6 @@ void main() {
         ]),
         Uint8List.fromList([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]),
         Uint8List.fromList([0x42, 0x4D, 0x00, 0x00, 0x00, 0x00]),
-        Uint8List.fromList([0x01, 0x02, 0x03, 0x04]),
       ];
       for (var i = 0; i < pages.length; i++) {
         File(p.join(offlineDir.path, '$i.img')).writeAsBytesSync(pages[i]);
@@ -254,7 +253,6 @@ void main() {
         '0004.webp',
         '0005.gif',
         '0006.bmp',
-        '0007.img',
         'ComicInfo.xml',
       ]);
       for (var i = 0; i < pages.length; i++) {
@@ -263,6 +261,23 @@ void main() {
       final comicInfo = utf8.decode(archive.files.last.content as List<int>);
       expect(comicInfo, contains('<ComicInfo'));
       expect(comicInfo, contains('<PageCount>${pages.length}</PageCount>'));
+    });
+
+    test('throws FormatException when an offline image format is unrecognized',
+        () async {
+      final offlineDir = Directory(p.join(root.path, 'offline', 'chapter-bad'))
+        ..createSync(recursive: true);
+      File(p.join(offlineDir.path, '0.img'))
+          .writeAsBytesSync(Uint8List.fromList([0x01, 0x02, 0x03, 0x04]));
+      File(p.join(offlineDir.path, 'index.json')).writeAsStringSync('1');
+
+      await expectLater(
+        lib.exportChapterCbz(
+          {'title': 'BadBook'},
+          {'name': 'Ch 1', 'offline': offlineDir.path},
+        ),
+        throwsFormatException,
+      );
     });
 
     test('throws StateError when offline chapter is missing or incomplete',

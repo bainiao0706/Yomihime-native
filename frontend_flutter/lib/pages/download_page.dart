@@ -2,8 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
@@ -158,11 +157,11 @@ extension ReadComic on DownloadedItem {
 }
 
 class DownloadPageLogic extends StateController {
-  _CustomTextEditingController? searchController;
+  DownloadSearchController? searchController;
 
   // 初始化搜索控制器
   void initSearchController() {
-    searchController = _CustomTextEditingController();
+    searchController = DownloadSearchController();
   }
 
   // 释放资源
@@ -429,7 +428,7 @@ String getDownloadTypeName(DownloadType type) {
 }
 
 // 自定义文本编辑控制器，用于检测IME输入状态
-class _CustomTextEditingController extends TextEditingController {
+class DownloadSearchController extends TextEditingController {
   bool isComposing = false;
 
   @override
@@ -466,7 +465,7 @@ class DownloadPage extends StatefulWidget {
   const DownloadPage({Key? key}) : super(key: key);
 
   @override
-  _DownloadPageState createState() => _DownloadPageState();
+  State<DownloadPage> createState() => _DownloadPageState();
 }
 
 class _DownloadPageState extends State<DownloadPage> {
@@ -1486,7 +1485,7 @@ class _DownloadPageState extends State<DownloadPage> {
     final icon = logic.selecting
         ? Icons.delete_forever_outlined
         : Icons.checklist_outlined;
-    final onPressed = () {
+    void onPressed() {
       if (!logic.selecting) {
         logic.selecting = true;
         logic.update();
@@ -1510,7 +1509,7 @@ class _DownloadPageState extends State<DownloadPage> {
           },
         );
       }
-    };
+    }
     if (enableLiquidGlassUi) {
       return GlassIconActionButton(
         icon: icon,
@@ -1542,9 +1541,7 @@ class _DownloadPageState extends State<DownloadPage> {
         );
       }
 
-      if (logic.searchFocusNode == null) {
-        logic.searchFocusNode = FocusNode();
-      }
+      logic.searchFocusNode ??= FocusNode();
       // 只在初始进入搜索模式时请求焦点
       if (logic.searchInit) {
         logic.searchFocusNode?.requestFocus();
@@ -1601,10 +1598,8 @@ class _DownloadPageState extends State<DownloadPage> {
             if (logic.searchMode) {
               logic._debounceUpdateKeyword(s);
             } else if (logic.tagSearchMode) {
-              print('标签搜索模式下更新关键词: $s');
               logic._debounceUpdateTagKeyword(s);
             } else {
-              print('分类搜索模式下更新关键词: $s');
               logic._debounceUpdateCategoryKeyword(s);
             }
           }
@@ -1614,11 +1609,9 @@ class _DownloadPageState extends State<DownloadPage> {
             logic.keyword = s;
             logic.find();
           } else if (logic.tagSearchMode) {
-            print('标签搜索模式下提交搜索: $s');
             logic.tagKeyword = s;
             logic.searchByTag();
           } else {
-            print('分类搜索模式下提交搜索: $s');
             logic.categoryKeyword = s;
             logic.searchByCategory();
           }
@@ -1717,7 +1710,6 @@ class _DownloadPageState extends State<DownloadPage> {
             tooltip: "排序".tl,
             icon: Icons.sort,
             onTap: () async {
-              bool changed = false;
               var sortType =
                   DownloadSortType.values[int.parse(appdata.settings[26][0])];
               await showDialog(
@@ -1770,7 +1762,6 @@ class _DownloadPageState extends State<DownloadPage> {
                                       appdata.settings[26].setValueAt("0", 1);
                                 }
                                 appdata.updateSettings();
-                                changed = true;
                               },
                             ),
                           ),
@@ -1782,7 +1773,6 @@ class _DownloadPageState extends State<DownloadPage> {
                             appdata.settings[26] = appdata.settings[26]
                                 .setValueAt(sortType.index.toString(), 0);
                             appdata.updateSettings();
-                            changed = true;
                             Navigator.pop(context);
                             logic.refresh();
                           },
@@ -2263,6 +2253,7 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView>
   /// 当网络获取的章节与已存储的不同时，会更新已存储的章节列表，
   /// 这样在无网时也能看到最新的章节列表。
   Future<void> _fetchLatestEps() async {
+    if (!mounted || _loadingEps) return;
     setState(() => _loadingEps = true);
     try {
       if (comic is! DownloadedComic &&
@@ -2831,7 +2822,7 @@ class DownloadedComicTile extends ComicTile {
       children: [
         Text("大小:${size}MB", style: const TextStyle(fontSize: 12.0)),
         if (timeStr.isNotEmpty) ...[
-          Text("下载时间:${timeStr}", style: const TextStyle(fontSize: 12.0)),
+          Text("下载时间:$timeStr", style: const TextStyle(fontSize: 12.0)),
         ],
       ],
     );

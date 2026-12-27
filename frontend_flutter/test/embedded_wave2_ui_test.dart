@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -226,6 +227,61 @@ void main() {
     await tester.pump();
   }
 
+  testWidgets('history context menu changes the selected chapter only', (tester) async {
+    await setViewport(tester, const Size(1280, 800));
+    seedSampleLibrary();
+    await tester.pumpWidget(wrapBookshelf(2));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Beta History Only'), buttons: kSecondaryMouseButton,
+        kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加书签'));
+    await tester.pumpAndSettle();
+    expect(lib.recent(history:true).singleWhere(
+        (c) => c['title'] == 'Beta History Only')['bookmark'], 1);
+    expect(lib.recent(history:true).singleWhere(
+        (c) => c['title'] == 'Alpha Manga')['bookmark'], 0);
+  });
+
+  testWidgets('global shortcuts honor tab order, lock and source lookup',
+      (tester) async {
+    await setViewport(tester, const Size(1280, 800));
+    final prefs = SuwayomiService.instance;
+    final order = prefs.navTabOrder;
+    final wasLocked = prefs.appLockEnabled;
+    final unlocked = prefs.appUnlocked;
+    addTearDown(() {
+      prefs.navTabOrder = order;
+      prefs.appLockEnabled = wasLocked;
+      prefs.appUnlocked = unlocked;
+    });
+    prefs.navTabOrder = [0, 3, 2, 4, 1];
+    prefs.appLockEnabled = false;
+    registerOnlineSource('src1', '测试图源');
+    final picked = <int>[];
+    await tester.pumpWidget(wrapBookshelf(0, onSelectTab: picked.add));
+    await tester.pumpAndSettle();
+    Future<void> shortcut(LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+    }
+    await shortcut(LogicalKeyboardKey.tab);
+    expect(picked, [3]);
+    prefs.appLockEnabled = true;
+    prefs.appUnlocked = false;
+    await shortcut(LogicalKeyboardKey.tab);
+    expect(picked, [3]);
+    prefs.appUnlocked = true;
+    await shortcut(LogicalKeyboardKey.keyK);
+    expect(find.byType(Dialog), findsOneWidget);
+    await tester.enterText(find.descendant(of: find.byType(Dialog),
+        matching: find.byType(TextField)), '测试图源');
+    await tester.pumpAndSettle();
+    expect(find.text('图源'), findsOneWidget);
+  });
+
   for (final size in const [Size(800, 600), Size(1280, 800)]) {
     testWidgets('Tab 0/1/2 render without RenderFlex overflow at ${size.width.toInt()}x${size.height.toInt()}',
         (tester) async {
@@ -244,7 +300,8 @@ void main() {
     });
   }
 
-  testWidgets('Tab 0 gates books exclusively in hidden categories until unlocked',
+  testWidgets(
+      'Tab 0 protects all books in locked categories including mixed membership',
       (tester) async {
     await setViewport(tester, const Size(1280, 800));
     lib.createCategory('普通');
@@ -276,18 +333,20 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('公开作品'), findsOneWidget);
-    expect(find.text('混合作品'), findsOneWidget);
+    expect(find.text('混合作品'), findsNothing);
     expect(find.text('隐藏作品'), findsNothing);
 
     await tester.tap(find.byTooltip('解锁隐藏分类'));
     await tester.pumpAndSettle();
 
     expect(find.text('隐藏作品'), findsOneWidget);
+    expect(find.text('混合作品'), findsOneWidget);
 
     await tester.tap(find.byTooltip('锁定隐藏分类'));
     await tester.pumpAndSettle();
 
     expect(find.text('隐藏作品'), findsNothing);
+    expect(find.text('混合作品'), findsNothing);
   });
 
   testWidgets('Tab 1 groups updates by date and filters / batch marks read',
@@ -317,6 +376,20 @@ void main() {
     await tester.tap(find.text('批量标为已读'));
     await tester.pumpAndSettle();
     expect(find.text('第 1 话'), findsNothing);
+  });
+
+  testWidgets('history supports selecting multiple books and adding to shelf',
+      (tester) async {
+    await setViewport(tester, const Size(1280, 800));
+    seedSampleLibrary();
+    await tester.pumpWidget(wrapBookshelf(2));
+    await tester.pumpAndSettle();
+    for (final label in ['历史多选', '全选', '批量加入书架']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(lib.books.map((b) => b['title']), contains('Beta History Only'));
+    expect(find.text('加入书架'), findsNothing);
   });
 
   testWidgets('Tab 2 supports search, filter chips, and quick add to bookshelf',

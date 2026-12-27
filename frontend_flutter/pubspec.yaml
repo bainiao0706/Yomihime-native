@@ -29,8 +29,11 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  material_ui: ^1.14.0
+  cupertino_ui: ^1.1.8
   dio: ^5.9.2
   shared_preferences: ^2.0.16
+  shared_preferences_platform_interface: ^2.4.1
   flutter_saf:
     git:
       url: https://github.com/venera-app/flutter_saf
@@ -45,6 +48,7 @@ dependencies:
       ref: a1255d1
   url_launcher: ^6.1.8
   path_provider: ^2.0.12
+  path_provider_platform_interface: ^2.1.2
   path: any
   file_selector: ^1.0.1
   image_picker: ^1.0.2

@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/components/components.dart';
@@ -340,7 +340,7 @@ class _LoginPageState extends State<_LoginPage> {
     if (loginUrl == null) return;
     var url = loginUrl;
     bool success = false;
-    bool _cookiesCleared = false;
+    bool cookiesCleared = false;
 
     void checkLogin(controller) async {
       if (success) return;
@@ -380,7 +380,7 @@ class _LoginPageState extends State<_LoginPage> {
         onTitleChange: (currentUrl, wv) async {
           if (success) return;
           var cookies = await wv.getCookies(url);
-          if (cookies != null && cookies.containsKey('token')) {
+          if (cookies.containsKey('token')) {
             success = true;
             if (widget.source != null) {
               try {
@@ -412,8 +412,8 @@ class _LoginPageState extends State<_LoginPage> {
         },
         onLoadStop: (controller) async {
           // 首次加载页面时清除 cookies，确保登录页面是干净的状态
-          if (!_cookiesCleared) {
-            _cookiesCleared = true;
+          if (!cookiesCleared) {
+            cookiesCleared = true;
             try {
               await controller.evaluateJavascript(source: '''
                 (function() {

@@ -1,6 +1,6 @@
 import 'dart:async' show Future, StreamController;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../image_manager.dart';
 import 'base_image_provider.dart';
 import 'cached_image.dart' as image_provider;

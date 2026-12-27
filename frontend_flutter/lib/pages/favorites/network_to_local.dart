@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
@@ -75,13 +75,21 @@ class _ChooseNetworkFolderWidgetState
             child: SingleChildScrollView(
               child: _folders.isEmpty
                   ? Text("请先添加支持网络收藏的漫画源".tl)
-                  : ExpansionPanelList(
-                materialGapSize: 0,
-                expandedHeaderPadding: EdgeInsets.zero,
-                expansionCallback: (i, value) =>
-                    setState(() => isExpanded[i] = value),
-                children: _folders.map((e) => buildItem(e)).toList(),
-              ),
+                  : RadioGroup<String?>(
+                      groupValue: selected,
+                      onChanged: (newValue) {
+                        setState(() {
+                          selected = newValue;
+                        });
+                      },
+                      child: ExpansionPanelList(
+                        materialGapSize: 0,
+                        expandedHeaderPadding: EdgeInsets.zero,
+                        expansionCallback: (i, value) =>
+                            setState(() => isExpanded[i] = value),
+                        children: _folders.map((e) => buildItem(e)).toList(),
+                      ),
+                    ),
             ),
           ),
           const Divider(
@@ -132,14 +140,9 @@ class _ChooseNetworkFolderWidgetState
 
   Widget buildTile(String key, String title) {
     return RadioListTile<String?>(
-        title: Text(title),
-        value: key,
-        groupValue: selected,
-        onChanged: (newValue) {
-          setState(() {
-            selected = newValue;
-          });
-        });
+      title: Text(title),
+      value: key,
+    );
   }
 
   Widget buildBody(FavoriteData data) {

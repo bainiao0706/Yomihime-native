@@ -12,7 +12,7 @@
 #include <winbase.h>
 #define _CRT_SECURE_NO_WARNINGS
 
-std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& mouseEvents = nullptr;
+std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> mouseEvents;
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -92,10 +92,18 @@ bool FlutterWindow::OnCreate() {
         [this](const flutter::MethodCall<>& call, const std::unique_ptr<flutter::MethodResult<>>& result) {
             if (std::get<bool>(*call.arguments())) {
                 GetWindowRect(GetHandle(), &windowRect);
-                int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-                int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-                SetWindowLong(GetHandle(), GWL_STYLE, WS_POPUP);
-                SetWindowPos(GetHandle(), HWND_TOP, 0, 0, screenWidth, screenHeight, SWP_SHOWWINDOW);
+                HMONITOR monitor = MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = { sizeof(mi) };
+                if (GetMonitorInfoW(monitor, &mi)) {
+                    const RECT& rc = mi.rcMonitor;
+                    SetWindowLong(GetHandle(), GWL_STYLE, WS_POPUP);
+                    SetWindowPos(GetHandle(), HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_SHOWWINDOW);
+                } else {
+                    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+                    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+                    SetWindowLong(GetHandle(), GWL_STYLE, WS_POPUP);
+                    SetWindowPos(GetHandle(), HWND_TOP, 0, 0, screenWidth, screenHeight, SWP_SHOWWINDOW);
+                }
             }
             else {
                 SetWindowLong(GetHandle(), GWL_STYLE, WS_OVERLAPPEDWINDOW);
@@ -114,6 +122,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  mouseEvents.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

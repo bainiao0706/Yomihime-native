@@ -29,7 +29,16 @@ class Sample : HttpSource() {
             url = query
         }), false)
     override suspend fun getMangaUpdate(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean) =
-        SMangaUpdate(manga, listOf(SChapter.create().apply { name = "第 1 章"; url = manga.url }))
+        SMangaUpdate(manga, if (manga.url.endsWith("/multi/fixture")) {
+            (1..2).map { n ->
+                SChapter.create().apply {
+                    name = "第 $n 章"
+                    url = manga.url.removeSuffix("/fixture") + "/$n/fixture"
+                }
+            }
+        } else {
+            listOf(SChapter.create().apply { name = "第 1 章"; url = manga.url })
+        })
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         if (!chapter.url.endsWith("/fixture")) return listOf(Page(0, chapter.url, chapter.url))
         val response = CompletableFuture<String>()
@@ -47,6 +56,9 @@ class Sample : HttpSource() {
             view.loadUrl(chapter.url)
         }
         val image = Json.parseToJsonElement(response.get(25, TimeUnit.SECONDS)).jsonPrimitive.content
+        if (chapter.url.contains("/multi/")) {
+            return (0..2).map { i -> Page(i, chapter.url, "$image?page=$i") }
+        }
         return listOf(Page(0, chapter.url, image))
     }
 }

@@ -1,6 +1,6 @@
 import 'dart:async' show Future, StreamController;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../image_manager.dart';
 import 'base_image_provider.dart';
 
@@ -36,7 +36,11 @@ class StreamImageProvider
       );
     }
 
-    if(finishProgress!.data != null){
+    if (finishProgress == null) {
+      throw StateError('Image stream ended without final data');
+    }
+
+    if (finishProgress.data != null) {
       return finishProgress.data!;
     }
 

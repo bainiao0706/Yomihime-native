@@ -1,4 +1,4 @@
-import "package:flutter/material.dart";
+import "package:material_ui/material_ui.dart";
 import 'package:shimmer_animation/shimmer_animation.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
@@ -10,7 +10,6 @@ import 'package:pica_comic/pages/search_result_page.dart';
 //import 'package:pica_comic/utils/extensions.dart';
 import 'package:pica_comic/utils/translations.dart';
 
-import '../network/res.dart';
 
 class AggregatedSearchPage extends StatefulWidget {
    const AggregatedSearchPage({
@@ -168,8 +167,7 @@ class _MergedSearchComicList extends ComicsPage<BaseComic> {
  @override
    String? get tag => "aggregated_merged";
 
-  @override
-    final Map<String, String> _comicSources = {};
+  final Map<String, String> _comicSources = {};
 
   @override
   Future<Res<List<BaseComic>>> getComics(int i) async {

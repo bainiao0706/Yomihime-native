@@ -1,13 +1,16 @@
 import 'dart:async';
 
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show GlobalCupertinoLocalizations;
 import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flex_seed_scheme/flex_seed_scheme.dart';
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_localizations/flutter_localizations.dart'
+    hide GlobalMaterialLocalizations, GlobalCupertinoLocalizations;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:pica_comic/bean/dialog/dialog_helper.dart';
 import 'package:pica_comic/base.dart';
@@ -22,6 +25,7 @@ import 'package:pica_comic/foundation/platform_utils.dart';
 import 'package:pica_comic/init.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/pages/auth_page.dart';
+import 'package:pica_comic/pages/welcome_page.dart';
 import 'package:pica_comic/pages/main_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_input_config.dart';
 import 'package:pica_comic/suwayomi/suwayomi_privacy_advanced_pages.dart';
@@ -270,6 +274,10 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               "Error checking firstUse: ${snapshot.error}");
           return MainPage(initialWidgetAction: _initialWidgetAction);
         } else {
+          if (snapshot.data == true && appdata.settings[13] != "1" &&
+              SuwayomiService.instance.isEmbeddedMode) {
+            return const WelcomePage();
+          }
           final initialWidgetAction = _initialWidgetAction;
           _initialWidgetAction = null;
           return appdata.settings[13] == "1"
@@ -297,8 +305,60 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     setState(() {});
   }
 
-  (ColorScheme, ColorScheme) _generateColorSchemes(
-      ColorScheme? light, ColorScheme? dark) {
+  /// Bridges a `ColorScheme` returned by `flex_seed_scheme` (from
+  /// `package:flutter/material.dart`) into `package:material_ui`'s `ColorScheme`
+  /// without importing the deprecated `flutter/material.dart` library.
+  ColorScheme _toMaterialUiColorScheme(dynamic s) => ColorScheme(
+        brightness: s.brightness as Brightness,
+        primary: s.primary as Color,
+        onPrimary: s.onPrimary as Color,
+        primaryContainer: s.primaryContainer as Color,
+        onPrimaryContainer: s.onPrimaryContainer as Color,
+        primaryFixed: s.primaryFixed as Color,
+        primaryFixedDim: s.primaryFixedDim as Color,
+        onPrimaryFixed: s.onPrimaryFixed as Color,
+        onPrimaryFixedVariant: s.onPrimaryFixedVariant as Color,
+        secondary: s.secondary as Color,
+        onSecondary: s.onSecondary as Color,
+        secondaryContainer: s.secondaryContainer as Color,
+        onSecondaryContainer: s.onSecondaryContainer as Color,
+        secondaryFixed: s.secondaryFixed as Color,
+        secondaryFixedDim: s.secondaryFixedDim as Color,
+        onSecondaryFixed: s.onSecondaryFixed as Color,
+        onSecondaryFixedVariant: s.onSecondaryFixedVariant as Color,
+        tertiary: s.tertiary as Color,
+        onTertiary: s.onTertiary as Color,
+        tertiaryContainer: s.tertiaryContainer as Color,
+        onTertiaryContainer: s.onTertiaryContainer as Color,
+        tertiaryFixed: s.tertiaryFixed as Color,
+        tertiaryFixedDim: s.tertiaryFixedDim as Color,
+        onTertiaryFixed: s.onTertiaryFixed as Color,
+        onTertiaryFixedVariant: s.onTertiaryFixedVariant as Color,
+        error: s.error as Color,
+        onError: s.onError as Color,
+        errorContainer: s.errorContainer as Color,
+        onErrorContainer: s.onErrorContainer as Color,
+        surface: s.surface as Color,
+        onSurface: s.onSurface as Color,
+        surfaceDim: s.surfaceDim as Color,
+        surfaceBright: s.surfaceBright as Color,
+        surfaceContainerLowest: s.surfaceContainerLowest as Color,
+        surfaceContainerLow: s.surfaceContainerLow as Color,
+        surfaceContainer: s.surfaceContainer as Color,
+        surfaceContainerHigh: s.surfaceContainerHigh as Color,
+        surfaceContainerHighest: s.surfaceContainerHighest as Color,
+        onSurfaceVariant: s.onSurfaceVariant as Color,
+        outline: s.outline as Color,
+        outlineVariant: s.outlineVariant as Color,
+        shadow: s.shadow as Color,
+        scrim: s.scrim as Color,
+        inverseSurface: s.inverseSurface as Color,
+        onInverseSurface: s.onInverseSurface as Color,
+        inversePrimary: s.inversePrimary as Color,
+        surfaceTint: s.surfaceTint as Color,
+      );
+
+  (ColorScheme, ColorScheme) _generateColorSchemes(Color? dynamicPrimary) {
     Color? color;
 
     // 安全检查主题设置
@@ -308,24 +368,28 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       if (themeIndex != 0) {
         color = colors[themeIndex - 1];
       } else {
-        color = light?.primary ?? Colors.blueAccent;
+        color = dynamicPrimary ?? Colors.blueAccent;
       }
     } catch (e) {
       LogManager.addLog(LogLevel.error, "MyApp._generateColorSchemes",
           "Error getting theme color: $e");
-      color = light?.primary ?? Colors.blueAccent;
+      color = dynamicPrimary ?? Colors.blueAccent;
     }
 
     // 使用与venera一致的flex_seed_scheme配色方案
-    final lightScheme = SeedColorScheme.fromSeeds(
-      primaryKey: color,
-      brightness: Brightness.light,
-      tones: FlexTones.vividBackground(Brightness.light),
+    final lightScheme = _toMaterialUiColorScheme(
+      SeedColorScheme.fromSeeds(
+        primaryKey: color,
+        brightness: Brightness.light,
+        tones: FlexTones.vividBackground(Brightness.light),
+      ),
     );
-    final darkScheme = SeedColorScheme.fromSeeds(
-      primaryKey: color,
-      brightness: Brightness.dark,
-      tones: FlexTones.vividBackground(Brightness.dark),
+    final darkScheme = _toMaterialUiColorScheme(
+      SeedColorScheme.fromSeeds(
+        primaryKey: color,
+        brightness: Brightness.dark,
+        tones: FlexTones.vividBackground(Brightness.dark),
+      ),
     );
 
     // 安全检查纯黑色模式设置
@@ -534,7 +598,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       });
     }
     return DynamicColorBuilder(builder: (light, dark) {
-      var (lightColor, darkColor) = _generateColorSchemes(light, dark);
+      var (lightColor, darkColor) = _generateColorSchemes(light?.primary);
       if (PlatformUtils.isOhos) {
         unawaited(OhosWidgetService.instance.updateThemeColors(
           lightScheme: lightColor,
@@ -829,9 +893,7 @@ class _GlobalGlassShell extends StatelessWidget {
             ColoredBox(
               color: Colors.white.withValues(alpha: 0.72),
             ),
-          GlassBackdropScope(
-            child: child,
-          ),
+          child,
         ],
       ),
     );

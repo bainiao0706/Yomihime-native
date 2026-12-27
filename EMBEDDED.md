@@ -24,6 +24,14 @@
   - KOReader 同步：支持按文件名或文件内容校验（`filename`/`content`）与页码容差（`0..50`）。
   - 凭据保护：令牌、WebDAV 密码、KOReader 凭据与导入的站点会话均使用 Windows 当前用户 DPAPI 加密保存。
 
+## 本地验收版补充说明
+
+- 下载默认为单章节顺序处理，可在「同步、备份与定时任务」设置 1–4 个并行章节。图源 JVM 调用仍按顺序进行。下载支持图源和书名分目录，也可使用 `{source}/{manga}/{scanlatorPrefix}{chapter}` 等模板。每次下载在模板下单独生成唯一的章节目录，启用 CBZ 后目录里只有一个 `chapter.cbz`。修改模板只影响后续下载。
+- 切换下载根目录会保留原路径供已下载章节继续使用。删除下载时若检测到额外的用户文件，保留整份目录。启动时不再自动删除未登记的章节文件夹。章节缺失或索引损坏时，重新下载会从在线图源读取。
+- 按原版规则，只要一本书属于一个处于锁定状态的隐藏分类，就从书架、历史、更新、统计等视图隐藏。此功能只控制界面显示，备份与同步文件仍可能包含这些作品。请妥善保管备份。
+- 历史页可多选加入书架或清除记录。更新页可按书签和屏蔽组筛选，错误列表支持重试。快捷切换支持搜索图源、书架、页面和常用操作，默认按 Ctrl+K 打开。全局导航遵循自定义标签顺序和输入绑定。
+- WebDAV 上传先在本机临时计算合并结果。写入成功后再把远端数据合入当前书库。上传过程中本地新增的进度保留到下次同步。仅包含本地作品时，导出旧版备份会提示没有可导出的在线收藏并保留原文件。
+
 ## 从旧版迁入
 
 1. 先在旧版导出完整 `.tachibk` 备份并另存旧数据目录。
@@ -52,7 +60,7 @@ $env:JAVA_HOME = '<path-to-jdk-21>'
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 Push-Location backend
-.\gradlew.bat -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar -x ktlintFormat
+.\gradlew.bat -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar :reader-runtime:test -x ktlintFormat
 Pop-Location
 
 Push-Location frontend_flutter

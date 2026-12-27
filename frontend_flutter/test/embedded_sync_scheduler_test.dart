@@ -137,7 +137,15 @@ void main() {
     test('missing, empty, and weak ETags stop without mutating DB', () async {
       final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => srv.close(force: true));
-      final etags = <String?>[null, '', '   ', 'W/"v1"', 'w/"v1"'];
+      final etags = <String?>[
+        null,
+        '',
+        '   ',
+        'W/"v1"',
+        'w/"v1"',
+        '*',
+        'unquoted'
+      ];
       var idx = 0;
       var puts = 0;
 
@@ -222,6 +230,14 @@ void main() {
           };
           r.response.write(jsonEncode(body));
         } else {
+          if (phase == 1) {
+            // This local edit occurs while the remote PUT is outstanding.
+            lib.db.execute('UPDATE chapters SET page=3,visited=100 WHERE id=?',
+                [existingCh]);
+            lib.db.execute(
+                "UPDATE chapter_meta SET scanlator='Team A',uploaded=123 WHERE chapter=?",
+                [existingCh]);
+          }
           r.response.statusCode = phase == 1 ? 412 : 204;
         }
         await r.response.close();
@@ -236,8 +252,10 @@ void main() {
       expect(lib.categories, ['LocalCat']);
       expect(lib.labels(existingBook), ['LocalCat']);
       final chAfterRollback = lib.chapters(existingBook).single;
-      expect(chAfterRollback['page'], 2);
-      expect(chAfterRollback['visited'], 50);
+      expect(chAfterRollback['page'], 3);
+      expect(chAfterRollback['visited'], 100);
+      expect(chAfterRollback['scanlator'], 'Team A');
+      expect(chAfterRollback['uploaded'], 123);
       expect(chAfterRollback['finished'], 0);
       expect(chAfterRollback['bookmark'], 0);
       expect(chAfterRollback['offline'], 'C:/offline/ch1');

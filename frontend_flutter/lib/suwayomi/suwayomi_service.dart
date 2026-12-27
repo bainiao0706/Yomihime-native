@@ -37,6 +37,14 @@ class SuwayomiService extends ChangeNotifier {
 
   final SuwayomiProcessManager processManager = SuwayomiProcessManager();
 
+  /// Embedded mode error returned/thrown when legacy Suwayomi-Server HTTP,
+  /// GraphQL, WebSocket, or managed-JVM APIs are called.
+  static const String embeddedModeDisabledMessage =
+      '当前为嵌入式本地引擎模式，已禁用旧版 Suwayomi-Server 连接、GraphQL 与本地进程托管';
+
+  // ---- Deprecated legacy backend fields (unused in embedded mode) ----
+  // Retained for non-embedded compatibility & tests only; do NOT rely on
+  // these paths when `isEmbeddedMode` is true.
   String serverUrl = 'http://127.0.0.1:4567';
   SuwayomiAuthMode authMode = SuwayomiAuthMode.none;
   String username = '';
@@ -49,11 +57,15 @@ class SuwayomiService extends ChangeNotifier {
   bool get isLoopbackServer =>
       SuwayomiProcessManager.isLoopbackServerUrl(serverUrl);
 
-  SuwayomiJarResolution get jarResolution =>
-      SuwayomiProcessManager.resolveJar(customJarPath: jarPath);
+  SuwayomiJarResolution get jarResolution => isEmbeddedMode
+      ? const SuwayomiJarResolution(path: '', source: SuwayomiJarSource.none)
+      : SuwayomiProcessManager.resolveJar(customJarPath: jarPath);
 
   String get effectiveJarPath => jarResolution.path;
 
+  // Compatibility directory helpers (shared by backup/cache preferences).
+  // Embedded library data itself lives under `<App.dataPath>/embedded-v1` and
+  // has zero hard dependency on `Suwayomi-Server` directories.
   String get defaultAppDataDir => p.dirname(
         SuwayomiProcessManager.defaultRootDir
             .replaceAll('\\', Platform.pathSeparator),
@@ -62,6 +74,8 @@ class SuwayomiService extends ChangeNotifier {
   String get effectiveAppDataDir =>
       customAppDataDir.isEmpty ? defaultAppDataDir : customAppDataDir;
 
+  /// Legacy Suwayomi-Server data root (`<effectiveAppDataDir>/Suwayomi`).
+  /// Unused by the embedded engine (`embedded-v1`).
   String get effectiveServerRootDir => p.join(effectiveAppDataDir, 'Suwayomi');
   String get autoBackupsDir => p.join(effectiveAppDataDir, 'backups');
 
@@ -113,7 +127,22 @@ class SuwayomiService extends ChangeNotifier {
   bool _isSessionCurrent(int epoch, SuwayomiClient activeClient) =>
       !_disposed && epoch == _connectionEpoch && identical(activeClient, client);
 
+  @visibleForTesting
+  void setEmbeddedModeForTesting(bool value) {
+    _preferencesOnly = value;
+  }
+
+  bool _blockLegacyInEmbeddedMode() {
+    if (!isEmbeddedMode) return false;
+    lastError = embeddedModeDisabledMessage;
+    notifyListeners();
+    return true;
+  }
+
   void _requireConnected() {
+    if (isEmbeddedMode) {
+      throw StateError(embeddedModeDisabledMessage);
+    }
     if (!status.connected) {
       throw StateError('未连接到服务器');
     }
@@ -518,6 +547,9 @@ class SuwayomiService extends ChangeNotifier {
     includeChapterUrlHash =
         prefs.getBool('suwayomi_include_chapter_url_hash') ?? true;
     if (preferencesOnly) {
+      _cancelSessionBackgroundWork();
+      status = SuwayomiServerInfo.disconnected;
+      managedNotice = null;
       notifyListeners();
       return;
     }
@@ -562,7 +594,7 @@ class SuwayomiService extends ChangeNotifier {
         );
       }),
     );
-    if (status.connected) {
+    if (!isEmbeddedMode && status.connected) {
       final epoch = _connectionEpoch;
       final activeClient = client;
       unawaited(
@@ -815,6 +847,12 @@ class SuwayomiService extends ChangeNotifier {
     required String user,
     required String pass,
   }) async {
+    if (isEmbeddedMode) {
+      lastError = embeddedModeDisabledMessage;
+      managedNotice = embeddedModeDisabledMessage;
+      notifyListeners();
+      throw StateError(embeddedModeDisabledMessage);
+    }
     final nextUrl = url.trim().isEmpty ? 'http://127.0.0.1:4567' : url.trim();
     final nextUser = user.trim();
     final connectionChanged = nextUrl != serverUrl ||
@@ -845,6 +883,12 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> startManagedServer(String customJarPath) async {
+    if (isEmbeddedMode) {
+      managedNotice = embeddedModeDisabledMessage;
+      lastError = embeddedModeDisabledMessage;
+      notifyListeners();
+      throw StateError(embeddedModeDisabledMessage);
+    }
     jarPath = customJarPath.trim();
     final epoch = _connectionEpoch;
     final activeClient = client;
@@ -892,6 +936,12 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> stopManagedServer() async {
+    if (isEmbeddedMode && !processManager.isRunning) {
+      managedNotice = embeddedModeDisabledMessage;
+      status = SuwayomiServerInfo.disconnected;
+      notifyListeners();
+      return;
+    }
     final epoch = _connectionEpoch;
     final activeClient = client;
     if (processManager.isRunning) {
@@ -917,6 +967,14 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<bool> checkConnection() async {
+    if (isEmbeddedMode) {
+      _cancelSessionBackgroundWork();
+      status = SuwayomiServerInfo.disconnected;
+      managedNotice = embeddedModeDisabledMessage;
+      lastError = embeddedModeDisabledMessage;
+      notifyListeners();
+      return false;
+    }
     final epoch = _connectionEpoch;
     final activeClient = client;
     try {
@@ -998,7 +1056,7 @@ class SuwayomiService extends ChangeNotifier {
   void _ensureMaintenanceScheduler() {
     _maintenanceTimer?.cancel();
     _maintenanceTimer = null;
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _maintenanceTimer = Timer.periodic(const Duration(minutes: 30), (_) {
@@ -1015,7 +1073,9 @@ class SuwayomiService extends ChangeNotifier {
     int epoch,
     SuwayomiClient activeClient,
   ) async {
-    if (!_isSessionCurrent(epoch, activeClient) || !status.connected) return;
+    if (isEmbeddedMode || !_isSessionCurrent(epoch, activeClient) || !status.connected) {
+      return;
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (autoBackupHours > 0) {
       final intervalMs = autoBackupHours * 3600 * 1000;
@@ -1082,7 +1142,7 @@ class SuwayomiService extends ChangeNotifier {
     _downloadSub = null;
     _downloadWsConnected = false;
     _wsFinishedPendingRefresh = false;
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _downloadSub = activeClient.observeDownloads(
@@ -1128,7 +1188,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   void _scheduleWsReconnect() {
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _wsReconnectTimer?.cancel();
@@ -1145,7 +1205,7 @@ class SuwayomiService extends ChangeNotifier {
   void _ensureDownloadPolling() {
     _downloadPollTimer?.cancel();
     _downloadPollTimer = null;
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _downloadPollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
@@ -1162,6 +1222,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshLibrary() async {
+    if (_blockLegacyInEmbeddedMode()) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _startRefresh();
@@ -1185,6 +1246,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshUpdates() async {
+    if (_blockLegacyInEmbeddedMode()) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _startRefresh();
@@ -1207,6 +1269,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> clearUpdateErrors({List<int>? mangaIds}) async {
+    if (_blockLegacyInEmbeddedMode()) return;
     if (!status.connected) {
       lastError = '未连接到服务器';
       notifyListeners();
@@ -1267,7 +1330,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> pollLibraryUpdateStatus() async {
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     try {
@@ -1377,6 +1440,13 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<SuwayomiExtensionActionResult> updateAllExtensionsResult() async {
+    if (_blockLegacyInEmbeddedMode()) {
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: embeddedModeDisabledMessage,
+      );
+    }
     if (!status.connected) {
       lastError = '未连接到服务器';
       notifyListeners();
@@ -1464,6 +1534,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshHistory() async {
+    if (_blockLegacyInEmbeddedMode()) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     _startRefresh();
@@ -1483,6 +1554,12 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<bool> refreshBrowse({bool fetchExtensions = false}) async {
+    if (isEmbeddedMode) {
+      browseRefreshError = embeddedModeDisabledMessage;
+      lastError = embeddedModeDisabledMessage;
+      notifyListeners();
+      return false;
+    }
     final epoch = _connectionEpoch;
     final activeClient = client;
     _startRefresh();
@@ -1540,6 +1617,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<String> addRepoAndFetch(String url) async {
+    if (_blockLegacyInEmbeddedMode()) return embeddedModeDisabledMessage;
     final trimmed = url.trim();
     if (trimmed.isEmpty) return '请输入仓库地址';
     if (!status.connected) {
@@ -1599,6 +1677,13 @@ class SuwayomiService extends ChangeNotifier {
     String pkgName,
     String action,
   ) async {
+    if (_blockLegacyInEmbeddedMode()) {
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: embeddedModeDisabledMessage,
+      );
+    }
     if (!status.connected) {
       lastError = '未连接到服务器';
       notifyListeners();
@@ -1717,6 +1802,13 @@ class SuwayomiService extends ChangeNotifier {
   Future<SuwayomiExtensionActionResult> convertAndInstallApkResult(
     String apkPath,
   ) async {
+    if (_blockLegacyInEmbeddedMode()) {
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: embeddedModeDisabledMessage,
+      );
+    }
     if (!status.connected) {
       lastError = '未连接到服务器';
       notifyListeners();
@@ -1800,6 +1892,13 @@ class SuwayomiService extends ChangeNotifier {
   Future<SuwayomiExtensionActionResult> installJarFileResult(
     String jarPath,
   ) async {
+    if (_blockLegacyInEmbeddedMode()) {
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: embeddedModeDisabledMessage,
+      );
+    }
     if (!status.connected) {
       lastError = '未连接到服务器';
       notifyListeners();
@@ -1895,6 +1994,13 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshDownloads({bool background = false}) async {
+    if (isEmbeddedMode) {
+      if (!background) {
+        lastError = embeddedModeDisabledMessage;
+        notifyListeners();
+      }
+      return;
+    }
     final epoch = _connectionEpoch;
     final activeClient = client;
     try {
@@ -1921,6 +2027,11 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshDownloadedChapters() {
+    if (isEmbeddedMode) {
+      lastError = embeddedModeDisabledMessage;
+      notifyListeners();
+      return Future.value();
+    }
     final existing = _downloadedChaptersInFlight;
     if (existing != null) return existing;
     final epoch = _connectionEpoch;
@@ -1950,6 +2061,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshDownloadSettings() async {
+    if (_blockLegacyInEmbeddedMode()) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     try {
@@ -2185,7 +2297,9 @@ class SuwayomiService extends ChangeNotifier {
     int mangaId,
     double chapterNumber,
   ) async {
-    if (!status.connected || incognitoMode || chapterNumber <= 0) return;
+    if (isEmbeddedMode || !status.connected || incognitoMode || chapterNumber <= 0) {
+      return;
+    }
     if (isMangaHiddenLocked(mangaId)) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
@@ -2250,7 +2364,7 @@ class SuwayomiService extends ChangeNotifier {
     required bool manual,
     List<SuwayomiChapter>? deleteTargetsOverride,
   }) async {
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     if (chapters.isEmpty && (deleteTargetsOverride?.isEmpty ?? true)) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
@@ -2295,7 +2409,10 @@ class SuwayomiService extends ChangeNotifier {
     List<SuwayomiChapter> sortedChapters,
     int currentIndex,
   ) async {
-    if (!status.connected || downloadReadAheadCount <= 0 || incognitoMode) {
+    if (isEmbeddedMode ||
+        !status.connected ||
+        downloadReadAheadCount <= 0 ||
+        incognitoMode) {
       return;
     }
     final ids = <int>[];
@@ -2314,7 +2431,7 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> applyPostAddToLibraryAutomation(int mangaId) async {
-    if (!status.connected) return;
+    if (isEmbeddedMode || !status.connected) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
     final defaultCatId = libraryDefaultCategoryId;
@@ -2496,6 +2613,7 @@ class SuwayomiService extends ChangeNotifier {
     required SuwayomiClient activeClient,
     bool notify = true,
   }) async {
+    if (isEmbeddedMode) return;
     try {
       await activeClient.setDefaultUserAgent(
         userAgent: customUserAgent,
@@ -2527,7 +2645,7 @@ class SuwayomiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_custom_user_agent', customUserAgent);
     if (!_isSessionCurrent(epoch, activeClient)) return;
-    if (status.connected) {
+    if (!isEmbeddedMode && status.connected) {
       await _syncUserAgentToBackend(
         epoch: epoch,
         activeClient: activeClient,
@@ -2547,7 +2665,7 @@ class SuwayomiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('suwayomi_force_override_user_agent', value);
     if (!_isSessionCurrent(epoch, activeClient)) return;
-    if (status.connected) {
+    if (!isEmbeddedMode && status.connected) {
       await _syncUserAgentToBackend(
         epoch: epoch,
         activeClient: activeClient,
@@ -2565,6 +2683,7 @@ class SuwayomiService extends ChangeNotifier {
     required SuwayomiClient activeClient,
     bool notify = true,
   }) async {
+    if (isEmbeddedMode) return;
     try {
       await activeClient.setCloudflarePolicy(
         conservativeMode: cloudflareConservativeMode,
@@ -2618,7 +2737,7 @@ class SuwayomiService extends ChangeNotifier {
       cloudflareThrottleImages,
     );
     if (!_isSessionCurrent(epoch, activeClient)) return;
-    if (status.connected) {
+    if (!isEmbeddedMode && status.connected) {
       await _syncCloudflarePolicyToBackend(
         epoch: epoch,
         activeClient: activeClient,
@@ -2708,6 +2827,7 @@ class SuwayomiService extends ChangeNotifier {
     required SuwayomiClient activeClient,
     bool notify = true,
   }) async {
+    if (isEmbeddedMode) return;
     try {
       await activeClient.setDownloadPathPolicy(
         createSourceFolder: downloadCreateSourceFolder,
@@ -2770,7 +2890,7 @@ class SuwayomiService extends ChangeNotifier {
       downloadIncludeComicInfo,
     );
     if (!_isSessionCurrent(epoch, activeClient)) return;
-    if (status.connected) {
+    if (!isEmbeddedMode && status.connected) {
       await _syncDownloadPathPolicyToBackend(
         epoch: epoch,
         activeClient: activeClient,

@@ -133,17 +133,17 @@ public class CustomContext extends Context {
 
     @Override
     public String getPackageName() {
-        return null;
+        return applicationInfo != null ? applicationInfo.packageName : null;
     }
 
     @Override
     public String getBasePackageName() {
-        return null;
+        return getPackageName();
     }
 
     @Override
     public String getOpPackageName() {
-        return null;
+        return getPackageName();
     }
 
     @Override
@@ -188,34 +188,56 @@ public class CustomContext extends Context {
     }
 
     @Override
-    public boolean deleteSharedPreferences(String name) {
+    public synchronized boolean deleteSharedPreferences(String name) {
         JavaSharedPreferences item = (JavaSharedPreferences) prefs.remove(name);
-        return item.deleteAll();
+        return item != null && item.deleteAll();
+    }
+
+    private File resolveSafeChild(File parent, String name) {
+        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Invalid file name");
+        }
+        File target = new File(parent, name);
+        try {
+            File canonicalParent = parent.getCanonicalFile();
+            File canonicalTarget = target.getCanonicalFile();
+            if (!canonicalParent.equals(canonicalTarget.getParentFile())) {
+                throw new IllegalArgumentException("Invalid file path");
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid file path", e);
+        }
+        return target;
     }
 
     @Override
     public FileInputStream openFileInput(String s) throws FileNotFoundException {
-        return null;
+        return new FileInputStream(resolveSafeChild(androidFiles.getFilesDir(), s));
     }
 
     @Override
     public FileOutputStream openFileOutput(String s, int i) throws FileNotFoundException {
-        return null;
+        File target = resolveSafeChild(androidFiles.getFilesDir(), s);
+        boolean append = (i & Context.MODE_APPEND) != 0;
+        return new FileOutputStream(target, append);
     }
 
     @Override
     public boolean deleteFile(String s) {
-        return false;
+        return resolveSafeChild(androidFiles.getFilesDir(), s).delete();
     }
 
     @Override
     public File getFileStreamPath(String s) {
-        return null;
+        return resolveSafeChild(androidFiles.getFilesDir(), s);
     }
 
     @Override
     public File getSharedPreferencesPath(String name) {
-        return null;
+        File prefsDir = new File(androidFiles.getFilesDir(), "shared_prefs");
+        File base = resolveSafeChild(prefsDir, name);
+        return resolveSafeChild(prefsDir, base.getName() + ".xml");
     }
 
     @Override
@@ -284,12 +306,18 @@ public class CustomContext extends Context {
 
     @Override
     public String[] fileList() {
-        return new String[0];
+        String[] list = androidFiles.getFilesDir().list();
+        return list != null ? list : new String[0];
     }
 
     @Override
     public File getDir(String s, int i) {
-        return null;
+        File validated = resolveSafeChild(androidFiles.getFilesDir(), s);
+        File dir = resolveSafeChild(androidFiles.getFilesDir(), "app_" + validated.getName());
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
     }
 
     @Override

@@ -3,7 +3,6 @@ import 'dart:io' as io;
 import 'package:app_links/app_links.dart';
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/image_translation/pre_translation_tasks.dart';
@@ -11,12 +10,8 @@ import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/foundation/js_engine.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
 import 'package:pica_comic/foundation/log.dart';
-import 'package:pica_comic/pages/follow_updates_page.dart';
-import 'package:pica_comic/pages/settings/app_updater.dart';
 import 'package:pica_comic/network/cookie_jar.dart';
 import 'package:pica_comic/network/http_proxy.dart';
-import 'package:pica_comic/network/jm_network/jm_network.dart';
-import 'package:pica_comic/network/picacg_network/models.dart';
 import 'package:pica_comic/utils/app_links.dart';
 import 'package:pica_comic/utils/background_service.dart';
 import 'package:pica_comic/utils/cache_auto_clear.dart';
@@ -26,22 +21,15 @@ import 'package:pica_comic/utils/ohos_device_info.dart';
 import 'package:pica_comic/utils/opencc.dart';
 import 'package:pica_comic/utils/translations.dart';
 import 'package:pica_comic/utils/android_first_use_manager.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'base.dart';
-import 'foundation/comic_source/built_in/ehentai.dart';
-import 'foundation/comic_source/built_in/ht_manga.dart';
-import 'foundation/comic_source/built_in/jm.dart';
-import 'foundation/comic_source/built_in/nhentai.dart';
-import 'foundation/comic_source/built_in/picacg.dart';
 import 'foundation/app.dart';
 import 'foundation/ohos_path_provider.dart';
 import 'foundation/ohos_shared_preferences_store.dart';
 import 'foundation/ohos_sqlite.dart';
 import 'foundation/platform_utils.dart';
-import 'network/nhentai_network/nhentai_main_network.dart';
 import 'package:pica_comic/utils/font_manager.dart';
 
 Future<void> init() async {
@@ -243,59 +231,5 @@ Future<void> _checkOldData() async {
     // Yomihime shell mode: skip migrating old PicaComic/JM/EH/HT/NH account credentials.
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "Init", "Check old data failed!\n$e$s");
-  }
-}
-
-Future<void> _checkAccountData() async {
-  var s = await SharedPreferences.getInstance();
-  if (s.getString('picacgAccount') != null) {
-    var account = s.getString('picacgAccount');
-    var pwd = s.getString('picacgPassword');
-    var token = s.getString('token');
-    picacg.data['account'] = [account, pwd];
-    picacg.data['token'] = token;
-    picacg.data['user'] = Profile(
-      s.getString("userId") ?? "",
-      s.getString("userAvatar") ?? '',
-      s.getString("userEmail") ?? "",
-      s.getInt("userExp") ?? 0,
-      s.getInt("userLevel") ?? 0,
-      s.getString("userName") ?? "",
-      s.getString("userTitle") ?? "",
-      false,
-      '',
-      '',
-    ).toJson();
-    picacg.data['appChannel'] = s.getString("appChannel") ?? "3";
-    picacg.data['imageQuality'] = s.getString('image') ?? "original";
-    await picacg.saveData();
-    await s.remove('picacgAccount');
-  }
-  if (s.getString("jmName") != null) {
-    var account = s.getString('jmName');
-    var pwd = s.getString('jmPwd');
-    jm.data['account'] = [account, pwd];
-    jm.data['name'] = account;
-    await s.remove("jmName");
-    await jm.saveData();
-  }
-  if (s.getString("ehAccount") != null) {
-    ehentai.data['account'] = 'ok';
-    ehentai.data['name'] = s.getString("ehAccount")!;
-    await s.remove("ehAccount");
-    await ehentai.saveData();
-  }
-  if (s.getString('htName') != null) {
-    var account = s.getString('htName');
-    var pwd = s.getString('htPwd');
-    htManga.data['account'] = [account, pwd];
-    htManga.data['name'] = account;
-    await s.remove('htName');
-    await htManga.saveData();
-  }
-  NhentaiNetwork().init();
-  if (NhentaiNetwork().logged) {
-    nhentai.data['account'] = 'ok';
-    await nhentai.saveData();
   }
 }

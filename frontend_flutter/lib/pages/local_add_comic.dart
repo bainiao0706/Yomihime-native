@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/components/components.dart'
     show Button, ContentDialog, showSideBar, showToast;
@@ -2064,7 +2064,7 @@ class LocalFolderReadingData extends ReadingData {
   Map<String, String>? get eps => _eps;
 
   @override
-  FavoriteType get favoriteType => FavoriteType(-1000);
+  FavoriteType get favoriteType => const FavoriteType(-1000);
 
   @override
   Future<Res<List<String>>> loadEpNetwork(int ep) async {

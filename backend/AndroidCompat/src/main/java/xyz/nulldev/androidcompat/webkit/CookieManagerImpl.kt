@@ -69,7 +69,9 @@ class CookieManagerImpl : CookieManager() {
     @Deprecated("Deprecated in Java")
     override fun removeSessionCookie() {}
 
-    override fun removeSessionCookies(callback: ValueCallback<Boolean>?) {}
+    override fun removeSessionCookies(callback: ValueCallback<Boolean>?) {
+        callback?.onReceiveValue(false)
+    }
 
     @Deprecated("Deprecated in Java")
     override fun removeExpiredCookie() {}
@@ -91,6 +93,6 @@ class CookieManagerImpl : CookieManager() {
     override fun allowFileSchemeCookiesImpl(): Boolean = allowFileSchemeCookies
 
     override fun setAcceptFileSchemeCookiesImpl(accept: Boolean) {
-        allowFileSchemeCookies = acceptCookie
+        allowFileSchemeCookies = accept
     }
 }

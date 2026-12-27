@@ -100,6 +100,7 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                 put("class", pref.javaClass.name)
                 put("key", pref.key.orEmpty())
                 put("enabled", pref.isEnabled && !pref.key.isNullOrEmpty())
+                pref.summary?.toString()?.takeIf { it.isNotEmpty() }?.let { put("summary", it) }
                 val value = pref.currentValue
                 when (pref) {
                     is TwoStatePreference -> { put("type", "bool"); put("value", value == true) }
@@ -119,7 +120,14 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                         put("type", "text")
                         put("value", value?.toString().orEmpty())
                     }
-                    else -> put("type", "heading")
+                    else -> {
+                        if (pref.javaClass.name == "androidx.preference.PreferenceCategory") {
+                            put("type", "heading")
+                        } else {
+                            put("type", "readonly")
+                            put("readOnly", true)
+                        }
+                    }
                 }
             }
         }
@@ -154,8 +162,23 @@ fun importSession(source: HttpSource, session: JsonObject): Int {
         val value = c["value"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         val path = c["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         if (name.isEmpty() || !path.startsWith('/')) return@mapNotNull null
+        val normalizedDomain = domain
+            ?.lowercase()
+            ?.trim()
+            ?.removePrefix(".")
+            ?.takeIf { it.isNotEmpty() }
+        val builder = Cookie.Builder()
+        if (normalizedDomain != null) {
+            try {
+                builder.domain(normalizedDomain)
+            } catch (_: IllegalArgumentException) {
+                builder.hostOnlyDomain(url.host)
+            }
+        } else {
+            builder.hostOnlyDomain(url.host)
+        }
         try {
-            Cookie.Builder().hostOnlyDomain(url.host).secure()
+            builder.secure()
                 .name(name)
                 .value(value)
                 .path(path)

@@ -1,7 +1,7 @@
 import 'dart:math';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
@@ -314,22 +314,6 @@ class _SearchResultPageState extends State<_SearchResultPage> {
     return newKeyword;
   }
 
-  void _submitSearch(String input) {
-    suggestionsController.suggestions.clear();
-    suggestionsController.remove();
-    HistoryManager.addSearchHistory(input);
-    final newKeyword = _buildSearchKeyword(input);
-    if (newKeyword == keyword) {
-      return;
-    }
-    setState(() {
-      keyword = newKeyword;
-      if (sourceKey == "picacg") {
-        selectedCategories = [];
-      }
-    });
-  }
-
   Widget _buildGlassTextAction({
     required String text,
     required VoidCallback onTap,
@@ -489,7 +473,7 @@ class _SearchResultPageState extends State<_SearchResultPage> {
                 child: context.width > 600
                     ? Column(
                         children: [
-                          SizedBox(height: 36.0),
+                          const SizedBox(height: 36.0),
                           Expanded(
                             child: FloatingSearchBar(
                               onSearch: (s) {
@@ -670,7 +654,7 @@ class _SearchResultPageState extends State<_SearchResultPage> {
               child: context.width > 600
                   ? Column(
                       children: [
-                        SizedBox(height: 36.0),
+                        const SizedBox(height: 36.0),
                         Expanded(
                           child: FloatingSearchBar(
                             onSearch: (s) {
@@ -794,43 +778,39 @@ class _SearchResultPageState extends State<_SearchResultPage> {
         return StatefulBuilder(builder: (context, setState) {
           return ContentDialog(
             title: "切换源".tl,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (int i = 0; i < sources.length; i += 2)
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 180,
-                        child: RadioListTile<String>(
-                          title: Text(sources[i].name),
-                          value: sources[i].key,
-                          groupValue: sourceKey,
-                          onChanged: (value) {
-                            setState(() {
-                              sourceKey = value;
-                            });
-                          },
-                        ),
-                      ),
-                      if (i + 1 < sources.length)
+            content: RadioGroup<String>(
+              groupValue: sourceKey,
+              onChanged: (value) {
+                setState(() {
+                  sourceKey = value;
+                });
+              },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (int i = 0; i < sources.length; i += 2)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                         SizedBox(
                           width: 180,
                           child: RadioListTile<String>(
-                            title: Text(sources[i + 1].name),
-                            value: sources[i + 1].key,
-                            groupValue: sourceKey,
-                            onChanged: (value) {
-                              setState(() {
-                                sourceKey = value;
-                              });
-                            },
+                            title: Text(sources[i].name),
+                            value: sources[i].key,
                           ),
                         ),
-                    ],
-                  )
-              ],
+                        if (i + 1 < sources.length)
+                          SizedBox(
+                            width: 180,
+                            child: RadioListTile<String>(
+                              title: Text(sources[i + 1].name),
+                              value: sources[i + 1].key,
+                            ),
+                          ),
+                      ],
+                    )
+                ],
+              ),
             ),
             actions: [
               Button.filled(
@@ -1291,7 +1271,7 @@ class _SearchOptionsState extends State<_SearchOptions> {
         decoration: BoxDecoration(
           color: selected
               ? context.colorScheme.primaryContainer
-              : context.colorScheme.primaryContainer.withOpacity(0.2),
+              : context.colorScheme.primaryContainer.withValues(alpha: 0.2),
           borderRadius: BorderRadius.circular(8),
         ),
         child: Padding(

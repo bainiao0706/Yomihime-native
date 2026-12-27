@@ -651,7 +651,8 @@ extension _SourceControls on _Shelf {
 
     String cookieSignature(List<JsonMap> list) {
       final pairs = list
-          .map((c) => '${c['name']}=${c['value']}@${c['path'] ?? '/'}')
+          .map((c) =>
+              '${c['name']}=${c['value']}@${c['domain'] ?? ''}${c['path'] ?? '/'}')
           .toList()
         ..sort();
       return pairs.join(';');
@@ -689,21 +690,27 @@ extension _SourceControls on _Shelf {
       }
       try {
         final target = activeUri();
-        if (!_matches(allowedHost, target.host)) return;
+        if (!_matches(target.host, allowedHost) &&
+            !_matches(allowedHost, target.host)) {
+          return;
+        }
         final current = await window.getCookies(target.toString());
-        final filtered = <JsonMap>[
-          for (final c in current)
-            if (c.name.isNotEmpty &&
-                c.value != null &&
-                _matches(allowedHost, c.domain))
-              {
-                'name': c.name,
-                'value': c.value.toString(),
-                'path': (c.path ?? '').startsWith('/') ? c.path : '/',
-                if (c.expiresDate != null && c.expiresDate! > 0)
-                  'expires': c.expiresDate
-              }
-        ];
+        final filtered = <JsonMap>[];
+        for (final c in current) {
+          if (c.name.isNotEmpty &&
+              c.value != null &&
+              _matches(allowedHost, c.domain)) {
+            final domain = _sanitizeCookieDomain(c.domain);
+            filtered.add({
+              'name': c.name,
+              'value': c.value.toString(),
+              'path': (c.path ?? '').startsWith('/') ? c.path : '/',
+              if (domain.isNotEmpty) 'domain': domain,
+              if (c.expiresDate != null && c.expiresDate! > 0)
+                'expires': c.expiresDate,
+            });
+          }
+        }
         if (filtered.isNotEmpty) {
           cookies = filtered;
           refreshDialog?.call();
@@ -1162,6 +1169,35 @@ extension _SourceControls on _Shelf {
       final selectedCount = order.where(enabled.contains).length;
       return [
         const Text('勾选参与全局搜索的图源，并使用上下箭头调整搜索优先级。'),
+        const SizedBox(height: 6),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: Theme.of(context)
+                .colorScheme
+                .surfaceContainerHighest
+                .withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.info_outline,
+                size: 16,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '已隐藏的图源会被默认聚合搜索自动排除（不影响此处保留的优先级顺序）。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 8),
         Wrap(spacing: 8, runSpacing: 6, children: [
           TextButton(
@@ -1198,7 +1234,29 @@ extension _SourceControls on _Shelf {
                       s.update();
                       return;
                     }
-                    lib.setSearchSourceConfig(selectedIds);
+                    final persistedIds = configured.isEmpty
+                        ? selectedIds
+                        : () {
+                            final selectedSet = selectedIds.toSet();
+                            final seenHidden = <String>{};
+                            final merged = <String>[];
+                            var nextSelected = 0;
+                            for (final id in configured) {
+                              if (hidden.contains(id) &&
+                                  !selectedSet.contains(id) &&
+                                  seenHidden.add(id)) {
+                                merged.add(id);
+                              } else if (selectedSet.contains(id) &&
+                                  nextSelected < selectedIds.length) {
+                                merged.add(selectedIds[nextSelected++]);
+                              }
+                            }
+                            while (nextSelected < selectedIds.length) {
+                              merged.add(selectedIds[nextSelected++]);
+                            }
+                            return merged;
+                          }();
+                    lib.setSearchSourceConfig(persistedIds);
                     notice('已保存 ${selectedIds.length} 个搜索图源的优先级');
                     s.close();
                   },
@@ -1305,19 +1363,22 @@ extension _SourceControls on _Shelf {
         Future<void> readCookies() async {
           try {
             final current = await window.getCookies(url.toString());
-            final filtered = <JsonMap>[
-              for (final c in current)
-                if (c.name.isNotEmpty &&
-                    c.value != null &&
-                    _matches(url.host, c.domain))
-                  {
-                    'name': c.name,
-                    'value': c.value.toString(),
-                    'path': (c.path ?? '').startsWith('/') ? c.path : '/',
-                    if (c.expiresDate != null && c.expiresDate! > 0)
-                      'expires': c.expiresDate
-                  }
-            ];
+            final filtered = <JsonMap>[];
+            for (final c in current) {
+              if (c.name.isNotEmpty &&
+                  c.value != null &&
+                  _matches(url.host, c.domain)) {
+                final domain = _sanitizeCookieDomain(c.domain);
+                filtered.add({
+                  'name': c.name,
+                  'value': c.value.toString(),
+                  'path': (c.path ?? '').startsWith('/') ? c.path : '/',
+                  if (domain.isNotEmpty) 'domain': domain,
+                  if (c.expiresDate != null && c.expiresDate! > 0)
+                    'expires': c.expiresDate,
+                });
+              }
+            }
             if (filtered.isNotEmpty) {
               cookies = filtered;
             }
@@ -1336,6 +1397,12 @@ extension _SourceControls on _Shelf {
         notice('已保存此站点的会话，请重试原请求');
       });
 
+  String _sanitizeCookieDomain(String? domain) {
+    final raw = (domain ?? '').toLowerCase().trim();
+    if (raw.isEmpty || raw.contains('..') || raw.contains(' ')) return '';
+    return raw.replaceFirst(RegExp(r'^\.'), '');
+  }
+
   bool _matches(String host, String? domain) {
     final h = host.toLowerCase();
     final raw = (domain ?? h).toLowerCase().trim();
@@ -1344,5 +1411,699 @@ extension _SourceControls on _Shelf {
     if (d.isEmpty) return false;
     final isIp = RegExp(r'^[\d.]+$').hasMatch(h) || h.contains(':');
     return isIp ? h == d : (h == d || h.endsWith('.$d'));
+  }
+
+  Future<void> migrationCenter() async {
+    final filterController = TextEditingController();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              title: Row(
+                children: [
+                  const Icon(Icons.swap_horiz, size: 22),
+                  const SizedBox(width: 8),
+                  const Expanded(child: Text('跨图源迁移中心')),
+                  IconButton(
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(ctx).pop(),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 620,
+                height: 520,
+                child: ListenableBuilder(
+                  listenable: lib,
+                  builder: (ctx, _) {
+                    final sourceNames = <String, String>{
+                      for (final src in lib.sources)
+                        src['id'].toString(): src['name'].toString(),
+                    };
+                    final onlineBooks = lib.books
+                        .where((b) =>
+                            (b['source']?.toString() ?? '') != 'local' &&
+                            !_isBookHidden(b))
+                        .toList();
+                    final term = filterController.text.trim().toLowerCase();
+                    final filtered = term.isEmpty
+                        ? onlineBooks
+                        : onlineBooks.where((b) {
+                            final title =
+                                (b['title'] ?? '').toString().toLowerCase();
+                            final sid = (b['source'] ?? '').toString();
+                            final sName =
+                                (sourceNames[sid] ?? sid).toLowerCase();
+                            return title.contains(term) || sName.contains(term);
+                          }).toList();
+                    final cs = Theme.of(ctx).colorScheme;
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: filterController,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            prefixIcon: const Icon(Icons.search),
+                            hintText: '筛选书架中的在线漫画或图源名称',
+                            border: const OutlineInputBorder(),
+                            suffixIcon: filterController.text.isEmpty
+                                ? null
+                                : IconButton(
+                                    tooltip: '清空',
+                                    icon: const Icon(Icons.clear, size: 18),
+                                    onPressed: () {
+                                      filterController.clear();
+                                      setDialogState(() {});
+                                    },
+                                  ),
+                          ),
+                          onChanged: (_) => setDialogState(() {}),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '共 ${filtered.length} / ${onlineBooks.length} 部在线收藏 · 点击任意漫画在其他已安装图源中搜索候选并配置迁移选项',
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                        const Divider(),
+                        Expanded(
+                          child: filtered.isEmpty
+                              ? Center(
+                                  child: Text(
+                                    onlineBooks.isEmpty
+                                        ? '书架中暂无可迁移的在线漫画'
+                                        : '没有匹配的在线漫画',
+                                  ),
+                                )
+                              : ListView.separated(
+                                  itemCount: filtered.length,
+                                  separatorBuilder: (_, __) =>
+                                      const Divider(height: 1),
+                                  itemBuilder: (ctx, i) {
+                                    final b = filtered[i];
+                                    final bookId = b['id'] as int;
+                                    final sid = (b['source'] ?? '').toString();
+                                    final sName = sourceNames[sid] ?? sid;
+                                    final chapterCount =
+                                        lib.chapters(bookId).length;
+                                    final trackerCount = kTrackerServices
+                                        .where((svc) =>
+                                            lib.serviceTrack(bookId, svc) !=
+                                            null)
+                                        .length;
+                                    return ListTile(
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              horizontal: 4, vertical: 2),
+                                      leading: SizedBox(
+                                        width: 36,
+                                        height: 50,
+                                        child: ClipRRect(
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                          child: IgnorePointer(
+                                            child: _Cover(
+                                              key: ValueKey(
+                                                  'mc|$bookId|${b['cover']}'),
+                                              library: lib,
+                                              book: b,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      title: Text(
+                                        (b['title'] ?? '').toString(),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      subtitle: Text(
+                                        '$sName · $chapterCount 章',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 7, vertical: 3),
+                                            decoration: BoxDecoration(
+                                              color: trackerCount > 0
+                                                  ? cs.primaryContainer
+                                                  : cs.surfaceContainerHighest,
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.sync,
+                                                  size: 13,
+                                                  color: trackerCount > 0
+                                                      ? cs.onPrimaryContainer
+                                                      : cs.onSurfaceVariant,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  '$trackerCount 追踪',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: trackerCount > 0
+                                                        ? cs.onPrimaryContainer
+                                                        : cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          const Icon(Icons.chevron_right),
+                                        ],
+                                      ),
+                                      onTap: () => _migrationCandidatesDialog(b),
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      filterController.dispose();
+    }
+  }
+
+  Future<void> _migrationCandidatesDialog(JsonMap oldBook) async {
+    final currentSourceId = (oldBook['source'] ?? '').toString();
+    final hidden = lib.hiddenSources;
+    final otherSourceIds = <String>[
+      for (final src in lib.sources)
+        if (src['id'] is String &&
+            src['id'] != currentSourceId &&
+            !hidden.contains(src['id']))
+          src['id'] as String,
+    ];
+    final queryController =
+        TextEditingController(text: (oldBook['title'] ?? '').toString());
+    var searching = false;
+    var cancelled = false;
+    var completedCount = 0;
+    String? searchError;
+    final groups = <({JsonMap source, List<JsonMap> items, String? error})>[];
+    var initialized = false;
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            Future<void> runSearch() async {
+              final term = queryController.text.trim();
+              if (term.isEmpty || searching || otherSourceIds.isEmpty) return;
+              cancelled = false;
+              setDialogState(() {
+                searching = true;
+                completedCount = 0;
+                searchError = null;
+                groups.clear();
+              });
+              try {
+                await for (final entry in lib.globalSearchStream(
+                  term,
+                  sourceIds: otherSourceIds,
+                  isCancelled: () => cancelled || !ctx.mounted,
+                )) {
+                  if (cancelled || !ctx.mounted) break;
+                  setDialogState(() {
+                    completedCount++;
+                    groups.add((
+                      source: entry.source,
+                      items: entry.items,
+                      error: entry.error,
+                    ));
+                  });
+                }
+              } catch (e) {
+                if (ctx.mounted) {
+                  setDialogState(() => searchError = e.toString());
+                }
+              } finally {
+                if (ctx.mounted) {
+                  setDialogState(() => searching = false);
+                }
+              }
+            }
+
+            if (!initialized) {
+              initialized = true;
+              if (otherSourceIds.isNotEmpty &&
+                  queryController.text.trim().isNotEmpty) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (ctx.mounted) unawaited(runSearch());
+                });
+              }
+            }
+
+            return AlertDialog(
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '选择目标图源 · ${oldBook['title'] ?? ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close),
+                    onPressed: () {
+                      cancelled = true;
+                      Navigator.of(ctx).pop();
+                    },
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 620,
+                height: 500,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: queryController,
+                            onSubmitted: (_) => unawaited(runSearch()),
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              prefixIcon: Icon(Icons.search),
+                              hintText: '在其他已安装图源中搜索候选作品',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.icon(
+                          onPressed: searching || otherSourceIds.isEmpty
+                              ? null
+                              : () => unawaited(runSearch()),
+                          icon: const Icon(Icons.search, size: 18),
+                          label: const Text('搜索'),
+                        ),
+                      ],
+                    ),
+                    if (searching) ...[
+                      const SizedBox(height: 8),
+                      const LinearProgressIndicator(),
+                      const SizedBox(height: 4),
+                      Text(
+                        '正在搜索其他图源（已完成 $completedCount / ${otherSourceIds.length}）…',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: otherSourceIds.isEmpty
+                          ? const Center(child: Text('没有其他可用的已安装在线图源可供迁移'))
+                          : searchError != null
+                              ? Center(
+                                  child: Text(
+                                    searchError!,
+                                    style: TextStyle(
+                                      color: Theme.of(ctx).colorScheme.error,
+                                    ),
+                                  ),
+                                )
+                              : groups.isEmpty
+                                  ? Center(
+                                      child: Text(
+                                        searching
+                                            ? '正在其他图源中搜索候选作品…'
+                                            : '未找到其他图源的匹配结果',
+                                      ),
+                                    )
+                                  : ListView.builder(
+                                      itemCount: groups.length,
+                                      itemBuilder: (ctx, i) {
+                                        final entry = groups[i];
+                                        final src = entry.source;
+                                        return Padding(
+                                          padding:
+                                              const EdgeInsets.only(bottom: 12),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                '${src['name']} · ${src['lang'] ?? ''} (${entry.error != null ? '失败' : '${entry.items.length} 条'})',
+                                                style: Theme.of(ctx)
+                                                    .textTheme
+                                                    .titleSmall,
+                                              ),
+                                              const SizedBox(height: 4),
+                                              if (entry.error != null)
+                                                Text(
+                                                  entry.error!,
+                                                  style: TextStyle(
+                                                    color: Theme.of(ctx)
+                                                        .colorScheme
+                                                        .error,
+                                                    fontSize: 12,
+                                                  ),
+                                                )
+                                              else if (entry.items.isEmpty)
+                                                Text(
+                                                  '无匹配项',
+                                                  style: Theme.of(ctx)
+                                                      .textTheme
+                                                      .bodySmall,
+                                                )
+                                              else
+                                                for (final item in entry.items)
+                                                  ListTile(
+                                                    dense: true,
+                                                    contentPadding:
+                                                        EdgeInsets.zero,
+                                                    leading: SizedBox(
+                                                      width: 36,
+                                                      height: 50,
+                                                      child: ClipRRect(
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(4),
+                                                        child: IgnorePointer(
+                                                          child: _Cover(
+                                                            key: ValueKey([
+                                                              'mc-cand',
+                                                              src['id'],
+                                                              item['url'],
+                                                              item['cover'],
+                                                            ].join('|')),
+                                                            library: lib,
+                                                            book: <String,
+                                                                dynamic>{
+                                                              ...item,
+                                                              'source':
+                                                                  src['id'],
+                                                            },
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    title: Text(
+                                                      (item['title'] ?? '')
+                                                          .toString(),
+                                                      maxLines: 2,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                    ),
+                                                    subtitle: Text(
+                                                        '${src['name']} · 点击配置迁移选项'),
+                                                    trailing: const Icon(
+                                                        Icons.swap_horiz),
+                                                    onTap: () async {
+                                                      final candidate =
+                                                          <String, dynamic>{
+                                                        ...item,
+                                                        'source': src['id'],
+                                                      };
+                                                      final newId =
+                                                          await migrateBookWithOptions(
+                                                        oldBook,
+                                                        candidate,
+                                                      );
+                                                      if (newId != null &&
+                                                          ctx.mounted) {
+                                                        cancelled = true;
+                                                        Navigator.of(ctx).pop();
+                                                        notice(
+                                                            '已迁移「${oldBook['title'] ?? ''}」到「${src['name']}」');
+                                                      }
+                                                    },
+                                                  ),
+                                            ],
+                                          ),
+                                        );
+                                      },
+                                    ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    cancelled = true;
+                    Navigator.of(ctx).pop();
+                  },
+                  child: const Text('返回'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      cancelled = true;
+      queryController.dispose();
+    }
+  }
+
+  Future<int?> migrateBookWithOptions(
+    JsonMap oldBook,
+    JsonMap candidate,
+  ) async {
+    final sourceNames = <String, String>{
+      for (final src in lib.sources)
+        src['id'].toString(): src['name'].toString(),
+    };
+    final oldSourceId = (oldBook['source'] ?? '').toString();
+    final targetSourceId = (candidate['source'] ?? '').toString();
+    final oldSourceName = sourceNames[oldSourceId] ?? oldSourceId;
+    final targetSourceName = sourceNames[targetSourceId] ?? targetSourceId;
+
+    var migrateCategories = true;
+    var migrateProgress = true;
+    var migrateBookmarks = true;
+    var migrateNotes = true;
+    var migrateTrackers = true;
+    var keepOriginal = false;
+    var keepTargetProgressOnConflict = true;
+    var migrating = false;
+    String? errorText;
+
+    return showDialog<int?>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          return AlertDialog(
+            title: const Text('迁移选项'),
+            content: SizedBox(
+              width: 500,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '原作品：${oldBook['title'] ?? ''}（$oldSourceName）',
+                      style: Theme.of(ctx).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '目标作品：${candidate['title'] ?? ''}（$targetSourceName）',
+                      style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 10),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: migrateCategories,
+                      title: const Text('迁移分类'),
+                      onChanged: migrating
+                          ? null
+                          : (v) => setDialogState(
+                              () => migrateCategories = v ?? true),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: migrateProgress,
+                      title: const Text('迁移进度与已读状态'),
+                      onChanged: migrating
+                          ? null
+                          : (v) =>
+                              setDialogState(() => migrateProgress = v ?? true),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: migrateBookmarks,
+                      title: const Text('迁移章节书签'),
+                      onChanged: migrating
+                          ? null
+                          : (v) => setDialogState(
+                              () => migrateBookmarks = v ?? true),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: migrateNotes,
+                      title: const Text('迁移备注笔记'),
+                      onChanged: migrating
+                          ? null
+                          : (v) =>
+                              setDialogState(() => migrateNotes = v ?? true),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: migrateTrackers,
+                      title: const Text('迁移 7 大追踪记录'),
+                      onChanged: migrating
+                          ? null
+                          : (v) =>
+                              setDialogState(() => migrateTrackers = v ?? true),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: keepOriginal,
+                      title: const Text('保留原书（不移出书架）'),
+                      onChanged: migrating
+                          ? null
+                          : (v) =>
+                              setDialogState(() => keepOriginal = v ?? false),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: keepTargetProgressOnConflict,
+                      title: const Text('目标已有进度/绑定时保留目标数据'),
+                      onChanged: migrating
+                          ? null
+                          : (v) => setDialogState(
+                              () => keepTargetProgressOnConflict = v ?? true),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color:
+                            cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '• 同号多汉化组章节优先按汉化组名称匹配，其次按规范化标题匹配，避免交叉污染阅读进度。',
+                            style: Theme.of(ctx).textTheme.bodySmall,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '• 迁移全程受事务保护，若发生任何错误将自动回滚，保留原书及全部追踪器绑定。',
+                            style: Theme.of(ctx).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (migrating) ...[
+                      const SizedBox(height: 10),
+                      const LinearProgressIndicator(),
+                    ],
+                    if (errorText != null) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: cs.errorContainer,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          errorText!,
+                          style: TextStyle(
+                            color: cs.onErrorContainer,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: migrating ? null : () => Navigator.of(ctx).pop(null),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: migrating
+                    ? null
+                    : () async {
+                        setDialogState(() {
+                          migrating = true;
+                          errorText = null;
+                        });
+                        try {
+                          final newBookId = await lib.migrateBook(
+                            oldBook['id'] as int,
+                            candidate,
+                            migrateCategories: migrateCategories,
+                            migrateProgress: migrateProgress,
+                            migrateBookmarks: migrateBookmarks,
+                            migrateNotes: migrateNotes,
+                            migrateTrackers: migrateTrackers,
+                            removeOriginal: !keepOriginal,
+                            keepTargetProgressOnConflict:
+                                keepTargetProgressOnConflict,
+                          );
+                          if (ctx.mounted) {
+                            Navigator.of(ctx).pop(newBookId);
+                          }
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() {
+                              migrating = false;
+                              errorText =
+                                  '迁移失败，已自动回滚并保留原书及追踪器绑定：$e';
+                            });
+                          }
+                        }
+                      },
+                child: Text(migrating ? '迁移中…' : '开始迁移'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 }

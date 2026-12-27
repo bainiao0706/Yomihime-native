@@ -107,6 +107,16 @@ class TapController {
 
   static int get fingers => _activePointers.length;
 
+  static void reset() {
+    _activePointers.clear();
+    _tapOffset = null;
+    _tapDownPointer = null;
+    _doubleClickRecognizer = null;
+    ignoreNextTap = false;
+    longTimePressScale = false;
+    onTapUpReplacement = null;
+  }
+
   static void onTapCancel(PointerCancelEvent event) {
     _activePointers.remove(event.pointer);
   }
@@ -309,7 +319,7 @@ class TapController {
         await Future.delayed(const Duration(milliseconds: 200));
         _doubleClickRecognizer = null;
         if (flag &&
-            StateController.findOrNull<ComicReadingPageLogic>() != null) {
+            identical(StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
           _handleDoubleClick(detail.position);
           return;
         }
@@ -321,7 +331,8 @@ class TapController {
 
     final globalCtx = App.globalContext;
     if (globalCtx != null &&
-        StateController.findOrNull<ComicReadingPageLogic>() != null) {
+        globalCtx.mounted &&
+        identical(StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
       _handleClick(detail, logic, globalCtx);
     }
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'package:flutter/foundation.dart' show debugPrint;
 import '../foundation/app.dart';
 
 class HttpProxyRequest {
@@ -109,8 +110,8 @@ class HttpProxyServer {
       socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       socket?.listen((event) => _HttpProxyHandler().handle(event, handler));
     }, (error, stack) async{
-      print(error);
-      print(stack);
+      debugPrint(error.toString());
+      debugPrint(stack.toString());
     });
   }
 

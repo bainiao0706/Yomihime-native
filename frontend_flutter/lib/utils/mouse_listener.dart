@@ -1,7 +1,10 @@
 import 'package:flutter/services.dart';
 import '../foundation/app.dart';
+import '../suwayomi/suwayomi_service.dart';
 
 void mouseSideButtonCallback(){
+  final prefs = SuwayomiService.instance;
+  if (prefs.appLockEnabled && !prefs.appUnlocked) return;
   if(App.canPop){
     App.globalBack();
   } else if(App.mainNavigatorKey!.currentState!.canPop()){

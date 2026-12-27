@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/built_in/jm.dart';
 import 'package:pica_comic/components/components.dart';
@@ -177,7 +177,6 @@ class JmComicPage extends BaseComicPage<JmComicInfo> {
         ));
   }
 
-  @override
   void onTagLongPress(String tag) {
     showDialog(
         context: context,

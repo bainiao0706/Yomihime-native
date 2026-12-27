@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';

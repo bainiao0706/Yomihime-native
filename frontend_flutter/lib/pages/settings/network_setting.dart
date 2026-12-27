@@ -91,7 +91,7 @@ class _NetworkSettingsState extends State<NetworkSettings> {
         //   },
         // ),
         // 下载线程设置
-        _DownloadThreadsSetting(),
+        const _DownloadThreadsSetting(),
         Padding(padding: EdgeInsets.only(bottom: MediaQuery.of(context).padding.bottom))
       ],
     );
@@ -232,51 +232,36 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
     return ContentDialog(
       title: "代理设置".tl,
       content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            RadioListTile<String>(
-              title: Text("直连".tl),
-              value: 'direct',
-              groupValue: type,
-              onChanged: (v) {
-                setState(() {
-                  type = v ?? type;
-                });
-                if (type != 'manual') {
-                  appdata.settings[8] = type == 'direct' ? "" : "0";
-                  appdata.writeData();
-                  setNetworkProxy();
-                }
-              },
-            ),
-            RadioListTile<String>(
-              title: Text("系统".tl),
-              value: 'system',
-              groupValue: type,
-              onChanged: (v) {
-                setState(() {
-                  type = v ?? type;
-                });
-                if (type != 'manual') {
-                  appdata.settings[8] = "0";
-                  appdata.writeData();
-                  setNetworkProxy();
-                }
-              },
-            ),
-            RadioListTile<String>(
-              title: Text("手动".tl),
-              value: 'manual',
-              groupValue: type,
-              onChanged: (v) {
-                setState(() {
-                  type = v ?? type;
-                });
-              },
-            ),
-            if (type == 'manual') buildManualProxy(),
-          ],
+        child: RadioGroup<String>(
+          groupValue: type,
+          onChanged: (v) {
+            setState(() {
+              type = v ?? type;
+            });
+            if (type != 'manual') {
+              appdata.settings[8] = type == 'direct' ? "" : "0";
+              appdata.writeData();
+              setNetworkProxy();
+            }
+          },
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RadioListTile<String>(
+                title: Text("直连".tl),
+                value: 'direct',
+              ),
+              RadioListTile<String>(
+                title: Text("系统".tl),
+                value: 'system',
+              ),
+              RadioListTile<String>(
+                title: Text("手动".tl),
+                value: 'manual',
+              ),
+              if (type == 'manual') buildManualProxy(),
+            ],
+          ),
         ),
       ),
     );
@@ -402,7 +387,7 @@ class __DownloadThreadsSettingState extends State<_DownloadThreadsSetting> {
   void initState() {
     super.initState();
     // 从appdata.settings获取下载线程设置
-    var savedValue = appdata.settings[79] ?? "4";
+    var savedValue = appdata.settings[79];
     // 找到当前值在选项列表中的索引
     currentIndex = threadOptions.indexOf(savedValue);
     if (currentIndex == -1) {

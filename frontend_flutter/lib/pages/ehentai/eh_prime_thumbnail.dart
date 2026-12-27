@@ -1,6 +1,6 @@
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/image_loader/cached_image.dart';
 
 /// Prime's @x=...&y=... suffix describes a local crop, not a server URL.

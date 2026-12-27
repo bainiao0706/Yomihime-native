@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/components/components.dart';
@@ -66,6 +66,7 @@ Future<List<T>> getFavorites<T extends Object>(BuildContext context,
                   builder: (context, snapshot) {
                     if (snapshot.hasError) {
                       Future.microtask(() {
+                        if (!context.mounted) return;
                         context.pop();
                         if (kDebugMode) {
                           print(snapshot.error);

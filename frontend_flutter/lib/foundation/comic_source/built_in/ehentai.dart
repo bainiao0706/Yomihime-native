@@ -1,6 +1,6 @@
 import 'dart:collection';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
@@ -595,7 +595,7 @@ class _SearchOptionsState extends State<_SearchOptions> {
       decoration: BoxDecoration(
         color: !disabled
             ? App.colors(context).tertiaryContainer
-            : App.colors(context).tertiaryContainer.withOpacity(0.2),
+            : App.colors(context).tertiaryContainer.withValues(alpha: 0.2),
         borderRadius: BorderRadius.circular(8),
       ),
       child: InkWell(

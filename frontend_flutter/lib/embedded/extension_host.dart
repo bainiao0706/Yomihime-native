@@ -8,7 +8,7 @@ import 'package:synchronized/synchronized.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
-const _maxStdoutLineBytes = 48 * 1024 * 1024;
+const _maxStdoutLineBytes = 66 * 1024 * 1024;
 const _maxStderrLineBytes = 16 * 1024;
 final _uaControlChars = RegExp(r'[\x00-\x08\x0A-\x1F\x7F]');
 
@@ -140,7 +140,27 @@ class ExtensionHost {
     return (ua: clean, force: clean.isNotEmpty && cfg.force);
   }
 
-  Future<dynamic> _send(JsonMap request, {String? profileId}) async {
+  static final Object _requestTimeoutKey = Object();
+
+  /// Runs [action] with a per-request worker IPC timeout override.
+  static Future<T> withRequestTimeout<T>(
+    Duration timeout,
+    Future<T> Function() action,
+  ) =>
+      runZoned(
+        action,
+        zoneValues: {_requestTimeoutKey: timeout},
+      );
+
+  Duration _effectiveTimeout(Duration? explicit) {
+    if (explicit != null && explicit > Duration.zero) {
+      return explicit;
+    }
+    return requestTimeout;
+  }
+
+  Future<dynamic> _send(JsonMap request,
+      {String? profileId, Duration? timeout}) async {
     final desired = sanitizeWebViewProxy(proxyProvider?.call());
     final uaCfg = _effectiveUserAgentConfig();
     final conservative = _effectiveConservative();
@@ -210,9 +230,10 @@ class ExtensionHost {
     late JsonMap reply;
     final views = <int, SourceBrowser>{};
     try {
+      final effectiveTimeout = _effectiveTimeout(timeout);
       final watch = Stopwatch()..start();
       Duration remainingTimeout() {
-        final remaining = requestTimeout - watch.elapsed;
+        final remaining = effectiveTimeout - watch.elapsed;
         if (remaining <= Duration.zero) {
           throw StateError('图源运行时超时或已退出。$_diagnostic');
         }
@@ -323,8 +344,36 @@ class ExtensionHost {
                 throw StateError('不支持的网页请求动作: ${reply['web']}');
             }
           }
+          final webAction = reply['web'] as String?;
           ack['result'] =
               await runWebAction().timeout(const Duration(seconds: 22));
+          if ((webAction == 'load' ||
+                  webAction == 'reload' ||
+                  webAction == 'loadData' ||
+                  webAction == 'postUrl' ||
+                  webAction == 'goBack') &&
+              (effectiveTimeout - watch.elapsed) > const Duration(seconds: 3)) {
+            try {
+              final rawMeta = await view
+                  .evaluate(
+                    '(() => { let status = null; try { const n = performance.getEntriesByType("navigation")[0]; if (n && typeof n.responseStatus === "number" && n.responseStatus > 0) status = n.responseStatus; } catch (_) {} return { title: typeof document.title === "string" ? document.title : null, status }; })()',
+                  )
+                  .timeout(const Duration(seconds: 2));
+              final meta = jsonDecode(rawMeta);
+              if (meta is Map) {
+                final title = meta['title'];
+                if (title is String && title.isNotEmpty) {
+                  ack['title'] = title;
+                }
+                final status = meta['status'];
+                if (status is int && status > 0) {
+                  ack['status'] = status;
+                } else if (status is num && status.toInt() > 0) {
+                  ack['status'] = status.toInt();
+                }
+              }
+            } catch (_) {}
+          }
         } catch (e) {
           ack['error'] = e.toString();
         }
@@ -345,9 +394,10 @@ class ExtensionHost {
     return reply['data'];
   }
 
-  Future<List<JsonMap>> _load(String path) async {
+  Future<List<JsonMap>> _load(String path, {Duration? timeout}) async {
     if (_loaded.containsKey(path)) return _loaded[path]!;
-    final result = await _send({'op': 'load', 'jar': path}) as List;
+    final result =
+        await _send({'op': 'load', 'jar': path}, timeout: timeout) as List;
     return _loaded[path] = result.cast<JsonMap>();
   }
 
@@ -441,36 +491,80 @@ class ExtensionHost {
         }
       });
 
+  /// Preserves the base [request] signature so test subclasses stay compatible,
+  /// while propagating optional per-call timeouts via [withRequestTimeout].
+  Future<dynamic> requestWithTimeout(String jar, String id, JsonMap command,
+      {String? runtime,
+      JsonMap? Function()? session,
+      String profileId = '0',
+      Duration? timeout}) {
+    if (timeout != null && timeout > Duration.zero) {
+      return withRequestTimeout(
+        timeout,
+        () => request(jar, id, command,
+            runtime: runtime, session: session, profileId: profileId),
+      );
+    }
+    return request(jar, id, command,
+        runtime: runtime, session: session, profileId: profileId);
+  }
+
+  /// Aborts the currently running worker process immediately without waiting
+  /// on [_lock], allowing hung IPC reads to unwind promptly.
+  void abortInFlight() {
+    final process = _worker;
+    if (process == null) return;
+    _workerExited = true;
+    unawaited(_terminateProcessTree(process));
+  }
+
   Future<dynamic> request(String jar, String id, JsonMap command,
-          {String? runtime,
-          JsonMap? Function()? session,
-          String profileId = '0'}) =>
-      _lock.synchronized(() async {
-        final desired = sanitizeWebViewProxy(proxyProvider?.call());
-        final uaCfg = _effectiveUserAgentConfig();
-        final conservative = _effectiveConservative();
-        if (_worker != null &&
-            (_workerExited ||
-                profile != profileId ||
-                _activeProxy != desired ||
-                _activeUa != uaCfg.ua ||
-                _activeUaForce != uaCfg.force ||
-                _activeConservative != conservative)) {
-          await _stop();
+      {String? runtime,
+      JsonMap? Function()? session,
+      String profileId = '0'}) {
+    final rawTimeout = Zone.current[_requestTimeoutKey];
+    final callTimeout =
+        rawTimeout is Duration && rawTimeout > Duration.zero ? rawTimeout : null;
+    final watch = callTimeout == null ? null : (Stopwatch()..start());
+    Duration? remainingTimeout() {
+      if (callTimeout == null || watch == null) return null;
+      final remaining = callTimeout - watch.elapsed;
+      if (remaining <= Duration.zero) {
+        throw StateError('图源运行时超时或已退出。$_diagnostic');
+      }
+      return remaining;
+    }
+
+    return _lock.synchronized(() async {
+      final desired = sanitizeWebViewProxy(proxyProvider?.call());
+      final uaCfg = _effectiveUserAgentConfig();
+      final conservative = _effectiveConservative();
+      if (_worker != null &&
+          (_workerExited ||
+              profile != profileId ||
+              _activeProxy != desired ||
+              _activeUa != uaCfg.ua ||
+              _activeUaForce != uaCfg.force ||
+              _activeConservative != conservative)) {
+        await _stop();
+      }
+      profile = profileId;
+      if (runtime != null && runtime != jar) {
+        await _load(runtime, timeout: remainingTimeout());
+      }
+      await _load(jar, timeout: remainingTimeout());
+      if (!_sessions.contains(id) && session != null) {
+        final state = session();
+        if (state != null) {
+          await _send({...state, 'op': 'session', 'source': id},
+              profileId: profileId, timeout: remainingTimeout());
         }
-        profile = profileId;
-        if (runtime != null && runtime != jar) await _load(runtime);
-        await _load(jar);
-        if (!_sessions.contains(id) && session != null) {
-          final state = session();
-          if (state != null) {
-            await _send({...state, 'op': 'session', 'source': id},
-                profileId: profileId);
-          }
-          _sessions.add(id);
-        }
-        return _send({...command, 'source': id}, profileId: profileId);
-      });
+        _sessions.add(id);
+      }
+      return _send({...command, 'source': id},
+          profileId: profileId, timeout: remainingTimeout());
+    });
+  }
 
   Future<void> _stop() async {
     final process = _worker;

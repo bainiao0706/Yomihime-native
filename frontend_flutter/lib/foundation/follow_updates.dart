@@ -16,17 +16,17 @@ Future<ComicUpdateResult> updateComic(
   while (true) {
     try {
       var comicSource = c.type.comicSource;
-      if (comicSource == null) {
-        return ComicUpdateResult(false, "Comic source not found");
-      }
       if (comicSource.loadComicInfo == null) {
         return ComicUpdateResult(false, "Comic source does not support loading comic info");
       }
       var res = await comicSource.loadComicInfo!(c.target);
-      if (res.data == null) {
-        return ComicUpdateResult(false, "Failed to load comic info");
+      final newInfo = res.dataOrNull;
+      if (res.error || newInfo == null) {
+        final message = res.errorMessage ?? "Failed to load comic info";
+        if (--retries == 0) return ComicUpdateResult(false, message);
+        await Future.delayed(const Duration(seconds: 2));
+        continue;
       }
-      var newInfo = res.data!;
 
       var newTags = <String>[];
       for (var entry in newInfo.tags.entries) {
@@ -69,11 +69,11 @@ Future<ComicUpdateResult> updateComic(
       return ComicUpdateResult(updated, null);
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Check Updates", "$e\n$s");
-      await Future.delayed(const Duration(seconds: 2));
       retries--;
       if (retries == 0) {
         return ComicUpdateResult(false, e.toString());
       }
+      await Future.delayed(const Duration(seconds: 2));
     }
   }
 }

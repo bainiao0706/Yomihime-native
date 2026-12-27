@@ -9,9 +9,9 @@ Database openSqliteDatabase(
 }) {
   final db = sqlite3.open(path, mode: mode);
   try {
+    db.execute('PRAGMA busy_timeout = 5000;');
     if (mode != OpenMode.readOnly) {
       db.execute('PRAGMA foreign_keys = ON;');
-      db.execute('PRAGMA busy_timeout = 5000;');
       db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA wal_autocheckpoint = 200;');
       db.execute('PRAGMA synchronous = NORMAL;');

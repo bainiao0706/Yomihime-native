@@ -13,6 +13,7 @@ import 'viewport.dart';
 /// to be within 0 and 1. See [CustomScrollView] for more information.
 class UnboundedCustomScrollView extends CustomScrollView {
   final bool _shrinkWrap;
+  final double? _cacheExtent;
 
   const UnboundedCustomScrollView({
     Key? key,
@@ -25,12 +26,14 @@ class UnboundedCustomScrollView extends CustomScrollView {
     Key? center,
     double anchor = 0.0,
     double? cacheExtent,
+    ScrollCacheExtent? scrollCacheExtent,
     List<Widget> slivers = const <Widget>[],
     int? semanticChildCount,
     DragStartBehavior dragStartBehavior = DragStartBehavior.down,
-    ScrollBehavior? scrollBehavior
+    ScrollBehavior? scrollBehavior,
   })  : _shrinkWrap = shrinkWrap,
         _anchor = anchor,
+        _cacheExtent = cacheExtent,
         super(
           key: key,
           scrollDirection: scrollDirection,
@@ -40,7 +43,7 @@ class UnboundedCustomScrollView extends CustomScrollView {
           physics: physics,
           shrinkWrap: false,
           center: center,
-          cacheExtent: cacheExtent,
+          scrollCacheExtent: scrollCacheExtent,
           semanticChildCount: semanticChildCount,
           dragStartBehavior: dragStartBehavior,
           slivers: slivers,
@@ -63,12 +66,17 @@ class UnboundedCustomScrollView extends CustomScrollView {
     AxisDirection axisDirection,
     List<Widget> slivers,
   ) {
+    final ScrollCacheExtent? effectiveScrollCacheExtent =
+        scrollCacheExtent ??
+            (_cacheExtent == null
+                ? null
+                : ScrollCacheExtent.pixels(_cacheExtent));
     if (_shrinkWrap) {
       return CustomShrinkWrappingViewport(
         axisDirection: axisDirection,
         offset: offset,
         slivers: slivers,
-        cacheExtent: cacheExtent,
+        scrollCacheExtent: effectiveScrollCacheExtent,
         center: center,
         anchor: anchor,
       );
@@ -77,7 +85,7 @@ class UnboundedCustomScrollView extends CustomScrollView {
       axisDirection: axisDirection,
       offset: offset,
       slivers: slivers,
-      cacheExtent: cacheExtent,
+      scrollCacheExtent: effectiveScrollCacheExtent,
       center: center,
       anchor: anchor,
     );

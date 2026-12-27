@@ -13,7 +13,6 @@ import 'package:pica_comic/pages/comic_page.dart';
 import 'package:pica_comic/pages/picacg/collections_page.dart';
 import 'package:pica_comic/pages/picacg/comic_page.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
-import 'package:pica_comic/pages/pre_search_page.dart';
 import 'package:pica_comic/pages/category_comics_page.dart';
 import 'package:pica_comic/pages/settings/user_comments_page.dart';
 import 'package:pica_comic/pages/settings/pikacg_leavemsg_page.dart';
@@ -63,10 +62,10 @@ final picacg = ComicSource.named(
         return Res.fromErrorRes(res);
       }
       picacg.data['token'] = res.data;
-      var profile = await network.getProfile();
+      var profile = await network.getProfile(true, false);
       if (profile.error) {
         picacg.data['token'] = null;
-        return Res.fromErrorRes(res);
+        return Res.fromErrorRes(profile);
       }
       network.user = profile.data;
       picacg.data['user'] = profile.data.toJson();

@@ -8,7 +8,7 @@ import 'package:pica_comic/pages/comic_page.dart';
 import 'package:pica_comic/pages/pre_search_page.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
 import 'package:pica_comic/utils/translations.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/utils/tags_translation.dart';
 import 'package:pica_comic/pages/download_page.dart';
 import 'main_favorites_page.dart';
@@ -950,11 +950,15 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   bool changed = false;
 
   Color lightenColor(Color color, double lightenValue) {
-    int red = (color.red + ((255 - color.red) * lightenValue)).round();
-    int green = (color.green + ((255 - color.green) * lightenValue)).round();
-    int blue = (color.blue + ((255 - color.blue) * lightenValue)).round();
-
-    return Color.fromARGB(color.alpha, red, green, blue);
+    final argb = color.toARGB32();
+    int lighten(int channel) =>
+        (channel + (255 - channel) * lightenValue).round();
+    return Color.fromARGB(
+      argb >> 24,
+      lighten((argb >> 16) & 0xff),
+      lighten((argb >> 8) & 0xff),
+      lighten(argb & 0xff),
+    );
   }
 
   @override
@@ -1016,7 +1020,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
               dragChildBoxDecoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(16),
                   color: lightenColor(
-                      Theme.of(context).splashColor.withOpacity(1), 0.2)),
+                      Theme.of(context).splashColor.withValues(alpha: 1), 0.2)),
               builder: (children) {
                 return GridView(
                   key: _key,

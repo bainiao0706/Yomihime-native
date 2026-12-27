@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'suwayomi_client.dart';
 import 'suwayomi_context_menu.dart';

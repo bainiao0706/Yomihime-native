@@ -4,7 +4,7 @@ import 'dart:math' show Random;
 import 'package:pica_comic/foundation/windows_webview.dart';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
@@ -23,8 +23,86 @@ import 'reader.dart';
 part 'panels.dart';
 part 'source_panels.dart';
 
-final _library = Library(Directory(p.join(App.dataPath, 'embedded-v1')))
-  ..schedule();
+Library? _libraryInstance;
+Library get _library => _libraryInstance ??= Library(
+  Directory(p.join(App.dataPath, 'embedded-v1')),
+  downloadTemplate: () {
+    final prefs = SuwayomiService.instance;
+    if (prefs.downloadPathTemplate.trim().isNotEmpty) {
+      return prefs.downloadPathTemplate;
+    }
+    return [
+      if (prefs.downloadCreateSourceFolder) '{source}',
+      if (prefs.downloadCreateMangaFolder) '{manga}',
+      if (prefs.downloadCreateMangaFolder)
+        '{scanlatorPrefix}{chapter}'
+      else
+        '{manga} - {scanlatorPrefix}{chapter}',
+    ].join('/');
+  },
+  onDownloaded: (title, chapter) {
+    final prefs = SuwayomiService.instance;
+    if (!Platform.isWindows || !prefs.downloadNotifyOnComplete) return;
+    final hide = prefs.hideNotificationContent ||
+        (prefs.appLockEnabled && !prefs.appUnlocked);
+    unawaited(SuwayomiWinNotify.show(
+        title: '下载完成', body: hide ? '离线章节已保存' : '$title · $chapter'));
+  },
+)..schedule();
+
+bool hasActiveEmbeddedDownloads() {
+  final instance = _libraryInstance;
+  if (instance == null) return false;
+  return instance.downloads.isNotEmpty ||
+      instance.downloadQueue.any(
+        (t) => t.status == 'downloading' || t.status == 'queued',
+      );
+}
+
+Future<void> disposeEmbeddedLibrary({
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final instance = _libraryInstance;
+  _libraryInstance = null;
+  if (instance == null) return;
+  try {
+    instance.clearDownloadQueue();
+    for (final chapterId in instance.downloads.keys.toList()) {
+      instance.cancelDownload(chapterId);
+    }
+  } catch (_) {}
+  try {
+    await instance.host.close().timeout(timeout);
+  } catch (_) {}
+  try {
+    instance.dispose();
+  } catch (_) {}
+}
+
+Future<void> _showActions(BuildContext context, Offset point,
+    Map<String, VoidCallback> actions) async {
+  if (actions.isEmpty) return;
+  final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+  final origin = overlay.globalToLocal(point);
+  final choice = await showMenu<String>(
+    context: context,
+    position: RelativeRect.fromRect(origin & Size.zero, Offset.zero & overlay.size),
+    items: [
+      for (final label in actions.keys)
+        PopupMenuItem(value: label, child: Text(label)),
+    ],
+  );
+  if (!context.mounted || choice == null) return;
+  final prefs = SuwayomiService.instance;
+  if (prefs.appLockEnabled && !prefs.appUnlocked) return;
+  actions[choice]?.call();
+}
+
+Widget _actions(Map<String, VoidCallback> actions, Widget child) => Builder(
+    builder: (ctx) => GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onSecondaryTapUp: (event) => _showActions(ctx, event.globalPosition, actions),
+        child: child));
 
 class Bookshelf extends StatefulWidget {
   const Bookshelf(
@@ -57,14 +135,18 @@ class _Shelf extends State<Bookshelf> {
       showSourceBadge = false;
   JsonMap criteria = {};
   bool latest = false;
+  bool _sourceSupportsLatest = true;
   String term = '';
   List<JsonMap> results = [];
   bool _selectMode = false;
   bool _quickSwitcherOpen = false;
   final _selectedBooks = <int>{};
   StreamSubscription<GamepadButton>? _gamepadSub;
-  bool _startedGamepad = false;
   final ScrollController _shelfScroll = ScrollController();
+  static const int _recentPageSize = 200;
+  int _updatesLimit = _recentPageSize;
+  int _historyLimit = _recentPageSize;
+  int _offlineLimit = _recentPageSize;
   String _updatesFilter = '全部';
   bool _updatingLibrary = false;
   bool _cancelLibraryUpdate = false;
@@ -72,6 +154,8 @@ class _Shelf extends State<Bookshelf> {
   int _updateTotal = 0;
   final _historyQuery = TextEditingController();
   String _historyFilter = '全部';
+  bool _selectHistory = false;
+  final _historyIds = <int>{};
   int get tab => widget.tab;
   void refreshView() {
     if (mounted) setState(() {});
@@ -95,24 +179,60 @@ class _Shelf extends State<Bookshelf> {
     try {
       _gamepadSub =
           XboxGamepadService.instance.onButton.listen(_onGamepadButton);
-      if (Platform.isWindows && !_isWidgetTest) {
-        XboxGamepadService.instance.start();
-        _startedGamepad = true;
-      }
     } catch (_) {
       // Optional on non-Windows or constrained test environments.
     }
   }
 
+  bool get _globalInputActive =>
+      mounted &&
+      !(prefs.appLockEnabled && !prefs.appUnlocked) &&
+      !ComicReadingPageLogic.isReaderActive &&
+      ModalRoute.of(context)?.isCurrent == true;
+
+  void _switchBy(int delta) {
+    final order = prefs.navTabOrder;
+    final index = order.indexOf(tab);
+    if (index >= 0) widget.onSelectTab?.call(order[(index + delta) % order.length]);
+  }
+
+  void _handleAction(InputAction action) {
+    switch (action) {
+      case InputAction.nextTab:
+        _switchBy(1);
+      case InputAction.prevTab:
+        _switchBy(-1);
+      case InputAction.quickSwitcher:
+        unawaited(_quickSwitcher());
+      case InputAction.refreshCurrent:
+        if (tab == 3 && source != null) {
+          unawaited(search());
+        } else {
+          refreshView();
+        }
+      case InputAction.navigateBack:
+        unawaited(Navigator.of(context).maybePop());
+      default:
+        break;
+    }
+  }
+
   void _onGamepadButton(GamepadButton button) {
-    if (!mounted) return;
+    final config = InputControlConfig.instance;
+    if (!_globalInputActive || XboxGamepadService.instance.isCapturing ||
+        !config.gamepadEnabled) {
+      return;
+    }
+    final action = config.matchGamepadButton(button, inReader: false);
+    if (action != null) {
+      _handleAction(action);
+      return;
+    }
     switch (button) {
       case GamepadButton.dpadLeft:
-      case GamepadButton.lb:
-        widget.onSelectTab?.call((tab - 1 + 5) % 5);
+        _switchBy(-1);
       case GamepadButton.dpadRight:
-      case GamepadButton.rb:
-        widget.onSelectTab?.call((tab + 1) % 5);
+        _switchBy(1);
       case GamepadButton.dpadUp:
         if (_shelfScroll.hasClients) {
           final target = (_shelfScroll.offset - 180)
@@ -142,6 +262,8 @@ class _Shelf extends State<Bookshelf> {
   void didUpdateWidget(Bookshelf oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tab != tab) {
+      _selectHistory = false;
+      _historyIds.clear();
       query.clear();
       if (_selectMode) {
         _selectMode = false;
@@ -154,12 +276,6 @@ class _Shelf extends State<Bookshelf> {
   void dispose() {
     _gamepadSub?.cancel();
     _gamepadSub = null;
-    if (_startedGamepad) {
-      _startedGamepad = false;
-      try {
-        XboxGamepadService.instance.stop();
-      } catch (_) {}
-    }
     _shelfScroll.dispose();
     _historyQuery.dispose();
     query.dispose();
@@ -265,7 +381,7 @@ class _Shelf extends State<Bookshelf> {
       notice('章节已移除，请刷新目录');
       return;
     }
-    if (lib.readAheadCount > 0) {
+    if (lib.readAheadCount > 0 && !prefs.incognitoMode) {
       lib.triggerReadAhead(book, chapter);
     }
     final data =
@@ -710,16 +826,8 @@ class _Shelf extends State<Bookshelf> {
                                         IconButton(
                                             tooltip: '跨图源迁移',
                                             onPressed: () async {
-                                              final newId =
-                                                  await _migrateBookSheet(
-                                                      currentBook);
-                                              if (newId != null &&
-                                                  ctx.mounted) {
-                                                Navigator.pop(ctx);
-                                                if (mounted) {
-                                                  await detail(lib.book(newId));
-                                                }
-                                              }
+                                              await _migrationCandidatesDialog(
+                                                  currentBook);
                                             },
                                             icon: const Icon(Icons.swap_horiz)),
                                       if (!isLocal)
@@ -1131,7 +1239,7 @@ class _Shelf extends State<Bookshelf> {
                                               _formatDate(
                                                   ch['uploaded'] as int),
                                           ];
-                                          return ListTile(
+                                          return _chapterMenu(ch, ListTile(
                                               selected: isSelected,
                                               leading: chapterSelectMode
                                                   ? Checkbox(
@@ -1266,18 +1374,14 @@ class _Shelf extends State<Bookshelf> {
                                                       else
                                                         IconButton(
                                                             tooltip: '下载本章',
-                                                            onPressed:
-                                                                () async {
-                                                              try {
-                                                                await lib
-                                                                    .download(
-                                                                        currentBook,
-                                                                        ch);
-                                                                notice(
-                                                                    '本章已保存，可离线阅读');
-                                                              } catch (e) {
-                                                                notice(e);
-                                                              }
+                                                            onPressed: () {
+                                                              lib.enqueueDownload(
+                                                                  currentBook,
+                                                                  ch);
+                                                              notice(lib
+                                                                      .downloadsPaused
+                                                                  ? '已加入下载队列（当前已暂停）'
+                                                                  : '已加入下载队列');
                                                             },
                                                             icon: const Icon(Icons
                                                                 .download_outlined)),
@@ -1295,16 +1399,13 @@ class _Shelf extends State<Bookshelf> {
                                                                   cid,
                                                                   true);
                                                             case 'download':
-                                                              try {
-                                                                await lib
-                                                                    .download(
-                                                                        currentBook,
-                                                                        ch);
-                                                                notice(
-                                                                    '本章已保存，可离线阅读');
-                                                              } catch (e) {
-                                                                notice(e);
-                                                              }
+                                                              lib.enqueueDownload(
+                                                                  currentBook,
+                                                                  ch);
+                                                              notice(lib
+                                                                      .downloadsPaused
+                                                                  ? '已加入下载队列（当前已暂停）'
+                                                                  : '已加入下载队列');
                                                             case 'delete_offline':
                                                               if (!await confirm(
                                                                   '删除离线章节？',
@@ -1390,7 +1491,7 @@ class _Shelf extends State<Bookshelf> {
                                                                     child: Text(
                                                                         '删除离线')),
                                                             ]),
-                                                  ]));
+                                                  ])));
                                         }))
                           ]);
                     }))));
@@ -1480,10 +1581,7 @@ class _Shelf extends State<Bookshelf> {
       lib.categories.any((c) => lib.categoryMeta(c)['isHidden'] == true);
 
   bool _isBookHidden(JsonMap b) {
-    if (lib.hiddenCategoriesUnlocked) return false;
-    final cats = lib.labels(b['id'] as int);
-    if (cats.isEmpty) return false;
-    return cats.every((c) => lib.categoryMeta(c)['isHidden'] == true);
+    return lib.isBookHidden(b['id'] as int);
   }
 
   ({String pin, bool corrupt, bool legacy}) _readCategoryPin() {
@@ -1572,11 +1670,10 @@ class _Shelf extends State<Bookshelf> {
 
   Future<void> _runLibraryUpdate() async {
     if (busy || _updatingLibrary) return;
-    final candidates = lib.books.where((b) {
-      final cats = lib.labels(b['id'] as int);
-      if (cats.isEmpty) return true;
-      return cats.any((c) => lib.categoryMeta(c)['includeInUpdate'] != false);
-    }).toList();
+    final candidates = lib.books
+        .where(
+            (b) => !_isBookHidden(b) && lib.includedInUpdates(b['id'] as int))
+        .toList();
     setState(() {
       busy = true;
       _updatingLibrary = true;
@@ -1606,7 +1703,7 @@ class _Shelf extends State<Bookshelf> {
           }
         } catch (e) {
           errors.add('$title：$e');
-          lib.recordUpdateError(title, e.toString());
+          lib.recordUpdateError(title, e.toString(), bookId: id);
         }
         if (mounted) {
           setState(() => _updateDone++);
@@ -1628,11 +1725,15 @@ class _Shelf extends State<Bookshelf> {
           !aborted &&
           mounted &&
           lib.notifyEnabled &&
+          SuwayomiService.instance.enableUpdateNotifications &&
           Platform.isWindows &&
           !_isWidgetTest) {
+        final hide = prefs.hideNotificationContent ||
+            (prefs.appLockEnabled && !prefs.appUnlocked);
         unawaited(SuwayomiWinNotify.showLibraryUpdateSummary(
           newChaptersCount: newChapters,
-          newMangaTitles: newTitles,
+          newMangaTitles: hide ? const [] : newTitles,
+          hideDetails: hide,
           errorCount: errors.length,
         ));
       }
@@ -1727,6 +1828,36 @@ class _Shelf extends State<Bookshelf> {
                 ])));
   }
 
+  Widget _chapterMenu(JsonMap ch, Widget child) {
+    final id = ch['id'] as int;
+    final bookId = ch['book'] as int;
+    final readAlready = ch['finished'] == 1;
+    final marked = ch['bookmark'] == 1;
+    return _actions({
+      '阅读章节': () => read(lib.book(bookId), id),
+      '作品详情': () => detail(lib.book(bookId)),
+      (marked ? '取消书签' : '添加书签'): () => lib.bookmark(id, !marked),
+      (readAlready ? '标为未读' : '标为已读'): () => lib.markChaptersRead([id], !readAlready),
+      if (ch['offline'] == null)
+        '下载章节': () {
+          final b = lib.book(bookId);
+          if (b['source'] == 'local') {
+            notice('本地章节无需下载');
+          } else {
+            lib.enqueueDownload(b, ch);
+          }
+        }
+      else
+        '删除离线文件': () async {
+          if (await confirm('删除离线文件？', '保留本章节的阅读进度和书签。') && mounted) {
+            await lib.deleteOffline(id);
+          }
+        },
+      if ((ch['visited'] as int? ?? 0) > 0)
+        '清除此章历史': () => lib.clearHistory(chapterId: id),
+    }, child);
+  }
+
   Future<void> _showBookContextMenu(
     BuildContext ctx,
     Offset position,
@@ -1743,10 +1874,11 @@ class _Shelf extends State<Bookshelf> {
               : a,
     );
     final overlay = Overlay.of(ctx).context.findRenderObject() as RenderBox;
+    final origin = overlay.globalToLocal(position);
     final choice = await showMenu<String>(
       context: ctx,
       position: RelativeRect.fromRect(
-        Rect.fromLTWH(position.dx, position.dy, 0, 0),
+        origin & Size.zero,
         Offset.zero & overlay.size,
       ),
       items: [
@@ -1775,6 +1907,7 @@ class _Shelf extends State<Bookshelf> {
       ],
     );
     if (!mounted || choice == null) return;
+    if (prefs.appLockEnabled && !prefs.appUnlocked) return;
     switch (choice) {
       case 'continue':
         if (newest != null) await read(book, newest['id'] as int);
@@ -1810,17 +1943,24 @@ class _Shelf extends State<Bookshelf> {
         (2, '历史', Icons.history),
         (3, '浏览', Icons.explore_outlined),
         (4, '离线与同步', Icons.cloud_sync_outlined),
+        (5, '下载队列', Icons.downloading_outlined),
+        (6, '阅读统计', Icons.insights),
+        (7, '更新日历', Icons.calendar_month_outlined),
       ];
       final picked = await showDialog<({String kind, int? tabIndex, JsonMap? book})>(
         context: context,
         builder: (_) => _QuickSwitcherDialog(
           tabs: tabEntries,
+          sources: lib.sources.where((s) => !lib.hiddenSources.contains(s['id'])).toList(),
           books: lib.books.where((b) => !_isBookHidden(b)).toList(),
         ),
       );
       if (!mounted || picked == null) return;
       if (picked.kind == 'tab' && picked.tabIndex != null) {
         final idx = picked.tabIndex!;
+        if (idx == 5) return await downloadQueuePanel();
+        if (idx == 6) return await statsPanel();
+        if (idx == 7) return await updateCalendarPanel();
         final cb = widget.onSelectTab;
         if (cb != null) {
           cb(idx);
@@ -1828,6 +1968,33 @@ class _Shelf extends State<Bookshelf> {
           final label = tabEntries.firstWhere((t) => t.$1 == idx).$2;
           notice('请使用侧边栏切换至「$label」');
         }
+      } else if (picked.kind == 'source' && picked.book != null && !busy) {
+        final selectedId = picked.book!['id'] as String?;
+        widget.onSelectTab?.call(3);
+        setState(() {
+          source = selectedId;
+          query.clear();
+          criteria = {};
+          latest = false;
+          _sourceSupportsLatest = true;
+          page = 0;
+          more = false;
+          results = [];
+        });
+        if (selectedId != null) {
+          lib.site(selectedId).then((info) {
+            if (!mounted || source != selectedId) return;
+            final supportsLatest = info['latest'] != false;
+            if (supportsLatest != _sourceSupportsLatest ||
+                (!supportsLatest && latest)) {
+              setState(() {
+                _sourceSupportsLatest = supportsLatest;
+                if (!supportsLatest) latest = false;
+              });
+            }
+          }).catchError((_) {});
+        }
+        await search();
       } else if (picked.kind == 'book' && picked.book != null) {
         await detail(picked.book!);
       }
@@ -1858,7 +2025,7 @@ class _Shelf extends State<Bookshelf> {
               final pageLabel = total > 0
                   ? '第 ${ch['page']} / $total 页'
                   : '继续阅读';
-              return SizedBox(
+              return _chapterMenu(ch, SizedBox(
                 width: 240,
                 child: Card(
                   clipBehavior: Clip.antiAlias,
@@ -1920,7 +2087,7 @@ class _Shelf extends State<Bookshelf> {
                     ),
                   ),
                 ),
-              );
+              ));
             },
           ),
         ),
@@ -1956,18 +2123,6 @@ class _Shelf extends State<Bookshelf> {
                 if (mounted) await detail(book);
               })));
 
-  Future<int?> _migrateBookSheet(JsonMap currentBook) =>
-      showModalBottomSheet<int>(
-          context: context,
-          isScrollControlled: true,
-          useSafeArea: true,
-          builder: (_) => FractionallySizedBox(
-              heightFactor: .88,
-              child: _MigrateBookSheet(
-                  library: lib,
-                  currentBook: currentBook,
-                  confirm: confirm)));
-
   Future<void> _manageSourcesDialog() => showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1995,7 +2150,10 @@ class _Shelf extends State<Bookshelf> {
                                   final sid = s['id'] as String;
                                   final isPinned = pinned.contains(sid);
                                   final isHidden = hidden.contains(sid);
-                                  return ListTile(
+                                  return _actions({
+                                    (isPinned ? '取消置顶' : '置顶图源'): () => lib.togglePinSource(sid),
+                                    '复制图源 ID': () => Clipboard.setData(ClipboardData(text: sid)),
+                                  }, ListTile(
                                       title: Text('${s['name']}'),
                                       subtitle: Text('${s['lang']} · $sid',
                                           maxLines: 1,
@@ -2032,7 +2190,7 @@ class _Shelf extends State<Bookshelf> {
                                                     });
                                                   }
                                                 }),
-                                          ]));
+                                          ])));
                                 }));
                       })),
               actions: [
@@ -2203,10 +2361,19 @@ class _Shelf extends State<Bookshelf> {
                 side: BorderSide(color: scheme.primary, width: 2.5))
             : null,
         child: GestureDetector(
-            onSecondaryTapUp: online || busy
-                ? null
-                : (details) =>
-                    _showBookContextMenu(ctx, details.globalPosition, b, chapters),
+            onSecondaryTapUp: busy ? null : (details) {
+              if (!online) {
+                _showBookContextMenu(ctx, details.globalPosition, b, chapters);
+                return;
+              }
+              _showActions(ctx, details.globalPosition, {
+                '加入书架': () => run(() async {
+                  await lib.add(b);
+                  notice('已加入书架');
+                }),
+                '复制标题': () => Clipboard.setData(ClipboardData(text: b['title'])),
+              });
+            },
             child: InkWell(
                 onLongPress: online || busy
                     ? null
@@ -2262,8 +2429,8 @@ class _Shelf extends State<Bookshelf> {
                                   spacing: 4,
                                   runSpacing: 4,
                                   children: [
-                                    if (showUnreadBadge && count > 0)
-                                      _badgePill(ctx, '$count',
+                                if (showUnreadBadge && count > 0)
+                                  _badgePill(ctx, '$count',
                                           bg: scheme.primary,
                                           fg: scheme.onPrimary),
                                     if (showDownloadedBadge &&
@@ -2367,14 +2534,26 @@ class _Shelf extends State<Bookshelf> {
   }
 
   Widget _updatesView() {
-    final all = lib.recent();
-    final filtered = all.where((ch) {
-      return switch (_updatesFilter) {
-        '未读' => ch['finished'] != 1,
-        '已下载' => ch['offline'] != null,
-        _ => true,
-      };
-    }).toList();
+    final unreadOnly = _updatesFilter == '未读';
+    final bookmarkedOnly = _updatesFilter == '已加书签';
+    final offlineOnly = _updatesFilter == '已下载';
+    final excludedScanlators = _updatesFilter == '排除屏蔽组'
+        ? lib.filteredScanlators
+        : const <String>{};
+    final totalCount = lib.recentCount(
+      unreadOnly: unreadOnly,
+      bookmarkedOnly: bookmarkedOnly,
+      offlineOnly: offlineOnly,
+      excludedScanlators: excludedScanlators,
+    );
+    final filtered = lib.recent(
+      unreadOnly: unreadOnly,
+      bookmarkedOnly: bookmarkedOnly,
+      offlineOnly: offlineOnly,
+      excludedScanlators: excludedScanlators,
+      limit: _updatesLimit,
+    );
+    final hasMore = filtered.length < totalCount;
     final entries = <({String? header, JsonMap? item})>[];
     String? currentHeader;
     for (final ch in filtered) {
@@ -2410,12 +2589,15 @@ class _Shelf extends State<Bookshelf> {
           runSpacing: 6,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            for (final f in const ['全部', '未读', '已下载'])
+            for (final f in const ['全部', '未读', '已下载', '已加书签', '排除屏蔽组'])
               ChoiceChip(
                   label: Text(f),
                   visualDensity: VisualDensity.compact,
                   selected: _updatesFilter == f,
-                  onSelected: (_) => setState(() => _updatesFilter = f)),
+                  onSelected: (_) => setState(() {
+                        _updatesFilter = f;
+                        _updatesLimit = _recentPageSize;
+                      })),
             TextButton.icon(
                 icon: const Icon(Icons.done_all, size: 18),
                 label: const Text('批量标为已读'),
@@ -2457,11 +2639,41 @@ class _Shelf extends State<Bookshelf> {
       const SizedBox(height: 6),
       Expanded(
           child: filtered.isEmpty
-              ? empty(Icons.collections_bookmark_outlined, '暂无更新记录',
-                  all.isEmpty ? '阅读或更新章节后会显示在这里。' : '当前筛选条件下没有章节。')
+              ? Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    empty(
+                        Icons.collections_bookmark_outlined,
+                        '暂无更新记录',
+                        _updatesFilter == '全部'
+                            ? '阅读或更新章节后会显示在这里。'
+                            : '当前筛选条件下没有章节。'),
+                    if (hasMore) ...[
+                      const SizedBox(height: 8),
+                      OutlinedButton(
+                        onPressed: () =>
+                            setState(() => _updatesLimit += _recentPageSize),
+                        child: Text('加载更多（已显示 ${filtered.length} / $totalCount）'),
+                      ),
+                    ],
+                  ],
+                )
               : ListView.builder(
-                  itemCount: entries.length,
+                  itemCount: entries.length + (hasMore ? 1 : 0),
                   itemBuilder: (ctx, i) {
+                    if (i == entries.length) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Center(
+                          child: OutlinedButton(
+                            onPressed: () => setState(
+                                () => _updatesLimit += _recentPageSize),
+                            child: Text(
+                                '加载更多（已显示 ${filtered.length} / $totalCount）'),
+                          ),
+                        ),
+                      );
+                    }
                     final entry = entries[i];
                     if (entry.header != null) {
                       return Padding(
@@ -2481,7 +2693,7 @@ class _Shelf extends State<Bookshelf> {
                     final pageLabel = visited == 0
                         ? (finished ? '已读' : '未读')
                         : '${ch['page']} / ${ch['total']}';
-                    return ListTile(
+                    return _chapterMenu(ch, ListTile(
                         leading: Icon(downloaded
                             ? Icons.offline_pin_outlined
                             : Icons.auto_stories),
@@ -2490,31 +2702,39 @@ class _Shelf extends State<Bookshelf> {
                         subtitle: Text(ch['name']?.toString() ?? '',
                             maxLines: 1, overflow: TextOverflow.ellipsis),
                         trailing: Text(pageLabel),
-                        onTap: () => read(lib.book(ch['book']), ch['id']));
+                        onTap: () => read(lib.book(ch['book']), ch['id'])));
                   })),
     ]);
   }
 
   Widget _historyView() {
-    final all = lib.recent(history: true, deduplicateBooks: true);
-    final q = _historyQuery.text.trim().toLowerCase();
-    final filtered = all.where((ch) {
-      if (q.isNotEmpty) {
-        final bookTitle = (ch['title']?.toString() ?? '').toLowerCase();
-        final chName = (ch['name']?.toString() ?? '').toLowerCase();
-        if (!bookTitle.contains(q) && !chName.contains(q)) return false;
-      }
-      final b = lib.book(ch['book'] as int);
-      return switch (_historyFilter) {
-        '未读完' => ch['finished'] != 1,
-        '不在书架' => b['favorite'] != 1,
-        _ => true,
-      };
-    }).toList();
+    final queryText = _historyQuery.text.trim();
+    final unfinishedOnly = _historyFilter == '未读完';
+    final unreadOnly = _historyFilter == '作品有未读';
+    final notInLibraryOnly = _historyFilter == '不在书架';
+    final totalCount = lib.recentCount(
+      history: true,
+      deduplicateBooks: true,
+      query: queryText,
+      unfinishedOnly: unfinishedOnly,
+      unreadOnly: unreadOnly,
+      notInLibraryOnly: notInLibraryOnly,
+    );
+    final filtered = lib.recent(
+      history: true,
+      deduplicateBooks: true,
+      query: queryText,
+      unfinishedOnly: unfinishedOnly,
+      unreadOnly: unreadOnly,
+      notInLibraryOnly: notInLibraryOnly,
+      limit: _historyLimit,
+    );
+    final hasMore = filtered.length < totalCount;
+    final hasActiveFilter = queryText.isNotEmpty || _historyFilter != '全部';
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       TextField(
           controller: _historyQuery,
-          onChanged: (_) => setState(() {}),
+          onChanged: (_) => setState(() => _historyLimit = _recentPageSize),
           decoration: InputDecoration(
               prefixIcon: const Icon(Icons.search),
               hintText: '搜索历史书名或章节名',
@@ -2527,28 +2747,101 @@ class _Shelf extends State<Bookshelf> {
                       icon: const Icon(Icons.clear),
                       onPressed: () {
                         _historyQuery.clear();
-                        setState(() {});
+                        setState(() => _historyLimit = _recentPageSize);
                       }))),
       const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 6, children: [
-        for (final f in const ['全部', '未读完', '不在书架'])
+        TextButton.icon(
+          icon: const Icon(Icons.checklist),
+          label: Text(_selectHistory ? '取消多选' : '历史多选'),
+          onPressed: () => setState(() {
+            _selectHistory = !_selectHistory;
+            _historyIds.clear();
+          }),
+        ),
+        if (_selectHistory) ...[
+          TextButton(
+              onPressed: () => setState(() {
+                    _historyIds.addAll(filtered.map((c) => c['book'] as int));
+                  }),
+              child: const Text('全选')),
+          TextButton(
+              onPressed: _historyIds.isEmpty
+                  ? null
+                  : () {
+                      lib.batchFavorite(
+                          _historyIds.where((id) => !lib.isBookHidden(id)),
+                          true);
+                      setState(() {
+                        _historyIds.clear();
+                        _selectHistory = false;
+                      });
+                    },
+              child: const Text('批量加入书架')),
+          TextButton(
+              onPressed: _historyIds.isEmpty
+                  ? null
+                  : () async {
+                      if (!await confirm(
+                              '清除所选历史？', '将清除所选作品的全部历史，保留收藏和离线文件。') ||
+                          !mounted) {
+                        return;
+                      }
+                      lib.clearBookHistories(_historyIds);
+                      setState(() {
+                        _historyIds.clear();
+                        _selectHistory = false;
+                      });
+                    },
+              child: Text('清除所选（${_historyIds.length}）')),
+        ],
+        for (final f in const ['全部', '未读完', '作品有未读', '不在书架'])
           ChoiceChip(
               label: Text(f),
               visualDensity: VisualDensity.compact,
               selected: _historyFilter == f,
-              onSelected: (_) => setState(() => _historyFilter = f)),
+              onSelected: (_) => setState(() {
+                    _historyFilter = f;
+                    _historyLimit = _recentPageSize;
+                  })),
       ]),
       const SizedBox(height: 6),
       Expanded(
           child: filtered.isEmpty
-              ? empty(Icons.history, all.isEmpty ? '暂无记录' : '没有匹配的历史记录',
-                  all.isEmpty ? '阅读章节后会显示在这里。' : '尝试调整搜索词或筛选条件。')
+              ? empty(Icons.history, hasActiveFilter ? '没有匹配的历史记录' : '暂无记录',
+                  hasActiveFilter ? '尝试调整搜索词或筛选条件。' : '阅读章节后会显示在这里。')
               : ListView.builder(
-                  itemCount: filtered.length,
+                  itemCount: filtered.length + (hasMore ? 1 : 0),
                   itemBuilder: (_, i) {
+                    if (i == filtered.length) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Center(
+                          child: OutlinedButton(
+                            onPressed: () => setState(
+                                () => _historyLimit += _recentPageSize),
+                            child: Text(
+                                '加载更多（已显示 ${filtered.length} / $totalCount）'),
+                          ),
+                        ),
+                      );
+                    }
                     final ch = filtered[i];
                     final bookId = ch['book'] as int;
-                    final b = lib.book(bookId);
+                    final hasBookCols = ch.containsKey('favorite') &&
+                        ch.containsKey('source') &&
+                        ch.containsKey('book_url') &&
+                        ch.containsKey('cover');
+                    final b = hasBookCols
+                        ? <String, dynamic>{
+                            'id': bookId,
+                            'title': ch['title'],
+                            'favorite': ch['favorite'],
+                            'source': ch['source'],
+                            'url': ch['book_url'],
+                            'cover': ch['cover'],
+                          }
+                        : lib.book(bookId);
                     final isFav = b['favorite'] == 1;
                     final visited = ch['visited'] as int? ?? 0;
                     final subtitle = visited > 0
@@ -2556,7 +2849,23 @@ class _Shelf extends State<Bookshelf> {
                         : ch['name'] as String;
                     final pageLabel =
                         visited == 0 ? '未读' : '${ch['page']} / ${ch['total']}';
-                    return ListTile(
+                    if (_selectHistory) {
+                      return CheckboxListTile(
+                        title: Text(ch['title'],
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(subtitle,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        value: _historyIds.contains(bookId),
+                        onChanged: (v) => setState(() {
+                          if (v == true) {
+                            _historyIds.add(bookId);
+                          } else {
+                            _historyIds.remove(bookId);
+                          }
+                        }),
+                      );
+                    }
+                    return _chapterMenu(ch, ListTile(
                         leading: const Icon(Icons.history),
                         title: Text(ch['title']?.toString() ?? '',
                             maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -2586,7 +2895,7 @@ class _Shelf extends State<Bookshelf> {
                               onPressed: () =>
                                   lib.clearHistory(bookId: bookId)),
                         ]),
-                        onTap: () => read(b, ch['id']));
+                        onTap: () => read(b, ch['id'])));
                   })),
     ]);
   }
@@ -2594,26 +2903,41 @@ class _Shelf extends State<Bookshelf> {
   Widget recent({bool offline = false}) {
     if (!offline && tab == 1) return _updatesView();
     if (!offline && tab == 2) return _historyView();
-    final items = lib.recent(history: false, offline: offline);
+    final totalCount = lib.recentCount(history: false, offline: offline);
+    final items =
+        lib.recent(history: false, offline: offline, limit: _offlineLimit);
+    final hasMore = items.length < totalCount;
     if (items.isEmpty) {
       return empty(Icons.collections_bookmark_outlined, '暂无记录',
           offline ? '打开在线漫画目录，点击章节右侧的下载按钮。' : '阅读或更新章节后会显示在这里。');
     }
     return ListView.builder(
-        itemCount: items.length,
+        itemCount: items.length + (hasMore ? 1 : 0),
         itemBuilder: (_, i) {
+          if (i == items.length) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: OutlinedButton(
+                  onPressed: () =>
+                      setState(() => _offlineLimit += _recentPageSize),
+                  child: Text('加载更多（已显示 ${items.length} / $totalCount）'),
+                ),
+              ),
+            );
+          }
           final ch = items[i];
           final visited = ch['visited'] as int? ?? 0;
           final pageLabel =
               visited == 0 ? '未读' : '${ch['page']} / ${ch['total']}';
-          return ListTile(
+          return _chapterMenu(ch, ListTile(
               leading: Icon(offline
                   ? Icons.offline_pin_outlined
                   : Icons.auto_stories),
               title: Text(ch['title']),
               subtitle: Text(ch['name'] as String),
               trailing: Text(pageLabel),
-              onTap: () => read(lib.book(ch['book']), ch['id']));
+              onTap: () => read(lib.book(ch['book']), ch['id'])));
         });
   }
 
@@ -2645,6 +2969,10 @@ class _Shelf extends State<Bookshelf> {
                 onPressed: busy ? null : _globalSearchSheet,
                 icon: const Icon(Icons.travel_explore),
                 label: const Text('聚合搜索')),
+            OutlinedButton.icon(
+                onPressed: busy ? null : migrationCenter,
+                icon: const Icon(Icons.swap_horiz),
+                label: const Text('迁移中心')),
             IconButton(
                 tooltip: '配置聚合搜索图源与优先级',
                 onPressed: busy ? null : searchSourcesConfig,
@@ -2679,10 +3007,23 @@ class _Shelf extends State<Bookshelf> {
                             query.clear();
                             criteria = {};
                             latest = false;
+                            _sourceSupportsLatest = true;
                             page = 0;
                             more = false;
                             results = [];
                           });
+                          final selectedId = s['id'] as String;
+                          lib.site(selectedId).then((info) {
+                            if (!mounted || source != selectedId) return;
+                            final supportsLatest = info['latest'] != false;
+                            if (supportsLatest != _sourceSupportsLatest ||
+                                (!supportsLatest && latest)) {
+                              setState(() {
+                                _sourceSupportsLatest = supportsLatest;
+                                if (!supportsLatest) latest = false;
+                              });
+                            }
+                          }).catchError((_) {});
                           search();
                         })
           ]))),
@@ -2733,17 +3074,19 @@ class _Shelf extends State<Bookshelf> {
                         }
                       }),
               icon: const Icon(Icons.logout)),
-          FilterChip(
-              label: const Text('最新'),
-              selected: latest,
-              onSelected: busy
-                  ? null
-                  : (v) {
-                      latest = v;
-                      criteria = {};
-                      query.clear();
-                      search();
-                    }),
+          Tooltip(
+              message: _sourceSupportsLatest ? '' : '当前图源不支持最新列表',
+              child: FilterChip(
+                  label: const Text('最新'),
+                  selected: _sourceSupportsLatest && latest,
+                  onSelected: busy || !_sourceSupportsLatest
+                      ? null
+                      : (v) {
+                          latest = v;
+                          criteria = {};
+                          query.clear();
+                          search();
+                        })),
         ]),
         TextField(
             controller: query,
@@ -2814,10 +3157,15 @@ class _Shelf extends State<Bookshelf> {
   }
 
   @override
-  Widget build(BuildContext context) => CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
-            _quickSwitcher,
+  Widget build(BuildContext context) => Focus(
+      onKeyEvent: (_, event) {
+        if (event is! KeyDownEvent || !_globalInputActive) {
+          return KeyEventResult.ignored;
+        }
+        final action = InputControlConfig.instance.matchKeyEvent(event, inReader: false);
+        if (action == null) return KeyEventResult.ignored;
+        _handleAction(action);
+        return KeyEventResult.handled;
       },
       child: Focus(
           autofocus: true,
@@ -2839,15 +3187,15 @@ class _Shelf extends State<Bookshelf> {
                             includeCategories.isEmpty &&
                             excludeCategories.isEmpty;
                         final continueItems = showContinue
-                            ? lib
-                                .recent(history: true, deduplicateBooks: true)
-                                .where((ch) =>
-                                    !_isBookHidden(lib.book(ch['book'] as int)))
-                                .toList()
+                            ? lib.recent(
+                                history: true,
+                                deduplicateBooks: true,
+                                limit: 8,
+                              )
                             : const <JsonMap>[];
-                        return Padding(
+                            return Padding(
                             padding: const EdgeInsets.fromLTRB(22, 18, 22, 12),
-                            child: Column(
+                                child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Row(children: [
@@ -2878,8 +3226,8 @@ class _Shelf extends State<Bookshelf> {
                                                       IconButton(
                                                           tooltip: lib
                                                                   .hiddenCategoriesUnlocked
-                                                              ? '锁定隐藏分类'
-                                                              : '解锁隐藏分类',
+                                                                      ? '锁定隐藏分类'
+                                                                      : '解锁隐藏分类',
                                                           onPressed: () async {
                                                             if (lib
                                                                 .hiddenCategoriesUnlocked) {
@@ -2949,10 +3297,10 @@ class _Shelf extends State<Bookshelf> {
                                                             : () {
                                                                 final pool = (lib
                                                                         .downloadedOnly
-                                                                    ? lib
-                                                                        .filtered()
+                                                                            ? lib
+                                                                                .filtered()
                                                                     : lib.books)
-                                                                    .where((b) =>
+                                                                        .where((b) =>
                                                                         !_isBookHidden(
                                                                             b))
                                                                     .toList();
@@ -3023,7 +3371,7 @@ class _Shelf extends State<Bookshelf> {
                                                     IconButton(
                                                         tooltip: '批量管理',
                                                         isSelected: _selectMode,
-                                                        selectedIcon:
+                                                            selectedIcon:
                                                             const Icon(
                                                                 Icons.checklist),
                                                         onPressed: () =>
@@ -3037,12 +3385,19 @@ class _Shelf extends State<Bookshelf> {
                                                             }),
                                                         icon: const Icon(
                                                             Icons.checklist)),
-                                                    IconButton(
-                                                        tooltip: '分类与筛选',
-                                                        onPressed:
-                                                            libraryFilters,
+                                                        IconButton(
+                                                            tooltip: '分类与筛选',
+                                                            onPressed:
+                                                                libraryFilters,
                                                         icon: const Icon(
                                                             Icons.filter_list)),
+                                                    IconButton(
+                                                        tooltip: '迁移中心',
+                                                        onPressed: busy
+                                                            ? null
+                                                            : migrationCenter,
+                                                        icon: const Icon(
+                                                            Icons.swap_horiz)),
                                                     IconButton(
                                                         tooltip: '导入漫画目录',
                                                         onPressed: busy
@@ -3069,7 +3424,7 @@ class _Shelf extends State<Bookshelf> {
                                           tooltip: '清空历史',
                                           onPressed: () async {
                                             if (await confirm('清空阅读历史？',
-                                                '将清除所有书籍的阅读记录，保留书架、书签和离线文件。')) {
+                                                '将清除所有内置原生书籍的阅读记录，保留书架、书签和离线文件；非原生图源历史不受影响。')) {
                                               lib.clearHistory();
                                               notice('已清空阅读历史');
                                             }
@@ -3139,21 +3494,21 @@ class _Shelf extends State<Bookshelf> {
                             if (lib.downloadedOnly)
                               Padding(
                                   padding: const EdgeInsets.only(top: 6),
-                                  child: Align(
+                                              child: Align(
                                       alignment: Alignment.centerLeft,
-                                      child: InputChip(
-                                          avatar: const Icon(
+                                                  child: InputChip(
+                                                      avatar: const Icon(
                                               Icons.offline_pin_outlined,
-                                              size: 16),
+                                                          size: 16),
                                           label: const Text('仅限已下载内容'),
-                                          deleteButtonTooltipMessage:
-                                              '关闭仅限已下载',
-                                          onDeleted: () {
+                                                      deleteButtonTooltipMessage:
+                                                          '关闭仅限已下载',
+                                                      onDeleted: () {
                                             lib.setDownloadedOnly(false);
-                                            setState(() {});
-                                          }))),
-                            if (continueItems.isNotEmpty)
-                              _continueReadingStrip(continueItems),
+                                                        setState(() {});
+                                                      }))),
+                                        if (continueItems.isNotEmpty)
+                                          _continueReadingStrip(continueItems),
                             if (_selectMode) _batchBar(visibleBooks),
                           ],
                           if (tab == 4)
@@ -3175,9 +3530,9 @@ class _Shelf extends State<Bookshelf> {
                                         if (path == null ||
                                             !mounted ||
                                             !await confirm('导入旧书架？',
-                                                '仅添加缺失的在线收藏。同图源、同 URL 的已有漫画保持不变。插件、文件和账号需要另行配置。')) {
-                                          return;
-                                        }
+                                                              '仅添加缺失的在线收藏。同图源、同 URL 的已有漫画保持不变。插件、文件和账号需要另行配置。')) {
+                                                        return;
+                                                      }
                                         final result =
                                             await lib.importBackup(path);
                                         notice(
@@ -3204,11 +3559,11 @@ class _Shelf extends State<Bookshelf> {
                             ListTile(
                               leading:
                                   const Icon(Icons.cleaning_services_outlined),
-                              title: const Text('清理图片与封面缓存'),
+                                            title: const Text('清理图片与封面缓存'),
                               subtitle: const Text('清理在线页面与封面磁盘缓存，不影响已下载章节'),
-                              onTap: busy
-                                  ? null
-                                  : () => run(() async {
+                                            onTap: busy
+                                                ? null
+                                                : () => run(() async {
                                         final count =
                                             await lib.clearImageCache();
                                         notice(count > 0
@@ -3218,34 +3573,34 @@ class _Shelf extends State<Bookshelf> {
                             ),
                             ListTile(
                               leading: const Icon(Icons.bar_chart_outlined),
-                              title: const Text('阅读统计'),
+                                            title: const Text('阅读统计'),
                               subtitle: const Text('查看藏书概况与近 14 天阅读趋势'),
                               trailing: const Icon(Icons.chevron_right),
-                              onTap: statsPanel,
-                            ),
-                            ListTile(
+                                            onTap: statsPanel,
+                                          ),
+                                          ListTile(
                               leading: const Icon(Icons.copy_all_outlined),
-                              title: const Text('重复漫画检测'),
+                                            title: const Text('重复漫画检测'),
                               subtitle: const Text('查找书架中可能重复的条目'),
                               trailing: const Icon(Icons.chevron_right),
-                              onTap: duplicatesPanel,
-                            ),
-                            ListTile(
+                                            onTap: duplicatesPanel,
+                                          ),
+                                          ListTile(
                               leading: const Icon(Icons.downloading_outlined),
-                              title: const Text('下载队列'),
-                              subtitle: Text(
-                                  '${lib.downloadQueue.length} 项任务${lib.downloadsPaused ? ' · 已暂停' : ''}'),
+                                            title: const Text('下载队列'),
+                                            subtitle: Text(
+                                                '${lib.downloadQueue.length} 项任务${lib.downloadsPaused ? ' · 已暂停' : ''}'),
                               trailing: const Icon(Icons.chevron_right),
-                              onTap: downloadQueuePanel,
-                            ),
-                            const ListTile(
-                                title: Text('已下载章节'),
+                                            onTap: downloadQueuePanel,
+                                          ),
+                                          const ListTile(
+                                              title: Text('已下载章节'),
                                 subtitle: Text('本机 SQLite 漫画库 · 在线图源按需加载')),
                             SizedBox(height: 320, child: recent(offline: true)),
-                          ]))
-                          else
-                          Expanded(
-                              child: switch (tab) {
+                                        ]))
+                                      else
+                                        Expanded(
+                                            child: switch (tab) {
                             0 => lib.option('ui.viewMode', 'grid') == 'list'
                                 ? bookList(visibleBooks)
                                 : grid(visibleBooks),
@@ -3257,7 +3612,8 @@ class _Shelf extends State<Bookshelf> {
 }
 
 class _QuickSwitcherDialog extends StatefulWidget {
-  const _QuickSwitcherDialog({required this.tabs, required this.books});
+  const _QuickSwitcherDialog({required this.tabs, required this.books, required this.sources});
+  final List<JsonMap> sources;
   final List<(int, String, IconData)> tabs;
   final List<JsonMap> books;
 
@@ -3285,7 +3641,9 @@ class _QuickSwitcherDialogState extends State<_QuickSwitcherDialog> {
             q.isEmpty ||
             (b['title']?.toString() ?? '').toLowerCase().contains(q))
         .toList();
-    final total = matchedTabs.length + matchedBooks.length;
+    final matchedSources = widget.sources.where((s) =>
+        (s['name'] as String).toLowerCase().contains(q)).toList();
+    final total = matchedTabs.length + matchedBooks.length + matchedSources.length;
 
     void submitFirst() {
       if (matchedTabs.isNotEmpty) {
@@ -3298,6 +3656,8 @@ class _QuickSwitcherDialogState extends State<_QuickSwitcherDialog> {
           context,
           (kind: 'book', tabIndex: null, book: matchedBooks.first),
         );
+      } else if (matchedSources.isNotEmpty) {
+        Navigator.pop(context, (kind: 'source', tabIndex: null, book: matchedSources.first));
       }
     }
 
@@ -3321,7 +3681,7 @@ class _QuickSwitcherDialogState extends State<_QuickSwitcherDialog> {
                       onSubmitted: (_) => submitFirst(),
                       decoration: const InputDecoration(
                         prefixIcon: Icon(Icons.bolt_outlined),
-                        hintText: '搜索页面或书架漫画…',
+                        hintText: '搜索页面、操作、漫画或图源…',
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
@@ -3352,15 +3712,28 @@ class _QuickSwitcherDialogState extends State<_QuickSwitcherDialog> {
                               dense: true,
                               leading: Icon(t.$3),
                               title: Text(t.$2),
-                              subtitle: const Text('页面'),
+                              subtitle: Text(t.$1 < 5 ? '页面' : '操作'),
                               onTap: () => Navigator.pop(
                                 ctx,
                                 (kind: 'tab', tabIndex: t.$1, book: null),
                               ),
                             );
                           }
+                          if (i >= matchedTabs.length + matchedBooks.length) {
+                            final item = matchedSources[i - matchedTabs.length - matchedBooks.length];
+                            return ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.public),
+                              title: Text(item['name']),
+                              subtitle: const Text('图源'),
+                              onTap: () => Navigator.pop(ctx, (kind: 'source', tabIndex: null, book: item)),
+                            );
+                          }
                           final b = matchedBooks[i - matchedTabs.length];
-                          return ListTile(
+                          return _actions({
+                            '打开详情': () => Navigator.pop(ctx, (kind: 'book', tabIndex: null, book: b)),
+                            '复制标题': () => Clipboard.setData(ClipboardData(text: b['title'])),
+                          }, ListTile(
                             dense: true,
                             leading: const Icon(Icons.menu_book_outlined),
                             title: Text(
@@ -3373,7 +3746,7 @@ class _QuickSwitcherDialogState extends State<_QuickSwitcherDialog> {
                               ctx,
                               (kind: 'book', tabIndex: null, book: b),
                             ),
-                          );
+                          ));
                         },
                       ),
               ),
@@ -3438,18 +3811,29 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
   bool _opening = false;
   bool _searched = false;
   String? _error;
+  String _filter = '全部可见';
+  int _searchGen = 0;
   List<({JsonMap source, List<JsonMap> items, String? error})> _groups =
       const [];
 
   @override
   void dispose() {
+    _searchGen++;
     _controller.dispose();
     super.dispose();
   }
 
+  void _stopSearch() {
+    _searchGen++;
+    if (mounted) {
+      setState(() => _searching = false);
+    }
+  }
+
   Future<void> _submit() async {
     final term = _controller.text.trim();
-    if (term.isEmpty || _searching) return;
+    if (term.isEmpty) return;
+    final token = ++_searchGen;
     setState(() {
       _searching = true;
       _searched = true;
@@ -3457,14 +3841,25 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
       _groups = const [];
     });
     try {
-      final res = await widget.library.globalSearch(term);
-      if (!mounted) return;
-      setState(() => _groups = res);
+      await for (final entry in widget.library.globalSearchStream(
+        term,
+        isCancelled: () => !mounted || token != _searchGen,
+      )) {
+        if (!mounted || token != _searchGen) return;
+        setState(() {
+          _groups = [
+            ..._groups,
+            (source: entry.source, items: entry.items, error: entry.error),
+          ];
+        });
+      }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || token != _searchGen) return;
       setState(() => _error = e.toString());
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && token == _searchGen) {
+        setState(() => _searching = false);
+      }
     }
   }
 
@@ -3489,6 +3884,14 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
   @override
   Widget build(BuildContext context) {
     final hasSources = widget.library.sources.isNotEmpty;
+    final pinned = widget.library.pinnedSources;
+    final displayedGroups = switch (_filter) {
+      '已置顶' => _groups
+          .where((g) => pinned.contains(g.source['id']))
+          .toList(),
+      '仅有结果' => _groups.where((g) => g.items.isNotEmpty).toList(),
+      _ => _groups,
+    };
     return Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
         child: Column(children: [
@@ -3513,11 +3916,28 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
                         hintText: '输入关键词搜索全部已安装图源',
                         border: OutlineInputBorder()))),
             const SizedBox(width: 8),
-            FilledButton.icon(
-                onPressed: _searching || !hasSources ? null : _submit,
-                icon: const Icon(Icons.search),
-                label: const Text('搜索')),
+            if (_searching)
+              OutlinedButton.icon(
+                  onPressed: _stopSearch,
+                  icon: const Icon(Icons.stop),
+                  label: const Text('停止搜索'))
+            else
+              FilledButton.icon(
+                  onPressed: !hasSources ? null : _submit,
+                  icon: const Icon(Icons.search),
+                  label: const Text('搜索')),
           ]),
+          const SizedBox(height: 8),
+          Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(spacing: 8, runSpacing: 6, children: [
+                for (final f in const ['全部可见', '已置顶', '仅有结果'])
+                  ChoiceChip(
+                      label: Text(f),
+                      visualDensity: VisualDensity.compact,
+                      selected: _filter == f,
+                      onSelected: (_) => setState(() => _filter = f)),
+              ])),
           if (_searching || _opening) ...[
             const SizedBox(height: 8),
             const LinearProgressIndicator(),
@@ -3531,16 +3951,21 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
                           child: Text(_error!,
                               style: TextStyle(
                                   color: Theme.of(context).colorScheme.error)))
-                      : _searching
-                          ? const Center(child: Text('正在跨图源搜索…'))
-                          : !_searched
-                              ? const Center(child: Text('输入关键词后点击搜索'))
-                              : _groups.isEmpty
-                                  ? const Center(child: Text('没有返回结果'))
+                      : !_searched
+                          ? const Center(child: Text('输入关键词后点击搜索'))
+                          : _groups.isEmpty
+                              ? Center(
+                                  child: Text(
+                                      _searching ? '正在跨图源搜索…' : '没有返回结果'))
+                              : displayedGroups.isEmpty
+                                  ? Center(
+                                      child: Text(_searching
+                                          ? '正在跨图源搜索，当前筛选条件下暂无结果…'
+                                          : '当前筛选条件下没有结果'))
                                   : ListView.builder(
-                                      itemCount: _groups.length,
+                                      itemCount: displayedGroups.length,
                                       itemBuilder: (ctx, i) {
-                                        final entry = _groups[i];
+                                        final entry = displayedGroups[i];
                                         final src = entry.source;
                                         return Padding(
                                             padding: const EdgeInsets.only(
@@ -3581,9 +4006,9 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
                                                     SizedBox(
                                                         height: 210,
                                                         child: ListView.separated(
-                                                            scrollDirection:
+                                                                scrollDirection:
                                                                 Axis.horizontal,
-                                                            itemCount: entry
+                                                                itemCount: entry
                                                                 .items.length,
                                                             separatorBuilder:
                                                                 (_, __) =>
@@ -3600,18 +4025,21 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
                                                                 'source':
                                                                     src['id'],
                                                               };
-                                                              return SizedBox(
+                                                              return _actions({
+                                                                if (!_opening) '预览详情': () => _openItem(src, item),
+                                                                '复制标题': () => Clipboard.setData(ClipboardData(text: item['title'])),
+                                                              }, SizedBox(
                                                                   width: 126,
-                                                                  child: Card(
+                                                                      child: Card(
                                                                       clipBehavior:
                                                                           Clip.antiAlias,
                                                                       margin: EdgeInsets
                                                                           .zero,
-                                                                      child: InkWell(
+                                                                          child: InkWell(
                                                                           onTap: _opening
                                                                               ? null
                                                                               : () => _openItem(src, item),
-                                                                          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                                                                              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                                                                             Expanded(
                                                                                 child: IgnorePointer(
                                                                                     child: _Cover(
@@ -3628,223 +4056,10 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
                                                                                     maxLines: 2,
                                                                                     overflow: TextOverflow.ellipsis,
                                                                                     style: Theme.of(ctx).textTheme.bodySmall)),
-                                                                          ]))));
+                                                                          ])))));
                                                             })),
                                                 ]));
                                       })),
-        ]));
-  }
-}
-
-class _MigrateBookSheet extends StatefulWidget {
-  const _MigrateBookSheet({
-    required this.library,
-    required this.currentBook,
-    required this.confirm,
-  });
-  final Library library;
-  final JsonMap currentBook;
-  final Future<bool> Function(String title, String body) confirm;
-  @override
-  State<_MigrateBookSheet> createState() => _MigrateBookSheetState();
-}
-
-class _MigrateBookSheetState extends State<_MigrateBookSheet> {
-  late final TextEditingController _controller;
-  bool _searching = false;
-  bool _migrating = false;
-  String? _error;
-  List<({JsonMap source, List<JsonMap> items, String? error})> _groups =
-      const [];
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(
-        text: widget.currentBook['title']?.toString() ?? '');
-    if (_controller.text.trim().isNotEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _submit();
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final term = _controller.text.trim();
-    if (term.isEmpty || _searching) return;
-    setState(() {
-      _searching = true;
-      _error = null;
-      _groups = const [];
-    });
-    try {
-      final currentSource = widget.currentBook['source'];
-      final res = await widget.library.globalSearch(term);
-      if (!mounted) return;
-      setState(() => _groups =
-          res.where((g) => g.source['id'] != currentSource).toList());
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = e.toString());
-    } finally {
-      if (mounted) setState(() => _searching = false);
-    }
-  }
-
-  Future<void> _selectCandidate(JsonMap source, JsonMap item) async {
-    if (_migrating) return;
-    final ok = await widget.confirm(
-      '迁移到「${source['name']}」？',
-      '将把「${widget.currentBook['title']}」迁移到「${item['title']}」，保留收藏、分类及可匹配的阅读进度。',
-    );
-    if (!ok || !mounted) return;
-    setState(() => _migrating = true);
-    try {
-      final candidate = <String, dynamic>{...item, 'source': source['id']};
-      final newId = await widget.library
-          .migrateBook(widget.currentBook['id'] as int, candidate);
-      if (mounted) Navigator.pop(context, newId);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(e.toString())));
-    } finally {
-      if (mounted) setState(() => _migrating = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final otherSources = widget.library.sources
-        .where((s) => s['id'] != widget.currentBook['source'])
-        .toList();
-    return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-        child: Column(children: [
-          Row(children: [
-            Expanded(
-                child: Text('跨图源迁移 · ${widget.currentBook['title']}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge)),
-            IconButton(
-                tooltip: '关闭',
-                onPressed: () => Navigator.pop(context),
-                icon: const Icon(Icons.close)),
-          ]),
-          const SizedBox(height: 8),
-          Row(children: [
-            Expanded(
-                child: TextField(
-                    controller: _controller,
-                    onSubmitted: (_) => _submit(),
-                    decoration: const InputDecoration(
-                        prefixIcon: Icon(Icons.swap_horiz),
-                        hintText: '搜索目标图源中的对应作品',
-                        border: OutlineInputBorder()))),
-            const SizedBox(width: 8),
-            FilledButton.icon(
-                onPressed: _searching || otherSources.isEmpty ? null : _submit,
-                icon: const Icon(Icons.search),
-                label: const Text('搜索')),
-          ]),
-          if (_searching || _migrating) ...[
-            const SizedBox(height: 8),
-            const LinearProgressIndicator(),
-          ],
-          const SizedBox(height: 8),
-          Expanded(
-              child: otherSources.isEmpty
-                  ? const Center(child: Text('没有其他已安装的在线图源可供迁移'))
-                  : _error != null
-                      ? Center(
-                          child: Text(_error!,
-                              style: TextStyle(
-                                  color: Theme.of(context).colorScheme.error)))
-                      : _searching
-                          ? const Center(child: Text('正在其他图源中搜索候选作品…'))
-                          : _groups.isEmpty
-                              ? const Center(child: Text('未找到其他图源的匹配结果'))
-                              : ListView.builder(
-                                  itemCount: _groups.length,
-                                  itemBuilder: (ctx, i) {
-                                    final entry = _groups[i];
-                                    final src = entry.source;
-                                    return Padding(
-                                        padding:
-                                            const EdgeInsets.only(bottom: 12),
-                                        child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                  '${src['name']} · ${src['lang']} (${entry.error != null ? '失败' : '${entry.items.length} 条'})',
-                                                  style: Theme.of(ctx)
-                                                      .textTheme
-                                                      .titleSmall),
-                                              const SizedBox(height: 4),
-                                              if (entry.error != null)
-                                                Text(entry.error!,
-                                                    style: TextStyle(
-                                                        color: Theme.of(ctx)
-                                                            .colorScheme
-                                                            .error,
-                                                        fontSize: 12))
-                                              else
-                                                for (final item in entry.items)
-                                                  ListTile(
-                                                      contentPadding:
-                                                          EdgeInsets.zero,
-                                                      leading: SizedBox(
-                                                          width: 40,
-                                                          height: 56,
-                                                          child: ClipRRect(
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          4),
-                                                              child: IgnorePointer(
-                                                                  child: _Cover(
-                                                                      key: ValueKey([
-                                                                        'mig',
-                                                                        src['id'],
-                                                                        item['url'],
-                                                                        item['cover']
-                                                                      ].join(
-                                                                          '|')),
-                                                                      library: widget
-                                                                          .library,
-                                                                      book: <String,
-                                                                          dynamic>{
-                                                                        ...item,
-                                                                        'source':
-                                                                            src['id']
-                                                                      })))),
-                                                      title: Text(
-                                                          item['title']
-                                                                  ?.toString() ??
-                                                              '',
-                                                          maxLines: 2,
-                                                          overflow: TextOverflow
-                                                              .ellipsis),
-                                                      subtitle: Text(
-                                                          '${src['name']} · 点击迁移至此'),
-                                                      trailing: const Icon(
-                                                          Icons.swap_horiz),
-                                                      onTap: _migrating
-                                                          ? null
-                                                          : () =>
-                                                              _selectCandidate(
-                                                                  src, item)),
-                                            ]));
-                                  })),
         ]));
   }
 }

@@ -5,7 +5,6 @@ import 'dart:convert' as convert;
 import 'package:pica_comic/network/picacg_network/headers.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/pages/pre_search_page.dart';
-import '../../base.dart';
 import '../../foundation/app.dart';
 import '../../foundation/log.dart';
 import '../app_dio.dart';
@@ -36,9 +35,15 @@ class PicacgNetwork {
 
   Profile? user;
 
+  static String _mediaUrl(Map media) {
+    final String server = media['fileServer'];
+    final String path = media['path'];
+    return '$server/static/$path';
+  }
+
   Future<Res<Map<String, dynamic>>> get(String url,
       {CacheExpiredTime expiredTime = CacheExpiredTime.short,
-      bool log = true}) async {
+      bool log = true, bool allowRetry = true}) async {
     if (token == "") {
       await Future.delayed(const Duration(milliseconds: 500));
       return const Res(null, errorMessage: "未登录");
@@ -57,11 +62,13 @@ class PicacgNetwork {
         var jsonResponse = convert.jsonDecode(res.data) as Map<String, dynamic>;
         return Res(null, errorMessage: jsonResponse["message"]);
       } else if (res.statusCode == 401) {
+        if (!allowRetry) return const Res.error("登录失效");
         var reLogin = await loginFromAppdata();
         if (reLogin.error) {
           return const Res(null, errorMessage: "登录失效且重新登录失败");
         } else {
-          return get(url, expiredTime: expiredTime);
+          return await get(url,
+              expiredTime: expiredTime, log: log, allowRetry: false);
         }
       } else {
         return Res(null, errorMessage: "Invalid Status Code ${res.statusCode}");
@@ -83,7 +90,7 @@ class PicacgNetwork {
   }
 
   Future<Res<Map<String, dynamic>>> post(
-      String url, Map<String, dynamic>? data) async {
+      String url, Map<String, dynamic>? data, {bool allowRetry = true}) async {
     var api = "https://picaapi.picacomic.com";
     if (token == "" &&
         url != '$api/auth/sign-in' &&
@@ -116,11 +123,14 @@ class PicacgNetwork {
             convert.jsonDecode(res.data!) as Map<String, dynamic>;
         return Res(null, errorMessage: jsonResponse["message"]);
       } else if (res.statusCode == 401) {
+        if (!allowRetry || url == '$api/auth/sign-in' || url == '$api/auth/register') {
+          return const Res.error("登录失效");
+        }
         var reLogin = await loginFromAppdata();
         if (reLogin.error) {
           return const Res(null, errorMessage: "登录失效且重新登录失败");
         } else {
-          return post(url, data);
+          return await post(url, data, allowRetry: false);
         }
       } else {
         return Res(null, errorMessage: "Invalid Status Code ${res.statusCode}");
@@ -173,9 +183,9 @@ class PicacgNetwork {
   }
 
   ///获取用户信息
-  Future<Res<Profile>> getProfile([bool log = true]) async {
+  Future<Res<Profile>> getProfile([bool log = true, bool allowRetry = true]) async {
     var response = await get("$apiUrl/users/profile",
-        expiredTime: CacheExpiredTime.no, log: log);
+        expiredTime: CacheExpiredTime.no, log: log, allowRetry: allowRetry);
     if (response.error) {
       return Res(null, errorMessage: response.errorMessage);
     }
@@ -185,7 +195,7 @@ class PicacgNetwork {
     if (res["avatar"] == null) {
       url = defaultAvatarUrl;
     } else {
-      url = res["avatar"]["fileServer"] + "/static/" + res["avatar"]["path"];
+      url = _mediaUrl(res["avatar"]);
     }
     var p = Profile(
         res["_id"],
@@ -301,9 +311,7 @@ class PicacgNetwork {
               res["data"]["comics"]["docs"][i]["author"] ?? "Unknown",
               int.parse(
                   res["data"]["comics"]["docs"][i]["likesCount"].toString()),
-              res["data"]["comics"]["docs"][i]["thumb"]["fileServer"] +
-                  "/static/" +
-                  res["data"]["comics"]["docs"][i]["thumb"]["path"],
+              _mediaUrl(res["data"]["comics"]["docs"][i]["thumb"]),
               res["data"]["comics"]["docs"][i]["_id"],
               tags,
               pages: res["data"]["comics"]["docs"][i]["pagesCount"]);
@@ -349,9 +357,7 @@ class PicacgNetwork {
       if (res["data"]["comic"]["_creator"]["avatar"] == null) {
         url = defaultAvatarUrl;
       } else {
-        url = res["data"]["comic"]["_creator"]["avatar"]["fileServer"] +
-            "/static/" +
-            res["data"]["comic"]["_creator"]["avatar"]["path"];
+        url = _mediaUrl(res["data"]["comic"]["_creator"]["avatar"]);
       }
       var creator = Profile(
           res["data"]["comic"]["_creator"]["_id"],
@@ -376,10 +382,7 @@ class PicacgNetwork {
           creator,
           res["data"]["comic"]["title"] ?? "Unknown",
           res["data"]["comic"]["description"] ?? "无",
-          res["data"]["comic"]["thumb"]["fileServer"] +
-                  "/static/" +
-                  res["data"]["comic"]["thumb"]["path"] ??
-              "",
+          _mediaUrl(res["data"]["comic"]["thumb"]),
           res["data"]["comic"]["author"] ?? "Unknown",
           res["data"]["comic"]["chineseTeam"] ?? "Unknown",
           categories,
@@ -442,10 +445,7 @@ class PicacgNetwork {
         flag = false;
       }
       for (int j = 0; j < res.data["data"]["pages"]["docs"].length; j++) {
-        imageUrls.add(res.data["data"]["pages"]["docs"][j]["media"]
-                ["fileServer"] +
-            "/static/" +
-            res.data["data"]["pages"]["docs"][j]["media"]["path"]);
+        imageUrls.add(_mediaUrl(res.data["data"]["pages"]["docs"][j]["media"]));
       }
     }
     return Res(imageUrls);
@@ -465,10 +465,7 @@ class PicacgNetwork {
       for (int i = 0; i < res["data"]["comments"]["docs"].length; i++) {
         String url = "";
         try {
-          url = res["data"]["comments"]["docs"][i]["_user"]["avatar"]
-                  ["fileServer"] +
-              "/static/" +
-              res["data"]["comments"]["docs"][i]["_user"]["avatar"]["path"];
+          url = _mediaUrl(res["data"]["comments"]["docs"][i]["_user"]["avatar"]);
         } catch (e) {
           url = defaultAvatarUrl;
         }
@@ -539,9 +536,7 @@ class PicacgNetwork {
             res["data"]["comics"]["docs"][i]["author"] ?? "Unknown",
             int.parse(
                 res["data"]["comics"]["docs"][i]["likesCount"].toString()),
-            res["data"]["comics"]["docs"][i]["thumb"]["fileServer"] +
-                "/static/" +
-                res["data"]["comics"]["docs"][i]["thumb"]["path"],
+            _mediaUrl(res["data"]["comics"]["docs"][i]["thumb"]),
             res["data"]["comics"]["docs"][i]["_id"],
             tags,
             pages: res["data"]["comics"]["docs"][i]["pagesCount"]);
@@ -571,9 +566,7 @@ class PicacgNetwork {
               res["data"]["comics"][i]["title"] ?? "Unknown",
               res["data"]["comics"][i]["author"] ?? "Unknown",
               res["data"]["comics"][i]["totalLikes"] ?? 0,
-              res["data"]["comics"][i]["thumb"]["fileServer"] +
-                  "/static/" +
-                  res["data"]["comics"][i]["thumb"]["path"],
+              _mediaUrl(res["data"]["comics"][i]["thumb"]),
               res["data"]["comics"][i]["_id"],
               tags,
               pages: res["data"]["comics"][i]["pagesCount"]);
@@ -625,9 +618,7 @@ class PicacgNetwork {
           res["data"]["comics"][i]["title"] ?? "Unknown",
           res["data"]["comics"][i]["author"] ?? "Unknown",
           res["data"]["comics"][i]["totalLikes"] ?? 0,
-          res["data"]["comics"][i]["thumb"]["fileServer"] +
-              "/static/" +
-              res["data"]["comics"][i]["thumb"]["path"],
+          _mediaUrl(res["data"]["comics"][i]["thumb"]),
           res["data"]["comics"][i]["_id"],
           tags,
           pages: res["data"]["comics"][i]["pagesCount"],
@@ -652,9 +643,7 @@ class PicacgNetwork {
         var title = user["name"] ?? "Unknown";
         var author = "${user["title"] ?? ""} Lv${user["level"] ?? 0}";
         var likes = user["exp"] ?? 0;
-        var cover = (user["avatar"]?["fileServer"] ?? "") +
-            "/static/" +
-            (user["avatar"]?["path"] ?? "");
+        var cover = '${user["avatar"]?["fileServer"] ?? ""}/static/${user["avatar"]?["path"] ?? ""}';
         var id = "creator:${user["_id"]}";
         var tags = <String>[];
         tags.addAll(List<String>.from(user["characters"] ?? []));
@@ -751,10 +740,7 @@ class PicacgNetwork {
       for (int i = 0; i < res["data"]["comments"]["docs"].length; i++) {
         String url = "";
         try {
-          url = res["data"]["comments"]["docs"][i]["_user"]["avatar"]
-                  ["fileServer"] +
-              "/static/" +
-              res["data"]["comments"]["docs"][i]["_user"]["avatar"]["path"];
+          url = _mediaUrl(res["data"]["comments"]["docs"][i]["_user"]["avatar"]);
         } catch (e) {
           url = defaultAvatarUrl;
         }
@@ -833,9 +819,7 @@ class PicacgNetwork {
             res["data"]["comics"][i]["title"] ?? "Unknown",
             res["data"]["comics"][i]["author"] ?? "Unknown",
             int.parse(res["data"]["comics"][i]["likesCount"].toString()),
-            res["data"]["comics"][i]["thumb"]["fileServer"] +
-                "/static/" +
-                res["data"]["comics"][i]["thumb"]["path"],
+            _mediaUrl(res["data"]["comics"][i]["thumb"]),
             res["data"]["comics"][i]["_id"],
             tags,
           );
@@ -862,16 +846,14 @@ class PicacgNetwork {
       return Res(comics);
     }
     try {
-      if (collections.length > 0) {
+      if (collections.isNotEmpty) {
         for (int i = 0; i < collections[0]["comics"].length; i++) {
           try {
             var si = ComicItemBrief(
               collections[0]["comics"][i]["title"] ?? "Unknown",
               collections[0]["comics"][i]["author"] ?? "Unknown",
               collections[0]["comics"][i]["totalLikes"] ?? 0,
-              collections[0]["comics"][i]["thumb"]["fileServer"] +
-                  "/static/" +
-                  collections[0]["comics"][i]["thumb"]["path"],
+              _mediaUrl(collections[0]["comics"][i]["thumb"]),
               collections[0]["comics"][i]["_id"],
               [],
               pages: collections[0]["comics"][i]["pagesCount"],
@@ -891,9 +873,7 @@ class PicacgNetwork {
               collections[1]["comics"][i]["title"] ?? "Unknown",
               collections[1]["comics"][i]["author"] ?? "Unknown",
               collections[1]["comics"][i]["totalLikes"] ?? 0,
-              collections[1]["comics"][i]["thumb"]["fileServer"] +
-                  "/static/" +
-                  collections[1]["comics"][i]["thumb"]["path"],
+              _mediaUrl(collections[1]["comics"][i]["thumb"]),
               collections[1]["comics"][i]["_id"],
               [],
               pages: collections[1]["comics"][i]["pagesCount"],
@@ -918,9 +898,7 @@ class PicacgNetwork {
             res["data"]["games"]["docs"][i]["_id"] ?? "",
             res["data"]["games"]["docs"][i]["title"] ?? "Unknown",
             res["data"]["games"]["docs"][i]["adult"],
-            res["data"]["games"]["docs"][i]["icon"]["fileServer"] +
-                "/static/" +
-                res["data"]["games"]["docs"][i]["icon"]["path"],
+            _mediaUrl(res["data"]["games"]["docs"][i]["icon"]),
             res["data"]["games"]["docs"][i]["publisher"] ?? "Unknown");
         games.games.add(game);
       }
@@ -944,9 +922,7 @@ class PicacgNetwork {
         id,
         res["data"]["game"]["title"] ?? "Unknown",
         res["data"]["game"]["description"],
-        res["data"]["game"]["icon"]["fileServer"] +
-            "/static/" +
-            res["data"]["game"]["icon"]["path"],
+        _mediaUrl(res["data"]["game"]["icon"]),
         res["data"]["game"]["publisher"],
         [],
         res["data"]["game"]["androidLinks"][0],
@@ -954,10 +930,7 @@ class PicacgNetwork {
         res["data"]["game"]["likesCount"],
         res["data"]["game"]["commentsCount"]);
     for (int i = 0; i < res["data"]["game"]["screenshots"].length; i++) {
-      gameInfo.screenshots.add(res["data"]["game"]["screenshots"][i]
-              ["fileServer"] +
-          "/static/" +
-          res["data"]["game"]["screenshots"][i]["path"]);
+      gameInfo.screenshots.add(_mediaUrl(res["data"]["game"]["screenshots"][i]));
     }
     return Res(gameInfo);
   }
@@ -1028,9 +1001,7 @@ class PicacgNetwork {
             res["data"]["comics"]["docs"][i]["title"] ?? "Unknown",
             res["data"]["comics"]["docs"][i]["author"] ?? "Unknown",
             int.parse(res["data"]["comics"]["docs"][i]["likesCount"].toString()),
-            res["data"]["comics"]["docs"][i]["thumb"]["fileServer"] +
-                "/static/" +
-                res["data"]["comics"]["docs"][i]["thumb"]["path"],
+            _mediaUrl(res["data"]["comics"]["docs"][i]["thumb"]),
             res["data"]["comics"]["docs"][i]["_id"],
             tags,
             pages: res["data"]["comics"]["docs"][i]["pagesCount"],
@@ -1064,9 +1035,7 @@ class PicacgNetwork {
           res["data"]["comics"]["docs"][i]["title"] ?? "Unknown",
           res["data"]["comics"]["docs"][i]["author"] ?? "Unknown",
           int.parse(res["data"]["comics"]["docs"][i]["likesCount"].toString()),
-          res["data"]["comics"]["docs"][i]["thumb"]["fileServer"] +
-              "/static/" +
-              res["data"]["comics"]["docs"][i]["thumb"]["path"],
+          _mediaUrl(res["data"]["comics"]["docs"][i]["thumb"]),
           res["data"]["comics"]["docs"][i]["_id"],
           tags,
           pages: res["data"]["comics"]["docs"][i]["pagesCount"],
@@ -1100,9 +1069,7 @@ class PicacgNetwork {
           res["data"]["comics"]["docs"][i]["title"] ?? "Unknown",
           res["data"]["comics"]["docs"][i]["author"] ?? "Unknown",
           int.parse(res["data"]["comics"]["docs"][i]["likesCount"].toString()),
-          res["data"]["comics"]["docs"][i]["thumb"]["fileServer"] +
-              "/static/" +
-              res["data"]["comics"]["docs"][i]["thumb"]["path"],
+          _mediaUrl(res["data"]["comics"]["docs"][i]["thumb"]),
           res["data"]["comics"]["docs"][i]["_id"],
           tags,
           pages: res["data"]["comics"]["docs"][i]["pagesCount"],
@@ -1122,7 +1089,7 @@ class PicacgNetwork {
     }
     var data = res.data;
     if (data["data"] == null || data["data"]["comments"] == null) {
-      return Res(null, errorMessage: "Invalid Data");
+      return const Res(null, errorMessage: "Invalid Data");
     }
     var commentsData = data["data"]["comments"];
     var docs = commentsData["docs"];

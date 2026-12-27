@@ -27,7 +27,7 @@ class FavoriteDownloading extends DownloadingItem{
       return;
     }
     if (_resolving) return;
-    await onStart();
+    await _resolveAndStart();
   }
 
   @override
@@ -47,8 +47,8 @@ class FavoriteDownloading extends DownloadingItem{
     super.stop();
   }
 
-  @override
-  Future<void> onStart() async {
+  // Only the resolved item should run onStart and create its directory.
+  Future<void> _resolveAndStart() async {
     if (_stopped || _resolving) return;
     _resolving = true;
     final generation = ++_generation;

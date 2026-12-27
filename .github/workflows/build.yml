@@ -39,7 +39,7 @@ jobs:
 
       - name: Build extension runtime and test source
         working-directory: backend
-        run: .\gradlew.bat -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar -x ktlintFormat
+        run: .\gradlew.bat -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar :reader-runtime:test -x ktlintFormat
 
       - name: Cache Flutter SDK
         id: flutter-cache

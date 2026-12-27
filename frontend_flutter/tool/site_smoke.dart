@@ -70,9 +70,9 @@ Future<void> main() async {
     String query = liveQuery ?? '';
     if (fixture != null) {
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      query = 'http://127.0.0.1:${server.port}/fixture';
+      query = 'http://127.0.0.1:${server.port}${fullE2e ? '/multi' : ''}/fixture';
       server.listen((r) {
-        if (r.uri.path == '/fixture') {
+        if (r.uri.path.endsWith('/fixture')) {
           r.response.headers.contentType = ContentType.html;
           r.response.write('<a id="page" href="/ok.png">Page</a>');
         } else {
@@ -122,6 +122,9 @@ Future<void> main() async {
       log('decoded ${dims.width} x ${dims.height}');
       code = 0;
     } else {
+      if (fixture != null && (chapters.length != 2 || pages.length != 3)) {
+        throw StateError('Expected the two-chapter WebView fixture');
+      }
       // 1. Fetch & decode first, middle, and last page of chapter 1.
       final samples = _samplePageIndices(pages.length);
       for (final s in samples) {
@@ -148,13 +151,15 @@ Future<void> main() async {
       log('progress saved ch1 page=$resumePage total=${pages.length}');
 
       // 4. Download full chapter 1 offline.
+      final cbz = Platform.environment['YOMIHIME_CBZ_TEST'] == '1';
+      lib.setDownloadAsCbz(cbz);
       await lib.download(book, ch1);
       final ch1Downloaded =
           lib.chapters(bookId).singleWhere((c) => c['id'] == ch1Id);
       final offlineDir = ch1Downloaded['offline'] as String?;
       if (offlineDir == null ||
-          !File(p.join(offlineDir, 'index.json')).existsSync()) {
-        throw StateError('Offline download missing index.json for chapter 1');
+          !File(p.join(offlineDir, cbz ? 'chapter.cbz' : 'index.json')).existsSync()) {
+        throw StateError('Offline download incomplete for chapter 1');
       }
       log('offline downloaded $offlineDir');
 

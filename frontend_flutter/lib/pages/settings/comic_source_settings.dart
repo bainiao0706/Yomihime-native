@@ -2469,7 +2469,7 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
 
     return SliverMainAxisGroup(
       slivers: [
-        SliverPadding(padding: const EdgeInsets.only(top: 16)),
+        const SliverPadding(padding: EdgeInsets.only(top: 16)),
         SliverToBoxAdapter(
           child: ListTile(
             title: Wrap(
@@ -2727,17 +2727,6 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
 
           // Get current value or use default
           var currentValue = readSetting() ?? defaultValue;
-
-          // Find display text for current value
-          String currentText = currentValue?.toString() ?? '';
-          for (var option in options) {
-            if (option is Map && option['value'] == currentValue) {
-              currentText = option['text']?.toString() ??
-                  option['value']?.toString() ??
-                  currentValue.toString();
-              break;
-            }
-          }
 
           // Build option values and texts
           List<String> optionValues = [];

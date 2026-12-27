@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'suwayomi_client.dart';
@@ -420,6 +420,9 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       });
 
   Future<void> _exportLibrary(String format) => _runAction('导出书架失败', () async {
+        if (_service.isEmbeddedMode) {
+          throw StateError('当前为嵌入式本地引擎模式，请前往书架「离线与同步」面板进行备份与导出');
+        }
         if (_service.showHiddenLocked &&
             _service.hiddenCategoryIds.isNotEmpty) {
           final confirmed = await showBlurredDialog<bool>(
@@ -588,6 +591,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   Widget _buildStorageCard(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    final isEmbedded = _service.isEmbeddedMode;
     final downloadsPath = _service.effectiveDownloadsPath;
     final total = _downloadsBytes + _backupsBytes + _imageCacheBytes;
 
@@ -661,9 +665,13 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         const SizedBox(height: 16),
         _PathRow(
           label: '下载目录',
-          path: downloadsPath.isEmpty ? '未配置' : downloadsPath,
-          onOpen: _busy ? null : () => _openDirectory(downloadsPath, '下载目录'),
-          onChange: _busy
+          path: isEmbedded
+              ? '当前为嵌入式本地引擎模式，离线章节与备份请前往书架「离线与同步」面板管理（旧版 Suwayomi 下载目录已停用）'
+              : (downloadsPath.isEmpty ? '未配置' : downloadsPath),
+          onOpen: _busy || isEmbedded
+              ? null
+              : () => _openDirectory(downloadsPath, '下载目录'),
+          onChange: _busy || isEmbedded
               ? null
               : () => _runAction(
                     '修改下载目录失败',
@@ -782,12 +790,15 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   }
 
   Widget _buildExportCard(BuildContext context) {
+    final isEmbedded = _service.isEmbeddedMode;
     return _SectionCard(
       title: '导出书架列表',
       icon: Icons.file_download_outlined,
       children: [
         Text(
-          '仅导出当前可见的书架条目，会自动排除隐藏/锁定分类中的漫画。',
+          isEmbedded
+              ? '当前为嵌入式本地引擎模式，旧版 Suwayomi CSV/JSON 导出已停用，请前往书架「离线与同步」面板管理备份与离线内容。'
+              : '仅导出当前可见的书架条目，会自动排除隐藏/锁定分类中的漫画。',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 10),
@@ -796,12 +807,16 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
           runSpacing: 8,
           children: [
             OutlinedButton.icon(
-              onPressed: _busy ? null : () => _exportLibrary('csv'),
+              onPressed: _busy || isEmbedded
+                  ? null
+                  : () => _exportLibrary('csv'),
               icon: const Icon(Icons.table_chart_outlined, size: 18),
               label: const Text('导出 CSV'),
             ),
             OutlinedButton.icon(
-              onPressed: _busy ? null : () => _exportLibrary('json'),
+              onPressed: _busy || isEmbedded
+                  ? null
+                  : () => _exportLibrary('json'),
               icon: const Icon(Icons.data_object_outlined, size: 18),
               label: const Text('导出 JSON'),
             ),

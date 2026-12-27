@@ -351,24 +351,27 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                   )
                 ],
               )
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  RadioListTile<String>(
+            : RadioGroup<String>(
+                groupValue: current,
+                onChanged: (value) {
+                  if (value != null) {
+                    setState(() {
+                      current = value;
+                    });
+                  }
+                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    RadioListTile<String>(
                       title: Text("App数据目录".tl),
                       value: "",
-                      groupValue: current,
-                      onChanged: (value) => setState(() {
-                            current = value!;
-                          })),
-                  for (int i = 0; i < widget.paths!.length; i++)
-                    RadioListTile<String>(
+                    ),
+                    for (int i = 0; i < widget.paths!.length; i++)
+                      RadioListTile<String>(
                         title: Text(widget.paths![i]),
                         value: widget.paths![i],
-                        groupValue: current,
-                        onChanged: (value) => setState(() {
-                              current = value!;
-                            })),
+                      ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                     child: ListTile(
@@ -412,6 +415,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                     ),
                   ),
                 ],
+                ),
               ),
       ),
       actions: [
@@ -631,11 +635,8 @@ class _SetExplorePagesState extends State<SetExplorePages> {
         bottom: MediaQuery.of(context).padding.bottom + 24,
       ),
       itemCount: _pages.length,
-      onReorder: (oldIndex, newIndex) {
+      onReorderItem: (oldIndex, newIndex) {
         setState(() {
-          if (newIndex > oldIndex) {
-            newIndex -= 1;
-          }
           final item = _pages.removeAt(oldIndex);
           _pages.insert(newIndex, item);
         });
@@ -940,7 +941,7 @@ void syncDataSettings(BuildContext context) {
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    Icon(Icons.sync, size: 20),
+                    const Icon(Icons.sync, size: 20),
                     const SizedBox(width: 8),
                     Text("自动同步数据".tl),
                     const Spacer(),
@@ -1016,15 +1017,6 @@ void syncDataSettings(BuildContext context) {
           ),
           actions: [
             fluent.FilledButton(
-              child: isTesting
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ))
-                  : Text("继续".tl),
               onPressed: isTesting
                   ? null
                   : () async {
@@ -1064,6 +1056,15 @@ void syncDataSettings(BuildContext context) {
                         App.globalBack();
                       }
                     },
+              child: isTesting
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ))
+                  : Text("继续".tl),
             ),
             fluent.Button(
               onPressed: () => App.globalBack(),
@@ -1090,7 +1091,7 @@ void syncDataSettings(BuildContext context) {
                   controller: TextEditingController(text: url),
                   decoration: InputDecoration(
                       border: const OutlineInputBorder(),
-                      label: Text("URL"),
+                      label: const Text("URL"),
                       hintText: "A valid WebDav directory URL".tl)),
               const SizedBox(height: 8),
               TextField(
@@ -1146,7 +1147,7 @@ void syncDataSettings(BuildContext context) {
                   )),
               const SizedBox(height: 8),
               ListTile(
-                leading: Icon(Icons.sync),
+                leading: const Icon(Icons.sync),
                 title: Text("自动同步数据".tl),
                 contentPadding: EdgeInsets.zero,
                 trailing: AdaptiveSwitch(
@@ -1161,20 +1162,22 @@ void syncDataSettings(BuildContext context) {
                 ),
               ),
               const SizedBox(height: 8),
-              Row(
-                children: [
-                  Text("操作:".tl),
-                  Radio<bool>(
-                      value: true,
-                      groupValue: upload,
-                      onChanged: (v) => setState(() => upload = true)),
-                  Text("上传数据".tl),
-                  Radio<bool>(
-                      value: false,
-                      groupValue: upload,
-                      onChanged: (v) => setState(() => upload = false)),
-                  Text("下载数据".tl),
-                ],
+              RadioGroup<bool>(
+                groupValue: upload,
+                onChanged: (v) {
+                  if (v != null) {
+                    setState(() => upload = v);
+                  }
+                },
+                child: Row(
+                  children: [
+                    Text("操作:".tl),
+                    const Radio<bool>(value: true),
+                    Text("上传数据".tl),
+                    const Radio<bool>(value: false),
+                    Text("下载数据".tl),
+                  ],
+                ),
               ),
               const SizedBox(height: 8),
               AnimatedSize(
@@ -1203,15 +1206,6 @@ void syncDataSettings(BuildContext context) {
               const SizedBox(height: 8),
               Center(
                 child: FilledButton(
-                  child: isTesting
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ))
-                      : Text("继续".tl),
                   onPressed: isTesting
                       ? null
                       : () async {
@@ -1251,6 +1245,15 @@ void syncDataSettings(BuildContext context) {
                             App.globalBack();
                           }
                         },
+                  child: isTesting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ))
+                      : Text("继续".tl),
                 ),
               ),
               Padding(
@@ -1309,7 +1312,7 @@ void setCacheLimit() {
                     placeholder: isValid ? null : "${"不能小于".tl} $minSize MB",
                     foregroundDecoration: isValid
                         ? null
-                        : fluent.ButtonState.all(BoxDecoration(
+                        : WidgetStateProperty.all(BoxDecoration(
                             border: Border.all(color: Colors.red),
                           )),
                   ),

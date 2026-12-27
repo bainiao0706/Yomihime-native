@@ -3,9 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
-import 'package:liquid_glass_widgets/widgets/overlays/glass_menu.dart';
-import 'package:liquid_glass_widgets/widgets/overlays/glass_menu_item.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
@@ -1033,6 +1031,7 @@ class _CommentVoteActionsState extends State<_CommentVoteActions> {
       isUp,
       isCancel,
     );
+    if (!mounted) return;
     if (res.success) {
       if (isCancel) {
         voteStatus = 0;
@@ -1654,7 +1653,7 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
                         color: Theme.of(context)
                             .colorScheme
                             .surfaceContainerHighest
-                            .withOpacity(0.4),
+                            .withValues(alpha: 0.4),
                         borderRadius: BorderRadius.circular(12),
                       ),
                     ),
@@ -1810,7 +1809,6 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
   Widget buildComicInfo(ComicPageLogic<T> logic, BuildContext context,
       [bool sliver = true]) {
     Widget body = LayoutBuilder(builder: (context, constrains) {
-      var width = constrains.maxWidth;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2022,15 +2020,16 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
           margin: const EdgeInsets.fromLTRB(4, 4, 4, 4),
           child: fluent.Button(
             style: fluent.ButtonStyle(
-              padding: fluent.ButtonState.all(
+              padding: WidgetStateProperty.all(
                   const EdgeInsets.symmetric(horizontal: 12, vertical: 6)),
               backgroundColor: title
-                  ? fluent.ButtonState.all(
+                  ? WidgetStateProperty.all(
                       colors[_logic.colorIndex % colors.length]
                           .shade100
-                          .withOpacity(0.6))
+                          .withValues(alpha: 0.6))
                   : null,
             ),
+            onPressed: title ? null : () => tapOnTag(text, key),
             child: enableTranslationToCN
                 ? (title
                     ? label(text.translateTagsCategoryToCN)
@@ -2041,7 +2040,6 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
                         return translated;
                       }()))
                 : label(text),
-            onPressed: title ? null : () => tapOnTag(text, key),
           ),
         ),
       );
@@ -2093,7 +2091,7 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
             color: title
                 ? colors[_logic.colorIndex % colors.length]
                     .shade100
-                    .withOpacity(0.6)
+                    .withValues(alpha: 0.6)
                 : ElevationOverlay.applySurfaceTint(
                     colorScheme.surface, colorScheme.surfaceTint, 3),
             shape:
@@ -2114,7 +2112,7 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
           color: Theme.of(context)
               .colorScheme
               .surfaceContainerHighest
-              .withOpacity(0.4),
+              .withValues(alpha: 0.4),
           borderRadius: BorderRadius.circular(12),
         ),
         height: 72,
@@ -2752,7 +2750,9 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
         (thumbnails!.thumbnails.isEmpty &&
             !tag.contains("Hitomi") &&
             !tag.contains("Eh") &&
-            !tag.contains("ehentai"))) return [];
+            !tag.contains("ehentai"))) {
+      return [];
+    }
     if (thumbnails!.thumbnails.isEmpty) {
       thumbnails!.get(update);
     }
@@ -2886,7 +2886,6 @@ class _ActionButton extends StatelessWidget {
     this.onLongPressed,
     this.activeIcon,
     this.isActive,
-    this.isLoading,
     this.iconColor,
   });
 
@@ -2899,8 +2898,6 @@ class _ActionButton extends StatelessWidget {
   final String text;
 
   final void Function() onPressed;
-
-  final bool? isLoading;
 
   final Color? iconColor;
 
@@ -2918,11 +2915,7 @@ class _ActionButton extends StatelessWidget {
         ),
       ),
       child: InkWell(
-        onTap: () {
-          if (!(isLoading ?? false)) {
-            onPressed();
-          }
-        },
+        onTap: onPressed,
         onLongPress: onLongPressed,
         borderRadius: BorderRadius.circular(18),
         child: IconTheme.merge(
@@ -2930,14 +2923,7 @@ class _ActionButton extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (isLoading ?? false)
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 1.8),
-                )
-              else
-                (isActive ?? false) ? (activeIcon ?? icon) : icon,
+              (isActive ?? false) ? (activeIcon ?? icon) : icon,
               const SizedBox(width: 8),
               Text(text),
             ],
@@ -3124,7 +3110,7 @@ class _FavoriteComicWidgetState extends State<FavoriteComicWidget> {
                   ),
                 if (isSelected) ...[
                   const SizedBox(width: 8),
-                  AnimatedCheckIcon(),
+                  const AnimatedCheckIcon(),
                 ],
               ],
             ),
