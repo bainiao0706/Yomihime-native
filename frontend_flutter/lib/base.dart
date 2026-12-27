@@ -1350,6 +1350,9 @@ class _Settings {
     138: "0",
     139: "",
     140: "",
+    141: "0.0",
+    142: "0.0",
+    143: "",
   };
 
   String _readerExtra(int index) {

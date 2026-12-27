@@ -631,6 +631,26 @@ extension ToolBar on ComicReadingPage {
                         ...buildTranslationControls(
                             comicReadingPageLogic, context),
                         Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 0, 0, 0),
+                          child: ValueListenableBuilder<int>(
+                            valueListenable: ImageEnhanceShader.instance.revision,
+                            builder: (_, __, ___) {
+                              final active =
+                                  ImageEnhanceShader.instance.isEnabled;
+                              return _buildToolIconButton(
+                                context: context,
+                                tooltip: "图像增强".tl,
+                                icon: active
+                                    ? Icons.auto_fix_high
+                                    : Icons.auto_fix_high_outlined,
+                                onPressed: () => _showQuickImageEnhance(
+                                    context, comicReadingPageLogic),
+                                iconSize: 24,
+                              );
+                            },
+                          ),
+                        ),
+                        Padding(
                           padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
                           child: _buildToolIconButton(
                             context: context,
@@ -655,6 +675,54 @@ extension ToolBar on ComicReadingPage {
               child: child,
             );
           },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickImageEnhance(
+    BuildContext context,
+    ComicReadingPageLogic logic,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      constraints: const BoxConstraints(maxWidth: 520),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      "图片处理 / 增强".tl,
+                      style: Theme.of(sheetContext).textTheme.titleMedium,
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: "关闭".tl,
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                    ),
+                  ],
+                ),
+                ImageEnhanceControls(
+                  pageImage: () => _snapshotCurrentReaderPageImage(logic),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

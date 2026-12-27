@@ -1,6 +1,8 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/image_enhance_shader.dart';
 import 'package:pica_comic/foundation/log.dart';
@@ -20,15 +22,11 @@ class ImageEnhancePreview extends StatefulWidget {
   const ImageEnhancePreview({
     super.key,
     this.pageImage,
-    this.settingsVersion = 0,
   });
 
   /// Returns a copy of the page open in the reader, owned by the preview from
   /// then on. Null, or a null result, falls back to the sample.
   final ImageInfo? Function()? pageImage;
-
-  /// Changes whenever an enhancement parameter changes, triggering a rebuild.
-  final int settingsVersion;
 
   @override
   State<ImageEnhancePreview> createState() => _ImageEnhancePreviewState();
@@ -37,10 +35,14 @@ class ImageEnhancePreview extends StatefulWidget {
 class _ImageEnhancePreviewState extends State<ImageEnhancePreview> {
   ui.Image? _image;
   bool _isSample = false;
+  bool _isCustomImage = false;
+  bool _holdingOriginal = false;
   bool _started = false;
   bool _failed = false;
   bool _unsupported = false;
   double _split = 0.5;
+  int _mode = 1;
+  Alignment? _zoom;
   TextStyle _textStyle = const TextStyle();
 
   @override
@@ -87,10 +89,48 @@ class _ImageEnhancePreviewState extends State<ImageEnhancePreview> {
       return;
     }
     setState(() {
+      _image?.dispose();
       _image = image;
       _isSample = isSample;
+      _isCustomImage = false;
       _failed = image == null;
     });
+  }
+
+  Future<void> _pickCustomImage() async {
+    ui.Codec? codec;
+    ui.Image? decoded;
+    ui.Image? cropped;
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+      );
+      final path = result?.files.firstOrNull?.path;
+      if (path == null || path.isEmpty || !mounted) return;
+      final bytes = await File(path).readAsBytes();
+      codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      decoded = frame.image;
+      cropped = await cropPreviewBand(decoded);
+      if (!mounted) {
+        cropped.dispose();
+        return;
+      }
+      setState(() {
+        _image?.dispose();
+        _image = cropped;
+        cropped = null;
+        _isSample = false;
+        _isCustomImage = true;
+        _failed = false;
+      });
+    } catch (e, s) {
+      cropped?.dispose();
+      Log.error("ImageEnhancePreview", "Failed to load custom image: $e\n$s");
+    } finally {
+      decoded?.dispose();
+      codec?.dispose();
+    }
   }
 
   @override
@@ -115,10 +155,10 @@ class _ImageEnhancePreviewState extends State<ImageEnhancePreview> {
     if (_failed) return const SizedBox.shrink();
     final image = _image;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 280),
+          constraints: const BoxConstraints(maxHeight: 210),
           child: AspectRatio(
             aspectRatio: _previewAspect,
             child: ClipRRect(
@@ -127,22 +167,79 @@ class _ImageEnhancePreviewState extends State<ImageEnhancePreview> {
                   ? ColoredBox(color: colorScheme.surfaceContainerHighest)
                   : _CompareView(
                       image: image,
-                      split: _split,
-                      onSplitChanged: (v) => setState(() => _split = v),
+                      split: _holdingOriginal
+                          ? 1
+                          : _mode == 0
+                              ? 1
+                              : _mode == 2
+                                  ? 0
+                                  : _split,
+                      comparing: !_holdingOriginal && _mode == 1,
+                      holdingOriginal: _holdingOriginal,
+                      zoom: _zoom,
+                      onZoom: (point) => setState(() => _zoom = point),
+                      onSplitChanged: (v) => setState(() {
+                        _mode = 1;
+                        _split = v;
+                      }),
                     ),
             ),
           ),
         ),
         const SizedBox(height: 6),
-        // Empty until loaded: keeps the line's height so nothing jumps, and
-        // only then is it known whether the reader had a page to show.
-        Text(
-          image == null
-              ? ''
-              : _isSample
-                  ? "示例图片，可拖动对比增强效果".tl
-                  : "拖动对比".tl,
-          style: captionStyle,
+        Center(
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final (i, label) in ['原图'.tl, '拖动对比'.tl, '增强后'.tl].indexed)
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  selected: _mode == i,
+                  label: Text(label),
+                  onSelected: (_) => setState(() {
+                    _mode = i;
+                    if (i == 1) _split = 0.5;
+                  }),
+                ),
+              Listener(
+                onPointerDown: (_) => setState(() => _holdingOriginal = true),
+                onPointerUp: (_) => setState(() => _holdingOriginal = false),
+                onPointerCancel: (_) =>
+                    setState(() => _holdingOriginal = false),
+                child: Chip(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: _holdingOriginal
+                      ? colorScheme.primaryContainer
+                      : null,
+                  avatar: const Icon(Icons.visibility_outlined, size: 15),
+                  label: const Text('按住看原图'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Wrap(
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          children: [
+            TextButton.icon(
+              icon: const Icon(Icons.image_outlined, size: 16),
+              label: const Text('选图测试'),
+              onPressed: _pickCustomImage,
+            ),
+            if (_isCustomImage)
+              TextButton.icon(
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('还原预览图'),
+                onPressed: _load,
+              ),
+            if (_isSample) Text('示例图片', style: captionStyle),
+          ],
         ),
       ],
     );
@@ -153,6 +250,10 @@ class _CompareView extends StatelessWidget {
   const _CompareView({
     required this.image,
     required this.split,
+    required this.comparing,
+    required this.holdingOriginal,
+    required this.zoom,
+    required this.onZoom,
     required this.onSplitChanged,
   });
 
@@ -160,6 +261,10 @@ class _CompareView extends StatelessWidget {
 
   /// Divider position as a fraction of the width; original on the left.
   final double split;
+  final bool comparing;
+  final bool holdingOriginal;
+  final Alignment? zoom;
+  final ValueChanged<Alignment?> onZoom;
 
   final ValueChanged<double> onSplitChanged;
 
@@ -168,57 +273,115 @@ class _CompareView extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
+        final height = constraints.maxHeight;
         void moveTo(double dx) {
           if (width > 0) onSplitChanged((dx / width).clamp(0.0, 1.0));
         }
 
+        Widget render(ui.Image page) => Transform.scale(
+              scale: zoom == null ? 1 : 2,
+              alignment: zoom ?? Alignment.center,
+              child: RawImage(image: page, fit: BoxFit.cover),
+            );
         final x = width * split;
         return Semantics(
           label: "预览".tl,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragUpdate: (d) => moveTo(d.localPosition.dx),
-            onTapUp: (d) => moveTo(d.localPosition.dx),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                RawImage(image: image, fit: BoxFit.cover),
-                ClipRect(
-                  clipper: _RightOfSplit(split),
-                  child: EnhancedComicImage(
-                    image: image,
-                    builder: (enhanced) =>
-                        RawImage(image: enhanced, fit: BoxFit.cover),
-                  ),
-                ),
-                Positioned(
-                  left: x - 1,
-                  top: 0,
-                  bottom: 0,
-                  width: 2,
-                  child: const DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      boxShadow: [BoxShadow(blurRadius: 3)],
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onHorizontalDragUpdate: (d) {
+                  if (zoom != null && width > 0 && height > 0) {
+                    final nextX =
+                        (zoom!.x - d.delta.dx * 2 / width).clamp(-1.0, 1.0);
+                    final nextY =
+                        (zoom!.y - d.delta.dy * 2 / height).clamp(-1.0, 1.0);
+                    onZoom(Alignment(nextX, nextY));
+                  } else {
+                    moveTo(d.localPosition.dx);
+                  }
+                },
+                onVerticalDragUpdate: zoom == null
+                    ? null
+                    : (d) {
+                        if (height > 0) {
+                          final nextY = (zoom!.y - d.delta.dy * 2 / height)
+                              .clamp(-1.0, 1.0);
+                          onZoom(Alignment(zoom!.x, nextY));
+                        }
+                      },
+                onDoubleTapDown: (d) {
+                  final p = d.localPosition;
+                  onZoom(zoom != null
+                      ? null
+                      : Alignment(
+                          (2 * p.dx / width - 1).clamp(-1.0, 1.0),
+                          (2 * p.dy / height - 1).clamp(-1.0, 1.0),
+                        ));
+                },
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    render(image),
+                    ClipRect(
+                      clipper: _RightOfSplit(split),
+                      child: EnhancedComicImage(
+                        image: image,
+                        builder: render,
+                      ),
                     ),
-                  ),
+                    if (holdingOriginal)
+                      Positioned(
+                        left: 8,
+                        top: 8,
+                        child: _Tag("原图".tl),
+                      ),
+                    if (comparing) ...[
+                      Positioned(
+                        left: x - 1,
+                        top: 0,
+                        bottom: 0,
+                        width: 2,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            boxShadow: [BoxShadow(blurRadius: 3)],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: (x - 14).clamp(0.0, math.max(0.0, width - 28)),
+                        top: 0,
+                        bottom: 0,
+                        child: const Center(child: _Handle()),
+                      ),
+                      if (split > 0.2)
+                        Positioned(
+                          left: 8,
+                          top: 8,
+                          child: _Tag("原图".tl),
+                        ),
+                      if (split < 0.8)
+                        Positioned(right: 8, top: 8, child: _Tag("增强后".tl)),
+                    ],
+                  ],
                 ),
-                Positioned(
-                  left: (x - 14).clamp(0.0, math.max(0.0, width - 28)),
-                  top: 0,
-                  bottom: 0,
-                  child: const Center(child: _Handle()),
+              ),
+              Positioned(
+                right: 6,
+                bottom: 6,
+                child: IconButton.filled(
+                  tooltip: zoom == null ? '放大 2 倍，双击可指定位置' : '还原预览',
+                  style: IconButton.styleFrom(
+                      backgroundColor: const Color(0xA6000000),
+                      foregroundColor: Colors.white),
+                  icon: Icon(zoom == null ? Icons.zoom_in : Icons.zoom_out),
+                  onPressed: () =>
+                      onZoom(zoom == null ? Alignment.center : null),
                 ),
-                if (split > 0.2)
-                  Positioned(
-                    left: 8,
-                    top: 8,
-                    child: _Tag("原图".tl),
-                  ),
-                if (split < 0.8)
-                  Positioned(right: 8, top: 8, child: _Tag("增强后".tl)),
-              ],
-            ),
+              ),
+            ],
           ),
         );
       },
@@ -298,7 +461,13 @@ Rect previewBandRect(int width, int height, {double aspect = _previewAspect}) {
 /// costs the shader a box-sized pass per settings change, not the whole page.
 @visibleForTesting
 Future<ui.Image> cropPreviewBand(ui.Image source) async {
-  final band = previewBandRect(source.width, source.height);
+  // Keep the preview pass bounded even for large scans, at native pixel density.
+  final band = previewBandRect(source.width, source.height).intersect(
+    Rect.fromCenter(
+        center: Offset(source.width / 2, source.height / 2),
+        width: 960,
+        height: 720),
+  );
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
   canvas.drawImageRect(

@@ -33,18 +33,20 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
   /// The processed image to display, or null until ready / when disabled.
   ui.Image? _enhanced;
 
-  /// Token guarding against stale async results when inputs change rapidly.
-  int _token = 0;
+  // Serialize GPU work and skip intermediate slider positions.
+  bool _rendering = false;
 
   /// The (image, strength) signature the current [_enhanced] was built for.
   Object? _builtSignature;
 
-  Object _signature() => Object.hash(
-        identityHashCode(widget.image),
+  Object _signature() => (
+        widget.image,
         ImageEnhanceShader.instance.strength,
         ImageEnhanceShader.instance.clarity,
         ImageEnhanceShader.instance.contrast,
         ImageEnhanceShader.instance.vibrance,
+        ImageEnhanceShader.instance.denoise,
+        ImageEnhanceShader.instance.gamma,
       );
 
   @override
@@ -56,33 +58,30 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
   @override
   void didUpdateWidget(EnhancedComicImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.image, widget.image) ||
-        _builtSignature != _signature()) {
-      _maybeEnhance();
-    }
+    if (!identical(oldWidget.image, widget.image)) _disposeEnhanced();
+    _maybeEnhance();
   }
 
-  void _maybeEnhance() {
-    final shaderManager = ImageEnhanceShader.instance;
-    if (!shaderManager.isEnabled) {
+  Future<void> _maybeEnhance() async {
+    final manager = ImageEnhanceShader.instance;
+    if (!manager.isEnabled) {
       _disposeEnhanced();
       return;
     }
     final signature = _signature();
-    if (_builtSignature == signature && _enhanced != null) {
+    if (_rendering || signature == _builtSignature) return;
+    _rendering = true;
+    final result = await _runShader(widget.image, manager);
+    _rendering = false;
+    if (!mounted || !manager.isEnabled || signature != _signature()) {
+      result?.dispose();
+      if (mounted) _maybeEnhance();
       return;
     }
-    final myToken = ++_token;
-    _runShader(widget.image, shaderManager).then((result) {
-      if (!mounted || myToken != _token) {
-        result?.dispose();
-        return;
-      }
-      setState(() {
-        _disposeEnhanced();
-        _enhanced = result;
-        _builtSignature = signature;
-      });
+    setState(() {
+      _disposeEnhanced();
+      _enhanced = result;
+      _builtSignature = signature;
     });
   }
 
@@ -90,10 +89,11 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
     ui.Image source,
     ImageEnhanceShader shaderManager,
   ) async {
-    final shader = shaderManager.shaderFor(source);
-    if (shader == null) return null;
+    ui.FragmentShader? shader;
     ui.Picture? picture;
     try {
+      shader = shaderManager.shaderFor(source);
+      if (shader == null) return null;
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       // Draw at native origin/size: FlutterFragCoord() then matches the
@@ -111,7 +111,7 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
       // Both must be released even if toImage() throws, to avoid leaking
       // native resources.
       picture?.dispose();
-      shader.dispose();
+      shader?.dispose();
     }
   }
 
