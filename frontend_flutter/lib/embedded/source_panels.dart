@@ -354,9 +354,33 @@ extension _SourceControls on _Shelf {
     List<String> labels,
     List<dynamic> values, {
     bool sensitive = false,
+    required bool hideEcho,
   }) {
-    final raw = (item['summary'] ?? '').toString().trim();
+    var raw = (item['summary'] ?? '').toString().trim();
     if (raw.isEmpty) return null;
+    if (hideEcho &&
+        (item['type'] == 'choice' || item['type'] == 'text')) {
+      // Static summaries may still echo the saved value while editing a draft.
+      final echoes = <String>{'%s'};
+      for (final current in [value, item['value']]) {
+        if (current == null) continue;
+        if (item['type'] == 'choice') {
+          final index = values.indexOf(current);
+          if (index < 0 || index >= labels.length) continue;
+          echoes.add(labels[index].trim());
+        } else {
+          echoes.add(current.toString().trim());
+        }
+      }
+      echoes.remove('');
+      final filtered = const LineSplitter()
+          .convert(raw)
+          .where((line) => !echoes.contains(line.trim()))
+          .join('\n')
+          .trim();
+      if (filtered.isEmpty) return null;
+      raw = filtered;
+    }
     if (!raw.contains('%s') && !raw.contains('%%')) return raw;
     String display = '';
     switch (item['type']) {
@@ -399,7 +423,8 @@ extension _SourceControls on _Shelf {
       );
 
   Widget optionControl(
-      JsonMap item, dynamic value, void Function(dynamic) change) {
+      JsonMap item, dynamic value, void Function(dynamic) change,
+      {bool hideEcho = false}) {
     final String name = (item['name'] ?? '').toString();
     final labels = (item['labels'] as List? ?? []).map((e) => '$e').toList();
     final values =
@@ -414,6 +439,7 @@ extension _SourceControls on _Shelf {
       labels,
       values,
       sensitive: sensitive,
+      hideEcho: hideEcho,
     );
 
     if (_isReadOnlyPreference(item)) {
@@ -672,7 +698,7 @@ extension _SourceControls on _Shelf {
                                   (v) {
                                 draft[item['key']] = v;
                                 s.update();
-                              }),
+                              }, hideEcho: true),
                               if (draft.containsKey(item['key']))
                                 Align(
                                     alignment: Alignment.centerRight,

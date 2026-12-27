@@ -78,6 +78,59 @@ void main() {
     }
   });
 
+  testWidgets('source settings hide echoed values but keep other lines',
+      (tester) async {
+    final host = _PerfFakeHost(root, onRequest: (source, cmd) async {
+      if (cmd['op'] != 'settings') return const [];
+      return <JsonMap>[
+        {
+          'key': 'site',
+          'type': 'text',
+          'name': '插件资讯',
+          'value': 'https://example.org',
+          'summary': ' https://example.org  \r\n支持作者\r\n联系方式',
+          'enabled': true,
+        },
+        {
+          'key': 'domain',
+          'type': 'choice',
+          'name': 'API 域名',
+          'labels': ['主站线路', '备用线路'],
+          'values': ['a', 'b'],
+          'value': 'a',
+          'summary': '%s',
+          'enabled': true,
+        },
+        {
+          'key': 'custom',
+          'type': 'text',
+          'name': '自订域名',
+          'value': 'https://custom.example',
+          'summary': 'https://custom.example',
+          'enabled': true,
+        },
+      ];
+    });
+    final lib = Library(root, host: host);
+    try {
+      _registerSource(lib, '9001', 'DemoSource');
+      await tester.pumpWidget(MaterialApp(home: Bookshelf(library: lib, tab: 3)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('图源设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('支持作者\n联系方式'), findsOneWidget);
+      expect(find.text('主站线路'), findsOneWidget);
+      expect(find.text('https://custom.example'), findsOneWidget);
+      await tester.enterText(find.text('https://custom.example'), 'new');
+      await tester.pumpAndSettle();
+      expect(find.text('https://custom.example'), findsNothing);
+      expect(find.text('保存此项'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      lib.dispose();
+    }
+  });
+
   testWidgets('source settings format %s summaries, mask secrets, and hot-reload jar',
       (tester) async {
     tester.view.physicalSize = const Size(1280, 900);
