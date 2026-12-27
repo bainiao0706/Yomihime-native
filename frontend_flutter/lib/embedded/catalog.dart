@@ -1120,6 +1120,25 @@ extension Catalog on Library {
     );
   }
 
+  Map<int, ({int total, int unread, int downloaded})> shelfCountsMap() {
+    final stats = _loadChapterStatsByBook();
+    return {
+      for (final e in stats.entries)
+        e.key: (
+          total: (e.value['chapterCount'] as int?) ?? 0,
+          unread: (e.value['unreadCount'] as int?) ?? 0,
+          downloaded: (e.value['downloadedCount'] as int?) ?? 0,
+        ),
+    };
+  }
+
+  Map<int, List<String>> bookLabelsMap() {
+    final raw = _loadMembershipByBook();
+    return {
+      for (final e in raw.entries) e.key: e.value.toList(),
+    };
+  }
+
   List<JsonMap> filterAndSortBooks(
     List<JsonMap> sourceBooks, {
     Set<String> includeCategories = const {},

@@ -243,9 +243,13 @@ class Library extends ChangeNotifier {
       CREATE INDEX IF NOT EXISTS chapters_book_visited ON chapters(book, visited DESC, id DESC);
       CREATE INDEX IF NOT EXISTS chapters_added ON chapters(added DESC, id DESC);
       CREATE INDEX IF NOT EXISTS chapters_offline ON chapters(offline);
+      CREATE INDEX IF NOT EXISTS books_fav_id ON books(favorite, id DESC);
+      CREATE INDEX IF NOT EXISTS chapters_book_active_ord ON chapters(book, active, ordinal, id);
+      CREATE INDEX IF NOT EXISTS sources_jar ON sources(jar);
       CREATE TABLE IF NOT EXISTS options(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS categories(name TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS membership(book INTEGER REFERENCES books(id), category TEXT REFERENCES categories(name) ON DELETE CASCADE ON UPDATE CASCADE, PRIMARY KEY(book,category));
+      CREATE INDEX IF NOT EXISTS membership_category ON membership(category, book);
       CREATE TABLE IF NOT EXISTS packages(repo TEXT, pkg TEXT, code INTEGER NOT NULL, jar TEXT UNIQUE REFERENCES plugins(jar) ON DELETE CASCADE, PRIMARY KEY(repo,pkg));
       CREATE TABLE IF NOT EXISTS tracks(book INTEGER PRIMARY KEY REFERENCES books(id), media INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS repositories(url TEXT PRIMARY KEY, automatic INTEGER NOT NULL DEFAULT 0);
@@ -1012,9 +1016,16 @@ class Library extends ChangeNotifier {
     }
   }
 
-  static const _maxCoverCacheEntries = 64;
+  static const _maxCoverCacheEntries = 256;
+  static const _maxCoverCacheBytes = 48 * 1024 * 1024;
+  static const _maxPageCacheEntries = 24;
+  static const _maxPageCacheBytes = 64 * 1024 * 1024;
+  static const _maxSingleCachedPageBytes = 16 * 1024 * 1024;
   final _inFlight = <String, Future<Uint8List>>{};
   final _coverCache = <String, Uint8List>{};
+  int _coverCacheBytes = 0;
+  final _pageCache = <String, Uint8List>{};
+  int _pageCacheBytes = 0;
   String get _imageCacheDir => p.join(home.path, 'cache', 'images');
   String get _coverCacheDir => p.join(home.path, 'cache', 'covers');
   int get _now => DateTime.now().microsecondsSinceEpoch;
@@ -1031,11 +1042,55 @@ class Library extends ChangeNotifier {
     return hit;
   }
 
+  void _removeCachedCover(String key) {
+    final removed = _coverCache.remove(key);
+    if (removed != null) _coverCacheBytes -= removed.lengthInBytes;
+  }
+
+  void _clearCoverMemoryCache() {
+    _coverCache.clear();
+    _coverCacheBytes = 0;
+  }
+
   void _putCachedCover(String key, Uint8List bytes) {
-    _coverCache.remove(key);
+    final existing = _coverCache.remove(key);
+    if (existing != null) _coverCacheBytes -= existing.lengthInBytes;
     _coverCache[key] = bytes;
-    while (_coverCache.length > _maxCoverCacheEntries) {
-      _coverCache.remove(_coverCache.keys.first);
+    _coverCacheBytes += bytes.lengthInBytes;
+    while (_coverCache.length > _maxCoverCacheEntries ||
+        (_coverCacheBytes > _maxCoverCacheBytes && _coverCache.length > 1)) {
+      final oldestKey = _coverCache.keys.first;
+      final oldest = _coverCache.remove(oldestKey);
+      if (oldest != null) _coverCacheBytes -= oldest.lengthInBytes;
+    }
+  }
+
+  Uint8List? _getCachedPage(String key) {
+    final hit = _pageCache.remove(key);
+    if (hit != null) {
+      _pageCache[key] = hit;
+    }
+    return hit;
+  }
+
+  void _clearPageMemoryCache() {
+    _pageCache.clear();
+    _pageCacheBytes = 0;
+  }
+
+  void _putCachedPage(String key, Uint8List bytes) {
+    if (bytes.isEmpty || bytes.lengthInBytes > _maxSingleCachedPageBytes) {
+      return;
+    }
+    final existing = _pageCache.remove(key);
+    if (existing != null) _pageCacheBytes -= existing.lengthInBytes;
+    _pageCache[key] = bytes;
+    _pageCacheBytes += bytes.lengthInBytes;
+    while (_pageCache.length > _maxPageCacheEntries ||
+        (_pageCacheBytes > _maxPageCacheBytes && _pageCache.length > 1)) {
+      final oldestKey = _pageCache.keys.first;
+      final oldest = _pageCache.remove(oldestKey);
+      if (oldest != null) _pageCacheBytes -= oldest.lengthInBytes;
     }
   }
 
@@ -2582,7 +2637,7 @@ class Library extends ChangeNotifier {
     final key =
         sha256.convert(utf8.encode(jsonEncode([source, url]))).toString();
     _coverEpoch++;
-    _coverCache.remove(key);
+    _removeCachedCover(key);
     final diskFile = File(p.join(_coverCacheDir, '$key.img'));
     await _coverWrites.synchronized(() async {
       try {
@@ -3037,11 +3092,18 @@ class Library extends ChangeNotifier {
       return _readAsync(path, name);
     }
     final key = _onlineImageKey(book, ch, page, index);
+    if (useCache) {
+      final memHit = _getCachedPage(key);
+      if (memHit != null) return memHit;
+    }
     final cachedFile = File(p.join(_imageCacheDir, '$key.img'));
     if (useCache && cachedFile.existsSync()) {
       try {
         final cached = await cachedFile.readAsBytes();
-        if (cached.isNotEmpty) return cached;
+        if (cached.isNotEmpty) {
+          _putCachedPage(key, cached);
+          return cached;
+        }
       } catch (_) {}
     }
     if (!useCache) {
@@ -3054,6 +3116,7 @@ class Library extends ChangeNotifier {
         final data = await _call(
             book['source'], {'op': 'image', 'index': index, ...page});
         final bytes = base64Decode(data as String);
+        _putCachedPage(key, bytes);
         await _writeCacheFileAtomically(_imageCacheDir, '$key.img', bytes);
         return bytes;
       } finally {
@@ -3188,6 +3251,7 @@ class Library extends ChangeNotifier {
   /// Clears only chapter page disk caches and stale worker HTTP caches,
   /// preserving covers, offline downloads, progress, and local files.
   Future<int> clearChapterImageCache() async {
+    _clearPageMemoryCache();
     var deleted = await _clearCacheDirectory(_imageCacheDir);
     deleted += await _sweepStaleWorkerHttpCaches();
     _changed();
@@ -3200,7 +3264,7 @@ class Library extends ChangeNotifier {
     _coverEpoch++;
     final deleted = await _coverWrites
         .synchronized(() => _clearCacheDirectory(_coverCacheDir));
-    _coverCache.clear();
+    _clearCoverMemoryCache();
     try {
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
@@ -3210,12 +3274,13 @@ class Library extends ChangeNotifier {
   }
 
   Future<int> clearImageCache() async {
+    _clearPageMemoryCache();
     var deleted = await _clearCacheDirectory(_imageCacheDir);
     _coverEpoch++;
     deleted += await _coverWrites
         .synchronized(() => _clearCacheDirectory(_coverCacheDir));
     deleted += await _sweepStaleWorkerHttpCaches();
-    _coverCache.clear();
+    _clearCoverMemoryCache();
     try {
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
@@ -3487,6 +3552,8 @@ class Library extends ChangeNotifier {
       }
     }
     _pendingCovers.clear();
+    _clearCoverMemoryCache();
+    _clearPageMemoryCache();
     unawaited(host.close());
     db.dispose();
     super.dispose();

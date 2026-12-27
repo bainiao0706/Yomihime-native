@@ -1566,11 +1566,10 @@ extension _SourceControls on _Shelf {
   }
 
   Future<void> migrationCenter() async {
-    final filterController = TextEditingController();
-    try {
-      await showDialog<void>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _DialogTextControllerHost(
+        builder: (ctx, filterController) => StatefulBuilder(
           builder: (ctx, setDialogState) {
             return AlertDialog(
               title: Row(
@@ -1758,10 +1757,8 @@ extension _SourceControls on _Shelf {
             );
           },
         ),
-      );
-    } finally {
-      filterController.dispose();
-    }
+      ),
+    );
   }
 
   Future<void> _migrationCandidatesDialog(JsonMap oldBook) async {
@@ -1774,8 +1771,6 @@ extension _SourceControls on _Shelf {
             !hidden.contains(src['id']))
           src['id'] as String,
     ];
-    final queryController =
-        TextEditingController(text: (oldBook['title'] ?? '').toString());
     var searching = false;
     var cancelled = false;
     var completedCount = 0;
@@ -1786,8 +1781,10 @@ extension _SourceControls on _Shelf {
     try {
       await showDialog<void>(
         context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDialogState) {
+        builder: (ctx) => _DialogTextControllerHost(
+          initialText: (oldBook['title'] ?? '').toString(),
+          builder: (ctx, queryController) => StatefulBuilder(
+            builder: (ctx, setDialogState) {
             Future<void> runSearch() async {
               final term = queryController.text.trim();
               if (term.isEmpty || searching || otherSourceIds.isEmpty) return;
@@ -2033,12 +2030,12 @@ extension _SourceControls on _Shelf {
                 ),
               ],
             );
-          },
+            },
+          ),
         ),
       );
     } finally {
       cancelled = true;
-      queryController.dispose();
     }
   }
 

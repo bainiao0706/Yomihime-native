@@ -1727,17 +1727,50 @@ class _Shelf extends State<Bookshelf> {
         if (!_selectedBooks.add(id)) _selectedBooks.remove(id);
       });
 
-  Widget _buildBookListCard(BuildContext ctx, JsonMap b) {
+  _ShelfRenderSnapshot _makeShelfSnapshot() {
+    final categoryTags = _displayFlag('categoryTags', false);
+    return (
+      countsByBook: lib.shelfCountsMap(),
+      sourcesById: {
+        for (final s in lib.sources) (s['id']?.toString() ?? ''): s,
+      },
+      labelsByBook:
+          categoryTags ? lib.bookLabelsMap() : const <int, List<String>>{},
+      showTitleOverlay: lib.option('ui.display') != 'cover',
+      compact:
+          prefs.compactCardDensity || lib.option('ui.density') == 'compact',
+      unreadBadge: showUnreadBadge,
+      downloadedBadge: showDownloadedBadge,
+      sourceBadge: showSourceBadge,
+      localBadge: _displayFlag('local'),
+      langBadge: _displayFlag('lang', false),
+      categoryTags: categoryTags,
+      quickRead: _displayFlag('quickRead'),
+    );
+  }
+
+  String _sourceLabelFromMap(JsonMap b, Map<String, JsonMap> sourcesById) {
+    final src = (b['source'] as String?) ?? '';
+    if (src == 'local') return '本地';
+    return (sourcesById[src]?['name'] as String?) ?? src;
+  }
+
+  Widget _buildBookListCard(
+    BuildContext ctx,
+    JsonMap b,
+    _ShelfRenderSnapshot snap,
+  ) {
     final int bookId = b['id'] as int;
     final selected = _selectMode && _selectedBooks.contains(bookId);
-    final counts = lib.shelfCounts(bookId);
+    final counts =
+        snap.countsByBook[bookId] ?? (total: 0, unread: 0, downloaded: 0);
     final unreadCount = counts.unread;
     final downloadedCount = counts.downloaded;
     final subtitleParts = <String>[
       '${counts.total} 章',
-      if (showUnreadBadge) unreadCount == 0 ? '已读完' : '$unreadCount 未读',
-      if (showDownloadedBadge && downloadedCount > 0) '$downloadedCount 离线',
-      if (showSourceBadge) _sourceDisplayLabel(b),
+      if (snap.unreadBadge) unreadCount == 0 ? '已读完' : '$unreadCount 未读',
+      if (snap.downloadedBadge && downloadedCount > 0) '$downloadedCount 离线',
+      if (snap.sourceBadge) _sourceLabelFromMap(b, snap.sourcesById),
     ];
 
     return GestureDetector(
@@ -1771,6 +1804,7 @@ class _Shelf extends State<Bookshelf> {
           query.text.isEmpty ? '书架还是空的' : '没有匹配的漫画',
           '导入图片目录、CBZ 或 ZIP，也可以到「浏览」安装图源。');
     }
+    final snap = _makeShelfSnapshot();
     if (groupBy != 'none') {
       final groups = lib.groupBooks(items, groupBy);
       return CustomScrollView(controller: _shelfScroll, slivers: [
@@ -1781,7 +1815,8 @@ class _Shelf extends State<Bookshelf> {
           SliverList.separated(
               separatorBuilder: (_, __) => const Divider(indent: 68, height: 1),
               itemCount: g.value.length,
-              itemBuilder: (ctx, i) => _buildBookListCard(ctx, g.value[i])),
+              itemBuilder: (ctx, i) =>
+                  _buildBookListCard(ctx, g.value[i], snap)),
         ],
       ]);
     }
@@ -1790,33 +1825,37 @@ class _Shelf extends State<Bookshelf> {
         controller: _shelfScroll,
         padding: const EdgeInsets.only(top: 8),
         itemCount: items.length,
-        itemBuilder: (ctx, i) => _buildBookListCard(ctx, items[i]));
+        itemBuilder: (ctx, i) => _buildBookListCard(ctx, items[i], snap));
   }
 
-  Widget _buildBookGridCard(BuildContext ctx, JsonMap b) {
+  Widget _buildBookGridCard(
+    BuildContext ctx,
+    JsonMap b,
+    _ShelfRenderSnapshot snap,
+  ) {
     final id = b['id'] as int;
-    final counts = lib.shelfCounts(id);
+    final src = (b['source'] as String?) ?? '';
+    final counts =
+        snap.countsByBook[id] ?? (total: 0, unread: 0, downloaded: 0);
     return ClassicMangaCard(
         key: ValueKey(id),
         library: lib,
         book: b,
         selected: _selectedBooks.contains(id),
         selectMode: _selectMode,
-        showTitleOverlay: lib.option('ui.display') != 'cover',
-        compact:
-            prefs.compactCardDensity || lib.option('ui.density') == 'compact',
-        unreadCount: showUnreadBadge ? counts.unread : null,
-        downloadedCount: showDownloadedBadge ? counts.downloaded : null,
-        showSourceBadge: showSourceBadge,
-        sourceBadge: showSourceBadge ? _sourceDisplayLabel(b) : null,
-        isLocal: _displayFlag('local') && b['source'] == 'local',
-        langBadge: _displayFlag('lang', false)
-            ? (lib.sources
-                .where((row) => row['id'] == b['source'])
-                .firstOrNull?['lang'] as String?)
+        showTitleOverlay: snap.showTitleOverlay,
+        compact: snap.compact,
+        unreadCount: snap.unreadBadge ? counts.unread : null,
+        downloadedCount: snap.downloadedBadge ? counts.downloaded : null,
+        showSourceBadge: snap.sourceBadge,
+        sourceBadge:
+            snap.sourceBadge ? _sourceLabelFromMap(b, snap.sourcesById) : null,
+        isLocal: snap.localBadge && src == 'local',
+        langBadge: snap.langBadge
+            ? (snap.sourcesById[src]?['lang'] as String?)
             : null,
-        categoryTag: _displayFlag('categoryTags', false)
-            ? lib.labels(id).join(' · ')
+        categoryTag: snap.categoryTags
+            ? (snap.labelsByBook[id] ?? const <String>[]).join(' · ')
             : null,
         onTap: () => _selectMode ? _toggleBook(id) : detail(b),
         onLongPress: () => _toggleBook(id),
@@ -1824,15 +1863,15 @@ class _Shelf extends State<Bookshelf> {
             ? null
             : (e) => _showBookContextMenu(
                 ctx, e.globalPosition, b, lib.chapters(b['id'])),
-        onQuickRead:
-            !_displayFlag("quickRead") || _selectMode || counts.total == 0
-                ? null
-                : () => _quickRead(b, lib.chapters(b['id'])));
+        onQuickRead: !snap.quickRead || _selectMode || counts.total == 0
+            ? null
+            : () => _quickRead(b, lib.chapters(b['id'])));
   }
 
   Widget grid(List<JsonMap> items) {
     if (items.isEmpty) return bookList(items);
 
+    final snap = _makeShelfSnapshot();
     final double maxExtent = switch (lib.option('ui.density', 'standard')) {
       'compact' => 150,
       'comfortable' => 260,
@@ -1859,7 +1898,7 @@ class _Shelf extends State<Bookshelf> {
                 child: _groupHeader(context, g.key, g.value.length)),
           SliverGrid(
               delegate: SliverChildBuilderDelegate(
-                  (ctx, i) => _buildBookGridCard(ctx, g.value[i]),
+                  (ctx, i) => _buildBookGridCard(ctx, g.value[i], snap),
                   childCount: g.value.length),
               gridDelegate: delegate),
         ],
@@ -1870,7 +1909,7 @@ class _Shelf extends State<Bookshelf> {
         padding: const EdgeInsets.only(top: 12),
         gridDelegate: delegate,
         itemCount: items.length,
-        itemBuilder: (ctx, i) => _buildBookGridCard(ctx, items[i]));
+        itemBuilder: (ctx, i) => _buildBookGridCard(ctx, items[i], snap));
   }
 
   Widget _updatesView() {
@@ -3711,6 +3750,50 @@ String _formatDateTime(int raw) {
   return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
 }
 
+class _DialogTextControllerHost extends StatefulWidget {
+  const _DialogTextControllerHost({
+    this.initialText = '',
+    required this.builder,
+  });
+
+  final String initialText;
+  final Widget Function(BuildContext context, TextEditingController controller)
+      builder;
+
+  @override
+  State<_DialogTextControllerHost> createState() =>
+      _DialogTextControllerHostState();
+}
+
+class _DialogTextControllerHostState extends State<_DialogTextControllerHost> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialText);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _controller);
+}
+
+typedef _ShelfRenderSnapshot = ({
+  Map<int, ({int total, int unread, int downloaded})> countsByBook,
+  Map<String, JsonMap> sourcesById,
+  Map<int, List<String>> labelsByBook,
+  bool showTitleOverlay,
+  bool compact,
+  bool unreadBadge,
+  bool downloadedBadge,
+  bool sourceBadge,
+  bool localBadge,
+  bool langBadge,
+  bool categoryTags,
+  bool quickRead,
+});
+
 class _Cover extends StatefulWidget {
   const _Cover({super.key, required this.library, required this.book});
   final Library library;
@@ -3721,11 +3804,32 @@ class _Cover extends StatefulWidget {
 }
 
 class _CoverState extends State<_Cover> {
-  late final Uint8List? _syncBytes =
-      widget.book['source'] != 'local'
-          ? widget.library.cachedCoverBytes(widget.book)
-          : null;
-  late final Future<Uint8List>? _bytes = _syncBytes == null ? _read() : null;
+  Uint8List? _syncBytes;
+  Future<Uint8List>? _bytes;
+
+  void _refreshCover() {
+    _syncBytes = widget.book['source'] != 'local'
+        ? widget.library.cachedCoverBytes(widget.book)
+        : null;
+    _bytes = _syncBytes == null ? _read() : null;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshCover();
+  }
+
+  @override
+  void didUpdateWidget(_Cover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.book['cover'] != widget.book['cover'] ||
+        oldWidget.book['source'] != widget.book['source'] ||
+        oldWidget.book['id'] != widget.book['id'] ||
+        !identical(oldWidget.library, widget.library)) {
+      _refreshCover();
+    }
+  }
   Future<Uint8List> _read() async {
     final b = widget.book;
     if (b['source'] != 'local') {
