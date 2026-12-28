@@ -1,4 +1,6 @@
 import 'dart:io';
+import '../utils/translations.dart';
+import 'language_picker.dart';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -364,7 +366,7 @@ class _WelcomePageState extends State<WelcomePage> {
               builder: (context, constraints) {
                 final horizontalPad = constraints.maxWidth > 680 ? 28.0 : 12.0;
                 final verticalPad = constraints.maxHeight > 640 ? 24.0 : 12.0;
-                final compact = constraints.maxWidth < 680;
+                final compact = constraints.maxWidth < 820;
                 final cardHeight = (constraints.maxHeight - verticalPad * 2)
                     .clamp(380.0, 600.0);
 
@@ -490,12 +492,16 @@ class _WelcomePageState extends State<WelcomePage> {
             ],
           ),
           const Spacer(),
-          _StepPillIndicator(
-            labels: _stepLabels,
-            current: _step,
-            compact: compact,
-            onTap: _goToStep,
-          ),
+          Flexible(
+              flex: 10,
+              child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: _StepPillIndicator(
+                    labels: _stepLabels.tl,
+                    current: _step,
+                    compact: compact,
+                    onTap: _goToStep,
+                  ))),
           const Spacer(),
           TextButton(
             onPressed: _finish,
@@ -504,7 +510,7 @@ class _WelcomePageState extends State<WelcomePage> {
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               minimumSize: const Size(0, 32),
             ),
-            child: const Text('跳过', style: TextStyle(fontSize: 13)),
+            child: Text('跳过'.tl, style: const TextStyle(fontSize: 13)),
           ),
         ],
       ),
@@ -527,7 +533,7 @@ class _WelcomePageState extends State<WelcomePage> {
             TextButton.icon(
               onPressed: _back,
               icon: const Icon(Icons.arrow_back_rounded, size: 18),
-              label: const Text('上一步'),
+              label: Text('上一步'.tl),
               style: TextButton.styleFrom(
                 foregroundColor: scheme.onSurfaceVariant,
                 padding:
@@ -547,28 +553,34 @@ class _WelcomePageState extends State<WelcomePage> {
               ),
             ),
           if (compact) const Spacer(),
-          FilledButton.icon(
-            onPressed: isLast ? _finish : _next,
-            iconAlignment:
-                isLast ? IconAlignment.start : IconAlignment.end,
-            icon: Icon(
-              isLast ? Icons.check_rounded : Icons.arrow_forward_rounded,
-              size: 18,
-            ),
-            label: Text(
-              isLast ? '开始使用 Yomihime' : '下一步',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            style: FilledButton.styleFrom(
-              padding: EdgeInsets.symmetric(
-                horizontal: isLast ? 22 : 20,
-                vertical: 12,
-              ),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-          ),
+          Flexible(
+              flex: 6,
+              child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: FilledButton.icon(
+                    onPressed: isLast ? _finish : _next,
+                    iconAlignment:
+                        isLast ? IconAlignment.start : IconAlignment.end,
+                    icon: Icon(
+                      isLast
+                          ? Icons.check_rounded
+                          : Icons.arrow_forward_rounded,
+                      size: 18,
+                    ),
+                    label: Text(
+                      isLast ? '开始使用 Yomihime'.tl : '下一步'.tl,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    style: FilledButton.styleFrom(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isLast ? 22 : 20,
+                        vertical: 12,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ))),
         ],
       ),
     );
@@ -628,38 +640,38 @@ class _WelcomePageState extends State<WelcomePage> {
     final isDark = themeIsDark(context);
 
     final pillars = _isEmbedded
-        ? const [
+        ? [
             (
               Icons.memory_outlined,
-              '内置引擎',
-              'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口',
+              '内置引擎'.tl,
+              'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口'.tl,
             ),
             (
               Icons.auto_stories_outlined,
-              '原生阅读',
-              '日漫、条漫、双页排版与桌面快捷键开箱即用',
+              '原生阅读'.tl,
+              '日漫、条漫、双页排版与桌面快捷键开箱即用'.tl,
             ),
             (
               Icons.extension_outlined,
-              '自由扩展',
-              '支持本地漫画、图源仓库与 .tachibk 旧书架备份迁入',
+              '自由扩展'.tl,
+              '支持本地漫画、图源仓库与 .tachibk 旧书架备份迁入'.tl,
             ),
           ]
-        : const [
+        : [
             (
               Icons.dns_outlined,
-              '本地托管',
-              '内置 Suwayomi 服务驱动，书架与记录由你掌控',
+              '本地托管'.tl,
+              '内置 Suwayomi 服务驱动，书架与记录由你掌控'.tl,
             ),
             (
               Icons.auto_stories_outlined,
-              '原生阅读',
-              '日漫、条漫、双页排版与桌面快捷键开箱即用',
+              '原生阅读'.tl,
+              '日漫、条漫、双页排版与桌面快捷键开箱即用'.tl,
             ),
             (
               Icons.extension_outlined,
-              '自由扩展',
-              '兼容扩展源与 .tachibk 备份无缝迁移',
+              '自由扩展'.tl,
+              '兼容扩展源与 .tachibk 备份无缝迁移'.tl,
             ),
           ];
 
@@ -683,7 +695,7 @@ class _WelcomePageState extends State<WelcomePage> {
         ),
         const SizedBox(height: 16),
         Text(
-          '欢迎使用 Yomihime',
+          '欢迎使用 Yomihime'.tl,
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: compact ? 26 : 32,
@@ -692,7 +704,12 @@ class _WelcomePageState extends State<WelcomePage> {
             color: scheme.onSurface,
           ),
         ),
-        const SizedBox(height: 28),
+        const SizedBox(height: 18),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: LanguagePicker(onChanged: () => setState(() {})),
+        ),
+        const SizedBox(height: 18),
         if (compact)
           Column(
             children: [
@@ -728,7 +745,7 @@ class _WelcomePageState extends State<WelcomePage> {
         TextButton.icon(
           onPressed: () => _goToStep(4),
           icon: const Icon(Icons.restore_rounded, size: 17),
-          label: const Text('已有备份？直接导入'),
+          label: Text('已有备份？直接导入'.tl),
           style: TextButton.styleFrom(
             foregroundColor: scheme.primary,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -753,11 +770,11 @@ class _WelcomePageState extends State<WelcomePage> {
       children: [
         _buildStepHeader(
           context,
-          title: '外观与主题',
-          subtitle: '选择符合偏好的明暗模式、强调色与界面风格',
+          title: '外观与主题'.tl,
+          subtitle: '选择符合偏好的明暗模式、强调色与界面风格'.tl,
         ),
         const SizedBox(height: 20),
-        const _SectionLabel('明暗模式'),
+        _SectionLabel('明暗模式'.tl),
         const SizedBox(height: 8),
         Row(
           children: [
@@ -765,7 +782,7 @@ class _WelcomePageState extends State<WelcomePage> {
               child: _SelectableOptionCard(
                 selected: darkMode == 0,
                 icon: Icons.brightness_auto_rounded,
-                title: '跟随系统',
+                title: '跟随系统'.tl,
                 onTap: () => _updateThemeMode(0),
               ),
             ),
@@ -774,7 +791,7 @@ class _WelcomePageState extends State<WelcomePage> {
               child: _SelectableOptionCard(
                 selected: darkMode == 1,
                 icon: Icons.light_mode_rounded,
-                title: '浅色',
+                title: '浅色'.tl,
                 onTap: () => _updateThemeMode(1),
               ),
             ),
@@ -783,7 +800,7 @@ class _WelcomePageState extends State<WelcomePage> {
               child: _SelectableOptionCard(
                 selected: darkMode == 2,
                 icon: Icons.dark_mode_rounded,
-                title: '深色',
+                title: '深色'.tl,
                 onTap: () => _updateThemeMode(2),
               ),
             ),
@@ -804,7 +821,7 @@ class _WelcomePageState extends State<WelcomePage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'AMOLED 纯黑模式',
+                      'AMOLED 纯黑模式'.tl,
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w600,
@@ -812,7 +829,7 @@ class _WelcomePageState extends State<WelcomePage> {
                       ),
                     ),
                     Text(
-                      '深色模式下使用纯黑背景',
+                      '深色模式下使用纯黑背景'.tl,
                       style: TextStyle(
                         fontSize: 12,
                         color: scheme.onSurfaceVariant,
@@ -829,7 +846,7 @@ class _WelcomePageState extends State<WelcomePage> {
           ),
         ),
         const SizedBox(height: 18),
-        const _SectionLabel('主题强调色'),
+        _SectionLabel('主题强调色'.tl),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,
@@ -837,7 +854,7 @@ class _WelcomePageState extends State<WelcomePage> {
           children: [
             for (final item in _accentLabels)
               _AccentSwatch(
-                label: item.$1,
+                label: item.$1.tl,
                 color: item.$2 == 0 ? scheme.primary : colors[item.$2 - 1],
                 isDynamic: item.$2 == 0,
                 selected: accentIdx == item.$2,
@@ -846,7 +863,7 @@ class _WelcomePageState extends State<WelcomePage> {
           ],
         ),
         const SizedBox(height: 18),
-        const _SectionLabel('界面风格'),
+        _SectionLabel('界面风格'.tl),
         const SizedBox(height: 8),
         Row(
           children: [
@@ -855,7 +872,7 @@ class _WelcomePageState extends State<WelcomePage> {
                 selected: !isFluent,
                 icon: Icons.layers_outlined,
                 title: 'Material 3',
-                subtitle: '柔和圆角与分层色调',
+                subtitle: '柔和圆角与分层色调'.tl,
                 onTap: () => _updateUiStyle(fluent: false),
               ),
             ),
@@ -865,7 +882,7 @@ class _WelcomePageState extends State<WelcomePage> {
                 selected: isFluent,
                 icon: Icons.window_outlined,
                 title: 'Fluent',
-                subtitle: 'Windows 原生简洁质感',
+                subtitle: 'Windows 原生简洁质感'.tl,
                 onTap: () => _updateUiStyle(fluent: true),
               ),
             ),
@@ -887,8 +904,8 @@ class _WelcomePageState extends State<WelcomePage> {
         children: [
           _buildStepHeader(
             context,
-            title: '内置引擎与数据',
-            subtitle: '内置版已集成书库与图源运行时，无需启动外部 Suwayomi 服务',
+            title: '内置引擎与数据'.tl,
+            subtitle: '内置版已集成书库与图源运行时，无需启动外部 Suwayomi 服务'.tl,
           ),
           const SizedBox(height: 20),
           _SurfaceTile(
@@ -916,17 +933,19 @@ class _WelcomePageState extends State<WelcomePage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text(
-                                '内置后端已就绪',
+                                '内置后端已就绪'.tl,
                                 style: TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.w700,
                                   color: scheme.onSurface,
                                 ),
                               ),
-                              const SizedBox(width: 8),
                               Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 8,
@@ -936,9 +955,9 @@ class _WelcomePageState extends State<WelcomePage> {
                                   color: readyColor.withValues(alpha: 0.14),
                                   borderRadius: BorderRadius.circular(999),
                                 ),
-                                child: const Text(
-                                  '免配置',
-                                  style: TextStyle(
+                                child: Text(
+                                  '免配置'.tl,
+                                  style: const TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w600,
                                     color: readyColor,
@@ -949,7 +968,8 @@ class _WelcomePageState extends State<WelcomePage> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口。',
+                            'Dart + SQLite 管理书库，按需调用随包 Java 21 图源运行时，免装 Java、免开服务端口。'
+                                .tl,
                             style: TextStyle(
                               fontSize: 12.5,
                               height: 1.45,
@@ -965,7 +985,7 @@ class _WelcomePageState extends State<WelcomePage> {
             ),
           ),
           const SizedBox(height: 16),
-          const _SectionLabel('快速入口'),
+          _SectionLabel('快速入口'.tl),
           const SizedBox(height: 8),
           _SurfaceTile(
             padding: const EdgeInsets.all(16),
@@ -983,7 +1003,8 @@ class _WelcomePageState extends State<WelcomePage> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        '在线图源与插件：前往「浏览 → 安装 APK / JAR 或图源仓库」添加图源；本地漫画可直接在「书架」导入 CBZ / ZIP 或图片目录。',
+                        '在线图源与插件：前往「浏览 → 安装 APK / JAR 或图源仓库」添加图源；本地漫画可直接在「书架」导入 CBZ / ZIP 或图片目录。'
+                            .tl,
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.45,
@@ -1005,7 +1026,7 @@ class _WelcomePageState extends State<WelcomePage> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        '旧书架迁入：前往「更多 → 导入旧书架备份」导入 .tachibk 备份文件。',
+                        '旧书架迁入：前往「更多 → 导入旧书架备份」导入 .tachibk 备份文件。'.tl,
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.45,
@@ -1025,16 +1046,15 @@ class _WelcomePageState extends State<WelcomePage> {
     final connected = _service.status.connected;
     final downloadsPath = _service.effectiveDownloadsPath;
     final busy = _startingServer || _testingConnection;
-    final statusColor =
-        connected ? const Color(0xFF22C55E) : scheme.outline;
+    final statusColor = connected ? const Color(0xFF22C55E) : scheme.outline;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildStepHeader(
           context,
-          title: '后端与存储',
-          subtitle: '管理本地 Suwayomi-Server 连接状态与默认下载目录',
+          title: '后端与存储'.tl,
+          subtitle: '管理本地 Suwayomi-Server 连接状态与默认下载目录'.tl,
         ),
         const SizedBox(height: 20),
         _SurfaceTile(
@@ -1067,7 +1087,7 @@ class _WelcomePageState extends State<WelcomePage> {
                         Row(
                           children: [
                             Text(
-                              connected ? '后端已连接' : '后端未连接',
+                              connected ? '后端已连接'.tl : '后端未连接'.tl,
                               style: TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w700,
@@ -1088,8 +1108,8 @@ class _WelcomePageState extends State<WelcomePage> {
                                 connected
                                     ? (_service.status.version.isNotEmpty
                                         ? _service.status.version
-                                        : '在线')
-                                    : '离线',
+                                        : '在线'.tl)
+                                    : '离线'.tl,
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
@@ -1117,8 +1137,8 @@ class _WelcomePageState extends State<WelcomePage> {
                   padding: const EdgeInsets.only(top: 12),
                   child: _InlineBanner(
                     text: _connectionMessage ?? _service.managedNotice!,
-                    isError: _connectionMessage != null &&
-                        _connectionMessageIsError,
+                    isError:
+                        _connectionMessage != null && _connectionMessageIsError,
                   ),
                 ),
               const SizedBox(height: 16),
@@ -1131,14 +1151,14 @@ class _WelcomePageState extends State<WelcomePage> {
                     icon: _startingServer
                         ? const _TinySpinner()
                         : const Icon(Icons.play_arrow_rounded, size: 18),
-                    label: Text(_startingServer ? '启动中…' : '启动本地后端'),
+                    label: Text(_startingServer ? '启动中…'.tl : '启动本地后端'.tl),
                   ),
                   OutlinedButton.icon(
                     onPressed: busy ? null : _testConnection,
                     icon: _testingConnection
                         ? const _TinySpinner()
                         : const Icon(Icons.wifi_tethering_rounded, size: 18),
-                    label: Text(_testingConnection ? '检测中…' : '测试连接'),
+                    label: Text(_testingConnection ? '检测中…'.tl : '测试连接'.tl),
                   ),
                 ],
               ),
@@ -1146,7 +1166,7 @@ class _WelcomePageState extends State<WelcomePage> {
           ),
         ),
         const SizedBox(height: 16),
-        const _SectionLabel('下载目录'),
+        _SectionLabel('下载目录'.tl),
         const SizedBox(height: 8),
         _SurfaceTile(
           padding: const EdgeInsets.all(16),
@@ -1163,7 +1183,7 @@ class _WelcomePageState extends State<WelcomePage> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: SelectableText(
-                      downloadsPath.isEmpty ? '尚未检测到下载目录' : downloadsPath,
+                      downloadsPath.isEmpty ? '尚未检测到下载目录'.tl : downloadsPath,
                       style: TextStyle(
                         fontSize: 13,
                         color: downloadsPath.isEmpty
@@ -1183,7 +1203,7 @@ class _WelcomePageState extends State<WelcomePage> {
                     onPressed:
                         downloadsPath.isEmpty ? null : _openDownloadsDirectory,
                     icon: const Icon(Icons.folder_open_rounded, size: 18),
-                    label: const Text('打开目录'),
+                    label: Text('打开目录'.tl),
                   ),
                   OutlinedButton.icon(
                     onPressed: (!connected || _updatingFolder)
@@ -1193,7 +1213,7 @@ class _WelcomePageState extends State<WelcomePage> {
                         ? const _TinySpinner()
                         : const Icon(Icons.edit_location_alt_outlined,
                             size: 18),
-                    label: Text(_updatingFolder ? '保存中…' : '修改目录'),
+                    label: Text(_updatingFolder ? '保存中…'.tl : '修改目录'.tl),
                   ),
                 ],
               ),
@@ -1201,7 +1221,7 @@ class _WelcomePageState extends State<WelcomePage> {
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: Text(
-                    '连接后端后可修改默认下载目录',
+                    '连接后端后可修改默认下载目录'.tl,
                     style: TextStyle(
                       fontSize: 12,
                       color: scheme.onSurfaceVariant,
@@ -1222,18 +1242,18 @@ class _WelcomePageState extends State<WelcomePage> {
     final scheme = Theme.of(context).colorScheme;
     final current = _readingMode;
 
-    const modes = [
-      ('1', '从左至右', '适合国漫与美漫翻页', _ReadingPreviewType.ltr),
-      ('2', '从右至左', '经典日漫阅读顺序', _ReadingPreviewType.rtl),
-      ('4', '连续条漫', '纵向平滑滚动阅读', _ReadingPreviewType.webtoon),
-      ('5', '双页', '桌面宽屏跨页浏览', _ReadingPreviewType.dual),
+    final modes = [
+      ('1', '从左至右'.tl, '适合国漫与美漫翻页'.tl, _ReadingPreviewType.ltr),
+      ('2', '从右至左'.tl, '经典日漫阅读顺序'.tl, _ReadingPreviewType.rtl),
+      ('4', '连续条漫'.tl, '纵向平滑滚动阅读'.tl, _ReadingPreviewType.webtoon),
+      ('5', '双页'.tl, '桌面宽屏跨页浏览'.tl, _ReadingPreviewType.dual),
     ];
 
-    const shortcuts = [
-      ('← →', '翻页'),
-      ('Ctrl+K', '快捷搜索'),
-      ('F12', '全屏'),
-      ('Tab', '工具栏'),
+    final shortcuts = [
+      ('← →', '翻页'.tl),
+      ('Ctrl+K', '快捷搜索'.tl),
+      ('F12', '全屏'.tl),
+      ('Tab', '工具栏'.tl),
     ];
 
     return Column(
@@ -1241,8 +1261,8 @@ class _WelcomePageState extends State<WelcomePage> {
       children: [
         _buildStepHeader(
           context,
-          title: '阅读偏好',
-          subtitle: '设定默认翻页方向，之后也可在阅读器内随时切换',
+          title: '阅读偏好'.tl,
+          subtitle: '设定默认翻页方向，之后也可在阅读器内随时切换'.tl,
         ),
         const SizedBox(height: 20),
         GridView.builder(
@@ -1253,7 +1273,7 @@ class _WelcomePageState extends State<WelcomePage> {
             crossAxisCount: compact ? 2 : 4,
             mainAxisSpacing: 12,
             crossAxisSpacing: 12,
-            childAspectRatio: compact ? 1.1 : 0.92,
+            mainAxisExtent: 200,
           ),
           itemBuilder: (context, index) {
             final item = modes[index];
@@ -1268,7 +1288,7 @@ class _WelcomePageState extends State<WelcomePage> {
           },
         ),
         const SizedBox(height: 22),
-        const _SectionLabel('桌面快捷键'),
+        _SectionLabel('桌面快捷键'.tl),
         const SizedBox(height: 8),
         _SurfaceTile(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -1327,18 +1347,18 @@ class _WelcomePageState extends State<WelcomePage> {
     final connected = _service.status.connected;
 
     final themeSummary = switch (appdata.appSettings.darkMode) {
-      1 => '浅色',
-      2 => _isPureBlack ? 'AMOLED 纯黑' : '深色',
-      _ => _isPureBlack ? '跟随系统 · 纯黑' : '跟随系统',
+      1 => '浅色'.tl,
+      2 => _isPureBlack ? 'AMOLED 纯黑'.tl : '深色'.tl,
+      _ => _isPureBlack ? '跟随系统 · 纯黑'.tl : '跟随系统'.tl,
     };
 
     final styleSummary = _isFluent ? 'Fluent' : 'Material 3';
 
     final readSummary = switch (_readingMode) {
-      '2' => '从右至左',
-      '4' => '连续条漫',
-      '5' => '双页',
-      _ => '从左至右',
+      '2' => '从右至左'.tl,
+      '4' => '连续条漫'.tl,
+      '5' => '双页'.tl,
+      _ => '从左至右'.tl,
     };
 
     return Column(
@@ -1346,10 +1366,10 @@ class _WelcomePageState extends State<WelcomePage> {
       children: [
         _buildStepHeader(
           context,
-          title: _isEmbedded ? '迁移与开始' : '备份与开始',
+          title: _isEmbedded ? '迁移与开始'.tl : '备份与开始'.tl,
           subtitle: _isEmbedded
-              ? '了解旧书架迁入与图源安装入口，立即进入 Yomihime'
-              : '可选导入已有备份，或立即进入 Yomihime',
+              ? '了解旧书架迁入与图源安装入口，立即进入 Yomihime'.tl
+              : '可选导入已有备份，或立即进入 Yomihime'.tl,
         ),
         const SizedBox(height: 20),
         if (_isEmbedded)
@@ -1379,7 +1399,7 @@ class _WelcomePageState extends State<WelcomePage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '书架迁入与图源安装',
+                            '书架迁入与图源安装'.tl,
                             style: TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
@@ -1388,7 +1408,7 @@ class _WelcomePageState extends State<WelcomePage> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '内置版数据由本地 SQLite 直接管理，无需连接外部服务',
+                            '内置版数据由本地 SQLite 直接管理，无需连接外部服务'.tl,
                             style: TextStyle(
                               fontSize: 12.5,
                               color: scheme.onSurfaceVariant,
@@ -1400,9 +1420,10 @@ class _WelcomePageState extends State<WelcomePage> {
                   ],
                 ),
                 const SizedBox(height: 14),
-                const _InlineBanner(
+                _InlineBanner(
                   text:
-                      '如需迁入旧版备份，请前往「更多 → 导入旧书架备份」；如需安装在线插件或订阅仓库，请前往「浏览 → 安装 APK / JAR 或图源仓库」。',
+                      '如需迁入旧版备份，请前往「更多 → 导入旧书架备份」；如需安装在线插件或订阅仓库，请前往「浏览 → 安装 APK / JAR 或图源仓库」。'
+                          .tl,
                   isError: false,
                 ),
               ],
@@ -1435,7 +1456,7 @@ class _WelcomePageState extends State<WelcomePage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '导入 .tachibk 备份',
+                            '导入 .tachibk 备份'.tl,
                             style: TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
@@ -1444,7 +1465,7 @@ class _WelcomePageState extends State<WelcomePage> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '恢复书架分类、收藏与阅读进度',
+                            '恢复书架分类、收藏与阅读进度'.tl,
                             style: TextStyle(
                               fontSize: 12.5,
                               color: scheme.onSurfaceVariant,
@@ -1476,13 +1497,13 @@ class _WelcomePageState extends State<WelcomePage> {
                       icon: _restoringBackup
                           ? const _TinySpinner()
                           : const Icon(Icons.file_open_outlined, size: 18),
-                      label: Text(_restoringBackup ? '导入中…' : '选择备份文件'),
+                      label: Text(_restoringBackup ? '导入中…'.tl : '选择备份文件'.tl),
                     ),
                     if (!connected)
                       TextButton.icon(
                         onPressed: () => _goToStep(2),
                         icon: const Icon(Icons.link_rounded, size: 16),
-                        label: const Text('前往连接后端'),
+                        label: Text('前往连接后端'.tl),
                       ),
                   ],
                 ),
@@ -1490,7 +1511,7 @@ class _WelcomePageState extends State<WelcomePage> {
             ),
           ),
         const SizedBox(height: 18),
-        const _SectionLabel('配置摘要'),
+        _SectionLabel('配置摘要'.tl),
         const SizedBox(height: 8),
         _SurfaceTile(
           padding: const EdgeInsets.all(16),
@@ -1500,24 +1521,24 @@ class _WelcomePageState extends State<WelcomePage> {
             children: [
               _SummaryChip(
                 icon: Icons.palette_outlined,
-                label: '外观',
+                label: '外观'.tl,
                 value: '$themeSummary · $styleSummary',
               ),
               if (_isEmbedded)
-                const _SummaryChip(
+                _SummaryChip(
                   icon: Icons.memory_outlined,
-                  label: '引擎',
-                  value: '内置版（Dart + SQLite）',
+                  label: '引擎'.tl,
+                  value: '内置版（Dart + SQLite）'.tl,
                 )
               else
                 _SummaryChip(
                   icon: Icons.cloud_outlined,
-                  label: '后端',
-                  value: connected ? '已连接' : '稍后连接',
+                  label: '后端'.tl,
+                  value: connected ? '已连接'.tl : '稍后连接'.tl,
                 ),
               _SummaryChip(
                 icon: Icons.chrome_reader_mode_outlined,
-                label: '阅读',
+                label: '阅读'.tl,
                 value: readSummary,
               ),
             ],
@@ -1544,7 +1565,7 @@ class _WelcomePageState extends State<WelcomePage> {
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  '一切已准备就绪，随时可在设置中再次打开本引导。',
+                  '一切已准备就绪，随时可在设置中再次打开本引导。'.tl,
                   style: TextStyle(
                     fontSize: 13,
                     color: scheme.onSurface,
@@ -2077,7 +2098,8 @@ class _ReadingModeCard extends StatelessWidget {
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: selected
-                ? scheme.primaryContainer.withValues(alpha: isDark ? 0.42 : 0.65)
+                ? scheme.primaryContainer
+                    .withValues(alpha: isDark ? 0.42 : 0.65)
                 : isDark
                     ? scheme.surfaceContainer.withValues(alpha: 0.6)
                     : scheme.surfaceContainerLowest,
@@ -2242,14 +2264,15 @@ class _SummaryChip extends StatelessWidget {
               color: scheme.onSurfaceVariant,
             ),
           ),
-          Text(
+          Flexible(
+              child: Text(
             value,
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w600,
               color: scheme.onSurface,
             ),
-          ),
+          )),
         ],
       ),
     );

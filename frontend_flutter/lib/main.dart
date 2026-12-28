@@ -1,3 +1,4 @@
+import 'foundation/app_languages.dart';
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart'
@@ -321,6 +322,24 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   }
 
   Widget _buildRootPage() {
+    Widget root(bool firstUse) {
+      if (firstUse &&
+          appdata.settings[13] != "1" &&
+          SuwayomiService.instance.isEmbeddedMode) {
+        return const WelcomePage();
+      }
+      final initialWidgetAction = _initialWidgetAction;
+      _initialWidgetAction = null;
+      return appdata.settings[13] == "1"
+          ? const AuthPage()
+          : MainPage(initialWidgetAction: initialWidgetAction);
+    }
+
+    // init() has already read desktop settings. A second read can race
+    // the language write and reset the wizard while it is on screen.
+    if (!App.isAndroid) {
+      return root(appdata.firstUse.length <= 3 || appdata.firstUse[3] != '1');
+    }
     return FutureBuilder<bool>(
       future: _checkFirstUse(),
       builder: (context, snapshot) {
@@ -335,15 +354,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               "Error checking firstUse: ${snapshot.error}");
           return MainPage(initialWidgetAction: _initialWidgetAction);
         } else {
-          if (snapshot.data == true && appdata.settings[13] != "1" &&
-              SuwayomiService.instance.isEmbeddedMode) {
-            return const WelcomePage();
-          }
-          final initialWidgetAction = _initialWidgetAction;
-          _initialWidgetAction = null;
-          return appdata.settings[13] == "1"
-              ? const AuthPage()
-              : MainPage(initialWidgetAction: initialWidgetAction);
+          return root(snapshot.data == true);
         }
       },
     );
@@ -359,6 +370,13 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     ];
 
     return routes;
+  }
+
+  @override
+  void didChangeLocales(List<Locale>? locales) {
+    if (mounted && appdata.settings[50].isEmpty) {
+      setState(() => forceRebuild = true);
+    }
   }
 
   @override
@@ -626,14 +644,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   // 异步检查firstUse[3]的值
   Future<bool> _checkFirstUse() async {
     try {
-      // 在Android平台上使用AndroidFirstUseManager
-      if (App.isAndroid) {
-        return await AndroidFirstUseManager.isFirstUse();
-      }
-      // 确保数据已经加载
-      await appdata.readData();
-      // 检查firstUse[3]的值
-      return appdata.firstUse.length > 3 ? appdata.firstUse[3] != "1" : true;
+      return await AndroidFirstUseManager.isFirstUse();
     } catch (e) {
       LogManager.addLog(LogLevel.error, "MyApp._checkFirstUse",
           "Error checking firstUse: $e");
@@ -642,11 +653,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   }
 
   List<Locale> _buildSupportedLocales() {
-    const builtIn = <Locale>[
-      Locale('zh', 'CN'),
-      Locale('zh', 'TW'),
-      Locale('en', 'US'),
-    ];
+    final builtIn = AppLanguages.choices.values.map((entry) => entry.$2);
     final result = <Locale>[...builtIn];
     final seen = <String>{
       for (final l in builtIn) l.toLanguageTag(),
@@ -726,6 +733,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
           ],
+          locale: App.locale,
           supportedLocales: _buildSupportedLocales(),
           builder: (context, widget) {
             ErrorWidget.builder = (details) {
@@ -813,6 +821,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           GlobalWidgetsLocalizations.delegate,
           GlobalCupertinoLocalizations.delegate,
         ],
+        locale: App.locale,
         supportedLocales: _buildSupportedLocales(),
         builder: (context, widget) {
           ErrorWidget.builder = (details) {

@@ -1,3 +1,4 @@
+import 'app_languages.dart';
 import 'dart:io';
 import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
@@ -168,20 +169,10 @@ class App {
 
   static Locale? Function(String code)? pluginLocaleResolver;
 
-  static Locale get locale {
-    Locale deviceLocale = PlatformDispatcher.instance.locale;
-    if (deviceLocale.languageCode == "zh" && deviceLocale.scriptCode == "Hant") {
-      deviceLocale = const Locale("zh", "TW");
-    }
-    final setting = appdata.settings[50];
-    return switch (setting) {
-      "cn" => const Locale("zh", "CN"),
-      "tw" => const Locale("zh", "TW"),
-      "en" => const Locale("en", "US"),
-      "" => deviceLocale,
-      _ => pluginLocaleResolver?.call(setting) ?? deviceLocale,
-    };
-  }
+  static Locale get locale => AppLanguages.resolve(
+    appdata.settings.length>50?appdata.settings[50]:'',
+    PlatformDispatcher.instance.locales,plugin:pluginLocaleResolver,
+  );
 
 
   /// size of screen

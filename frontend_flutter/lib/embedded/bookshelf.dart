@@ -1,3 +1,4 @@
+import '../utils/translations.dart';
 import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'package:pica_comic/pages/settings/settings_page.dart' show SettingsPage;
 import 'dart:convert';
@@ -1506,25 +1507,25 @@ class _Shelf extends State<Bookshelf> {
     if (_quickSwitcherOpen || !mounted) return;
     _quickSwitcherOpen = true;
     try {
-      const tabEntries = <(int, String, IconData)>[
-        (0, '书架', Icons.auto_stories_outlined),
-        (1, '更新', Icons.update_outlined),
-        (2, '历史', Icons.history),
-        (3, '浏览', Icons.explore_outlined),
-        (4, '更多', Icons.more_horiz),
-        (5, '下载队列', Icons.downloading_outlined),
-        (6, '阅读统计', Icons.insights),
-        (7, '更新日历', Icons.calendar_month_outlined),
-        (8, '切换无痕模式', Icons.visibility_off_outlined),
-        (9, '检查书架更新', Icons.refresh),
-        (10, '备份与同步', Icons.cloud_sync_outlined),
-        (11, '打开设置', Icons.settings_outlined),
-        (12, '打开聚合搜索', Icons.travel_explore),
-        (13, '随机打开一本漫画', Icons.shuffle),
-        (14, '打开已下载漫画', Icons.offline_pin_outlined),
-        (15, '打开库更新错误', Icons.error_outline),
-        (16, '切换仅限已下载', Icons.filter_alt_outlined),
-        (17, '切换显示/隐藏 18+', Icons.shield_outlined),
+      final tabEntries = <(int, String, IconData)>[
+        (0, '书架'.tl, Icons.auto_stories_outlined),
+        (1, '更新'.tl, Icons.update_outlined),
+        (2, '历史'.tl, Icons.history),
+        (3, '浏览'.tl, Icons.explore_outlined),
+        (4, '更多'.tl, Icons.more_horiz),
+        (5, '下载队列'.tl, Icons.downloading_outlined),
+        (6, '阅读统计'.tl, Icons.insights),
+        (7, '更新日历'.tl, Icons.calendar_month_outlined),
+        (8, '切换无痕模式'.tl, Icons.visibility_off_outlined),
+        (9, '检查书架更新'.tl, Icons.refresh),
+        (10, '备份与同步'.tl, Icons.cloud_sync_outlined),
+        (11, '打开设置'.tl, Icons.settings_outlined),
+        (12, '打开聚合搜索'.tl, Icons.travel_explore),
+        (13, '随机打开一本漫画'.tl, Icons.shuffle),
+        (14, '打开已下载漫画'.tl, Icons.offline_pin_outlined),
+        (15, '打开库更新错误'.tl, Icons.error_outline),
+        (16, '切换仅限已下载'.tl, Icons.filter_alt_outlined),
+        (17, '切换显示/隐藏 18+'.tl, Icons.shield_outlined),
       ];
       final picked = await showDialog<_QuickPick>(
         context: context,
@@ -2447,11 +2448,11 @@ class _Shelf extends State<Bookshelf> {
               tabAlignment: TabAlignment.start,
               dividerHeight: 0,
               tabs: [
-                if (pinsFirst) const Tab(text: '已置顶'),
-                const Tab(text: '图源'),
-                if (!hidePins && !pinsFirst) const Tab(text: '已置顶'),
-                const Tab(text: '插件'),
-                const Tab(text: '迁移')
+                if (pinsFirst) Tab(text: '已置顶'.tl),
+                Tab(text: '图源'.tl),
+                if (!hidePins && !pinsFirst) Tab(text: '已置顶'.tl),
+                Tab(text: '插件'.tl),
+                Tab(text: '迁移'.tl)
               ]),
           const Divider(height: 1),
           Expanded(
@@ -2757,7 +2758,7 @@ class _Shelf extends State<Bookshelf> {
             final actions = <Widget>[
               FilledButton.icon(
                 icon: const Icon(Icons.add, size: 18),
-                label: const Text('添加'),
+                label: Text('添加'.tl),
                 onPressed: busy
                     ? null
                     : () => run(() async {
@@ -2774,7 +2775,7 @@ class _Shelf extends State<Bookshelf> {
               ),
               OutlinedButton.icon(
                 icon: const Icon(Icons.update, size: 18),
-                label: const Text('检测插件更新'),
+                label: Text('检测插件更新'.tl),
                 onPressed: busy ? null : () => _refreshAllRepoCatalogs(),
               ),
               _buildImportSplitButton(),
@@ -3065,7 +3066,7 @@ class _Shelf extends State<Bookshelf> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(
               padding: const EdgeInsets.fromLTRB(10, 4, 0, 8),
-              child: Text(title,
+              child: Text(title.tl,
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
                       color: Theme.of(context).colorScheme.primary))),
           classicGroupCard(context, children: children),
@@ -3076,10 +3077,10 @@ class _Shelf extends State<Bookshelf> {
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
             leading: classicIconBadge(context, icon),
-            title: Text(title,
+            title: Text(title.tl,
                 style:
                     const TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5)),
-            subtitle: subtitle == null ? null : Text(subtitle),
+            subtitle: subtitle == null ? null : Text(subtitle.tl),
             trailing: const Icon(Icons.chevron_right),
             onTap: tap);
     return Align(
@@ -3095,10 +3096,10 @@ class _Shelf extends State<Bookshelf> {
                             horizontal: 16, vertical: 4),
                         secondary: classicIconBadge(
                             context, Icons.offline_pin_outlined),
-                        title: const Text('仅限已下载内容',
-                            style: TextStyle(
+                        title: Text('仅限已下载内容'.tl,
+                            style: const TextStyle(
                                 fontWeight: FontWeight.w600, fontSize: 14.5)),
-                        subtitle: const Text('开启后仅在书架显示已下载章节的作品'),
+                        subtitle: Text('开启后仅在书架显示已下载章节的作品'.tl),
                         value: lib.downloadedOnly,
                         onChanged: lib.setDownloadedOnly),
                     SwitchListTile(
@@ -3106,10 +3107,10 @@ class _Shelf extends State<Bookshelf> {
                             horizontal: 16, vertical: 4),
                         secondary: classicIconBadge(
                             context, Icons.visibility_off_outlined),
-                        title: const Text('无痕模式',
-                            style: TextStyle(
+                        title: Text('无痕模式'.tl,
+                            style: const TextStyle(
                                 fontWeight: FontWeight.w600, fontSize: 14.5)),
-                        subtitle: const Text('开启后暂停向后端记录阅读历史与进度'),
+                        subtitle: Text('开启后暂停向后端记录阅读历史与进度'.tl),
                         value: prefs.incognitoMode,
                         onChanged: prefs.setIncognitoMode),
                   ]),
@@ -3148,11 +3149,11 @@ class _Shelf extends State<Bookshelf> {
                       contentPadding: const EdgeInsets.symmetric(
                           horizontal: 16, vertical: 4),
                       leading: classicIconBadge(context, Icons.restore),
-                      title: const Text('导入旧书架备份',
-                          style: TextStyle(
+                      title: Text('导入旧书架备份'.tl,
+                          style: const TextStyle(
                               fontWeight: FontWeight.w600, fontSize: 14.5)),
                       subtitle:
-                          const Text('从 Tachiyomi / Suwayomi 备份添加收藏、章节和进度'),
+                          Text('从 Tachiyomi / Suwayomi 备份添加收藏、章节和进度'.tl),
                       onTap: busy
                           ? null
                           : () => run(() async {
@@ -3501,7 +3502,7 @@ class _Shelf extends State<Bookshelf> {
       else if (!_selectHistory) ...[
         if (tab == 0 || tab == 2)
           IconButton(
-              tooltip: tab == 0 ? '搜索书架' : '搜索历史',
+              tooltip: tab == 0 ? '搜索书架'.tl : '搜索历史'.tl,
               icon: const Icon(Icons.search),
               onPressed: () => setState(() {
                     if (tab == 0) {
@@ -3746,7 +3747,7 @@ class _Shelf extends State<Bookshelf> {
         title: Row(children: [
           Text(selecting
               ? '已选 ${_selectMode ? _selectedBooks.length : _historyIds.length}'
-              : titles[tab]),
+              : titles[tab].tl),
           if (!selecting)
             Flexible(
                 child: SingleChildScrollView(
@@ -3828,7 +3829,7 @@ class _Shelf extends State<Bookshelf> {
                                 const LinearProgressIndicator(),
                               if (tab == 0) ...[
                                 if (_shelfSearchOpen && !_selectMode)
-                                  _searchBar(query, '搜索书架'),
+                                  _searchBar(query, '搜索书架'.tl),
                                 if (!_selectMode) _categoryBar(),
                                 if (items.isNotEmpty)
                                   _continueReadingStrip(items),
@@ -3836,7 +3837,7 @@ class _Shelf extends State<Bookshelf> {
                               if (tab == 2 &&
                                   _historySearchOpen &&
                                   !_selectHistory)
-                                _searchBar(_historyQuery, '搜索历史'),
+                                _searchBar(_historyQuery, '搜索历史'.tl),
                               Expanded(
                                   child: switch (tab) {
                                 0 => lib.option('ui.viewMode') == 'list'

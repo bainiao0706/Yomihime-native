@@ -144,7 +144,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('完全分开管理'), findsOneWidget);
+    expect(find.textContaining('完全分开管理'), findsNothing);
     expect(find.text('尚未安装任何 .hime 应用拓展'), findsOneWidget);
 
     // Helper to tap import and pump until real file IO opens the dialog.

@@ -4,6 +4,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/app.dart';
+import '../foundation/app_languages.dart';
 
 /// Lightweight translation bundle contributed by an active `.hime` locale plugin.
 ///
@@ -51,6 +52,7 @@ extension AppTranslation on String {
     if (locales.isEmpty) {
       _pluginLocales = const {};
       _pluginLocalesIndex = const {};
+      App.pluginLocaleResolver = null;
       return;
     }
 
@@ -58,7 +60,8 @@ extension AppTranslation on String {
     final index = <String, PluginLocaleBundle>{};
     for (final entry in locales.entries) {
       final bundle = entry.value;
-      final code = bundle.code.trim().isNotEmpty ? bundle.code.trim() : entry.key.trim();
+      final code =
+          bundle.code.trim().isNotEmpty ? bundle.code.trim() : entry.key.trim();
       if (code.isEmpty) continue;
       final normalizedBundle = PluginLocaleBundle(
         code: code,
@@ -240,13 +243,16 @@ extension AppTranslation on String {
     if (locale.languageCode.toLowerCase() == 'en') {
       key = 'en_US';
     }
-    final builtInHit = _translations[key]?[this];
+    final mapped = AppLanguages.choices[locale.languageCode]?.$2;
+    final builtInHit = _translations[key]?[this] ??
+        (mapped == null ? null : _translations[_localeToKey(mapped)]?[this]);
     if (builtInHit != null) return builtInHit;
 
     // 4. Built-in _translations[fallbackKey].
     final fallbackKey = switch (locale.languageCode.toLowerCase()) {
       'en' => 'en_US',
       'zh' => 'zh_CN',
+      _ when mapped != null => 'en_US',
       _ => null,
     };
     if (fallbackKey != null && fallbackKey != key) {
@@ -319,6 +325,12 @@ extension AppTranslation on String {
     }
     var data = await rootBundle.load("assets/translation.json");
     var json = jsonDecode(utf8.decode(data.buffer.asUint8List()));
+    final extra = jsonDecode(
+            await rootBundle.loadString('assets/interface_languages.json'))
+        as Map<String, dynamic>;
+    for (final entry in extra.entries) {
+      (json[entry.key] ??= <String, dynamic>{}).addAll(entry.value as Map);
+    }
     _translations = {
       for (var e in json.entries) e.key: Map<String, String>.from(e.value)
     };

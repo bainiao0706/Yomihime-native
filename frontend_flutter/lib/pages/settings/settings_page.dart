@@ -1,5 +1,6 @@
 library pica_settings;
 
+import '../language_picker.dart';
 import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:async';
 import 'dart:convert';
@@ -1497,42 +1498,7 @@ class _SettingsPageState extends State<SettingsPage> {
           title: Text("用户".tl),
           leading: const Icon(Icons.person_outline),
         ),
-        fluent.ListTile(
-          title: Text("语言".tl),
-          trailing: () {
-            final pluginLocales = AppTranslation.availablePluginLocales;
-            final codes = <String>[
-              "",
-              "cn",
-              "tw",
-              "en",
-              ...pluginLocales.map((e) => e.code),
-            ];
-            final labels = <String>[
-              "System",
-              "中文(简体)",
-              "中文(繁體)",
-              "English",
-              ...pluginLocales.map((e) => e.name),
-            ];
-            final rawIndex = codes.indexOf(appdata.settings[50]);
-            final selectedIndex = rawIndex >= 0 ? rawIndex : 0;
-            return fluent.ComboBox<int>(
-              value: selectedIndex,
-              items: [
-                for (var i = 0; i < labels.length; i++)
-                  fluent.ComboBoxItem(value: i, child: Text(labels[i])),
-              ],
-              onChanged: (value) {
-                if (value == null || value < 0 || value >= codes.length) return;
-                appdata.settings[50] = codes[value];
-                appdata.updateSettings();
-                MyApp.updater?.call();
-              },
-              placeholder: const Text("Select"),
-            );
-          }(),
-        ),
+        const LanguagePicker(),
         fluent.ListTile(
           title: Text("需要身份验证".tl),
           subtitle: Text("如果系统中未设置任何认证方法请勿开启".tl),
@@ -2163,6 +2129,8 @@ class _SettingsPageState extends State<SettingsPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _appearanceGroup('主题与字体', [
+            const LanguagePicker(),
+            const SizedBox(height:16),
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: _themeModes(),
@@ -2476,6 +2444,8 @@ class _SettingsPageState extends State<SettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _appearanceGroup('主题与字体', [
+            const LanguagePicker(),
+            const SizedBox(height:16),
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: _themeModes(),
@@ -2845,39 +2815,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
         if (App.isAndroid) const _BatteryOptimizationSetting(),
 
-        ListTile(
-          title: Text("语言".tl),
-          //leading: const Icon(Icons.language),
-          trailing: () {
-            final pluginLocales = AppTranslation.availablePluginLocales;
-            final codes = <String>[
-              "",
-              "cn",
-              "tw",
-              "en",
-              ...pluginLocales.map((e) => e.code),
-            ];
-            final labels = <String>[
-              "System",
-              "中文(简体)",
-              "中文(繁體)",
-              "English",
-              ...pluginLocales.map((e) => e.name),
-            ];
-            final rawIndex = codes.indexOf(appdata.settings[50]);
-            final selectedIndex = rawIndex >= 0 ? rawIndex : 0;
-            return components.Select(
-              initialValue: selectedIndex,
-              values: labels,
-              onChange: (value) {
-                if (value < 0 || value >= codes.length) return;
-                appdata.settings[50] = codes[value];
-                appdata.updateSettings();
-                MyApp.updater?.call();
-              },
-            );
-          }(),
-        ),
+        const LanguagePicker(),
 
         SwitchListTile(
           title: Text("需要身份验证".tl),

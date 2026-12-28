@@ -124,7 +124,7 @@ class MainPageState extends State<MainPage> {
         paneItems: _navOrder.map((tabId) {
           final entry = kNavTabEntries[tabId];
           return PaneItemEntry(
-            label: entry.label,
+            label: entry.label.tl,
             icon: entry.icon,
             activeIcon: entry.activeIcon,
           );

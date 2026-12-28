@@ -160,6 +160,7 @@ flutter:
     - fonts/NotoSansSC-Regular.ttf
     - assets/tags.json
     - assets/translation.json
+    - assets/interface_languages.json
     - assets/init.js
     - assets/pixibb.js
     - assets/cosplaytele.js

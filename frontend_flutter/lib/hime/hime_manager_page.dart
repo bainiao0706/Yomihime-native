@@ -299,19 +299,6 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.secondaryContainer,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                '.hime 应用拓展与漫画图源 APK/JAR 完全分开管理；拓展运行于受限隔离环境，不可访问数据库、登录令牌、系统进程、DLL 或外部下载器可执行路径。靠上的拓展优先覆盖主题与同名翻译键。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSecondaryContainer,
-                ),
-              ),
-            ),
             if (safeModeList.isNotEmpty) ...[
               const SizedBox(height: 10),
               Container(
