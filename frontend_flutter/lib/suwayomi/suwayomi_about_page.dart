@@ -10,11 +10,13 @@ import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-const String kYomihimeVersion = '1.0.4';
+const String kYomihimeVersion = '0.0.1';
 const String kDefaultYomihimeGithubUrl =
-    'https://github.com/bainiao0706/Yomihime';
+    'https://github.com/bainiao0706/Yomihime-native';
 const String _kLegacyPlaceholderGithubUrl =
     'https://github.com/Yomihime/Yomihime';
+const String _kLegacyOldRepoGithubUrl =
+    'https://github.com/bainiao0706/Yomihime';
 const String _kKomikkuUrl = 'https://github.com/komikku-app/komikku';
 const String _kSuwayomiUrl = 'https://github.com/Suwayomi/Suwayomi-Server';
 
@@ -62,6 +64,8 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
         if (normalized.isNotEmpty &&
             normalized.toLowerCase() !=
                 _kLegacyPlaceholderGithubUrl.toLowerCase() &&
+            normalized.toLowerCase() !=
+                _kLegacyOldRepoGithubUrl.toLowerCase() &&
             _parseGithubRepo(normalized) != null &&
             mounted) {
           setState(() => _githubUrl = normalized);

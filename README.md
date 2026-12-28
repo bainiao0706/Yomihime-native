@@ -4,16 +4,16 @@
 
 # Yomihime-native
 
-**面向 Windows x64 的独立原生漫画阅读器与图源管理客户端**
+**面向 Windows x64 的一体化原生桌面漫画阅读器**
 
-多图源聚合搜索、书架与更新管理、桌面阅读、离线下载、同步与隐私保护，一应俱全。
+开箱即用，告别前后端分离架构：
+界面、本地书库、阅读器、下载、同步与扩展运行全部集成在同一款原生桌面应用中，无需安装系统 Java，也无需单独启动或配置任何服务端。
 
-[![Release](https://img.shields.io/badge/release-v1.0.4-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v1.0.4)
+[![Release](https://img.shields.io/badge/release-v0.0.1-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v0.0.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#系统要求)
-[![Flutter](https://img.shields.io/badge/Flutter-Windows-02569B?logo=flutter)](#技术架构)
-[![Backend](https://img.shields.io/badge/backend-Embedded%20SQLite%20%2B%20Java%2021%20worker-orange)](#技术架构)
+[![Architecture](https://img.shields.io/badge/architecture-一体化原生桌面应用-orange)](#系统架构)
 
-[下载](#下载与安装) · [v1.0.4 更新](#v104-更新亮点) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
+[下载](#下载与安装) · [v0.0.1 特性](#v001-版本特性) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
 
 </div>
 
@@ -21,17 +21,20 @@
 
 ## 简介
 
-Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进而来。旧版采用 Flutter 前端 + 独立 `Suwayomi-Server` 后端的架构；native 版彻底脱离常驻后台服务与本地 HTTP/TCP 端口，改为进程内 Dart + SQLite + 按需启动的随包 Java 21 stdio worker，并使用 Windows WebView2 与原生 WIC AVIF 解码。
+**Yomihime-native** 由原版 [Yomihime](https://github.com/bainiao0706/Yomihime) 全面重构而来。
 
-它解决桌面端看漫画的三个痛点：
+旧版采用“桌面端 + 独立服务端（`Suwayomi-Server`）”的前后端分离架构；从 **Yomihime-native v0.0.1** 开始，项目彻底放弃前后端分离，重构为**完全一体化的纯原生桌面应用**：
 
-1. **桌面端缺少体验接近移动端 Komikku / Mihon 的原生阅读器**；
+- 书架管理、本地 SQLite 数据库、桌面阅读器、实时图像增强、多任务下载、WebDAV 与多平台追踪同步，全部内嵌运行于应用自身之中，无任何本地 HTTP/TCP 监听端口或常驻后台服务。
+- 为兼容 Tachiyomi / Mihon / Komikku 社区庞大的第三方 APK / JAR 图源扩展生态，应用仅随包附带按需调起的本地扩展组件运行库（`plugins-jvm/`），用于加载与执行图源插件，并非独立服务端。
+
+它解决桌面端看漫画的三个核心痛点：
+
+1. **桌面端缺少体验接近移动端 Komikku / Mihon 的一体化原生阅读器**；
 2. **多站点看漫要频繁切换网站**，或为单个图源单独写适配代码；
 3. **大屏、宽屏、竖屏分屏以及键鼠 / 手柄操作**缺少针对性优化。
 
-安装通用 Tachiyomi / Mihon / Komikku 生态扩展后，即可跨源聚合搜索、统一管理书架与阅读进度；也可以直接导入本地图片目录、CBZ 与 ZIP 漫画。
-
-更细的内置版使用说明见 [EMBEDDED.md](EMBEDDED.md)。
+安装兼容扩展后即可跨源聚合搜索、统一管理书架与阅读进度；也可以直接导入本地图片目录、CBZ 与 ZIP 漫画。更多技术细节见 [EMBEDDED.md](EMBEDDED.md)。
 
 ## 截图
 
@@ -49,15 +52,15 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 | --- | --- |
 | ![图源与聚合搜索](docs/images/search.png) | ![实验性功能与 .hime 拓展](docs/images/settings.png) |
 
-## v1.0.4 更新亮点
+## v0.0.1 版本特性
 
-相对 `v1.0.3` 及早期原生版基线，`v1.0.4` 完成了一次跨 UI、下载引擎、拓展生态与底层稳定性的大版本升级：
+作为彻底脱离前后端分离架构的首个统一版本（`v0.0.1`），整合了全部桌面原生能力与新版扩展系统：
 
-- **经典五栏桌面布局与多语言引导**：恢复经典书架 / 更新 / 浏览 / 插件 / 更多布局；首次引导页与书架自动适配宽/窄窗体并移除内部引擎术语；自动检测系统语言并内置多语言选择与回退机制；统一设置页稳定 ID 导航与搜索。
-- **真实高并发下载与本地下载器交接**：内置下载调度器支持 `1–12` 章节 / `1–128` 全局图片并发、流式零 Base64 直写与 HTTP `429 Retry-After` 释放许可退避；支持自由选择本地外部下载器并自定义章节交接参数，集成 Mister Download Manager CLI 顺序 CBZ 流式下载与偏好变更保活，离线章节支持直接在资源管理器打开目录。
-- **实验性功能与 `.hime` 应用拓展框架**：在「关于」页连续点击版本号 10 次即可解锁「实验性功能」；新增独立于图源 APK/JAR 的 `.hime` 应用拓展机制，支持主题背景、多语言包扩展、声明式功能页与受限 `hime-script/1` 沙盒，附 3 个可安装示例包（`night_study_bg`、`reading_timer`、`zh_hk_locale`）及 [中文开发教程](docs/HIME_PLUGIN_GUIDE_zh-CN.md)。
-- **图像增强升级**：在阅读器内新增快捷面板并与设置页实时联动；新增降噪、明暗（Gamma）、自定义预设（最多 12 组）、重做、预览图平移与长按对比原图。
-- **图源生态、备份与引擎稳定性优化**：移除插件仓库信任固定与安装信任弹窗以回归经典操作体验；修复仓库目录拉取与本地 APK/JAR 图标及元数据提取；修复图源设置摘要占位符重叠、重复值显示与数值滑块；恢复 Keiyoushi 扩展所需的具名 OkHttp 拦截器；批量书架查询、SQLite 索引与封面 LRU 缓存；完善 WebView2 能力上报与内联章节 HTML 基址加载；保护共享书库目录并修复 `.tachibk` 备份字段往返完整性；对齐 Windows 版本元数据至 `1.0.4+46210`。
+- **纯原生一体化与经典五栏桌面布局**：告别独立服务端与前后端分离；完整提供经典书架 / 更新 / 历史 / 浏览 / 更多五栏布局与交互流程，首次引导与书架按窗体宽度自适应，支持系统语言自动检测与多语言切换。
+- **高并发内置下载引擎与本地下载器交接**：内置流式并发下载调度器支持 `1–12` 章节 / `1–128` 全局图片并发与 HTTP `429 Retry-After` 退避；支持自由选择本地外部下载器并自定义章节交接参数（内置 Mister Download Manager CLI 顺序 CBZ 流式支持），离线章节支持在资源管理器一键直开。
+- **实验性功能与 `.hime` 应用拓展框架**：在「关于」页连续点击版本号 10 次即可解锁「实验性功能」；新增独立于图源 APK/JAR 的 `.hime` 应用拓展体系，支持主题背景、多语言包扩展、声明式功能页与受限 `hime-script/1` 沙盒，附 3 个可安装示例包（`night_study_bg`、`reading_timer`、`zh_hk_locale`）及 [中文开发教程](docs/HIME_PLUGIN_GUIDE_zh-CN.md)。
+- **实时图像增强**：支持阅读器内快捷面板与设置页联动，内置 6 套预设、自定义预设（最多 12 组）、锐化 / 降噪 / 清晰度 / 对比度 / 明暗调节 / 色彩鲜艳度、拖动对比与长按看原图。
+- **图源生态与本地性能**：内置 SQLite WAL 索引与封面 LRU 缓存，支持本地 APK/JAR 图标与元数据提取、图源参数动态配置、Keiyoushi 扩展所需的具名 OkHttp 拦截器、原生 WebView2 站点验证、DPAPI 凭据加密与 `.tachibk` 旧版备份安全迁入。
 
 ## 核心功能
 
@@ -107,38 +110,41 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 
 - Windows 10 / 11（x64）
 - 系统 Microsoft Edge WebView2 运行时（用于图源验证窗口）
-- 无需安装系统 Java，也无需单独运行后端服务
+- **单应用直接启动**：无需安装系统 Java，也无需任何服务端程序
 
 应用数据保存在 `%APPDATA%\Yomihime\embedded-v1`，与程序目录解耦；移动程序文件夹不会带走书库。
 
-## 与旧 Yomihime 的区别
+## 与旧版 [Yomihime](https://github.com/bainiao0706/Yomihime) 的区别
 
-| 维度 | 旧 Yomihime | Yomihime-native |
+| 维度 | 旧版 Yomihime（已归档） | Yomihime-native（当前主力版） |
 | --- | --- | --- |
-| 后端架构 | 依赖独立 `Suwayomi-Server` 常驻后台服务 | 内置 SQLite + 按需随包 Java 21 stdio worker，无常驻守护进程 |
-| 网络端口 | 本地监听 HTTP/TCP 端口 | 0 个本地监听端口，纯 stdin/stdout 管道通信 |
-| Java 依赖 | 需运行服务器环境 | 随包 `jlink` 裁剪 JRE 21，无需系统安装 Java |
-| 浏览器验证 | 后端内置 / 外置流程 | 原生 Windows WebView2，隔离 profile、按域名校验 Cookie |
-| AVIF 解码 | `flutter_avif` | 优先 Windows WIC 原生解码，失败安全回退 |
-| 安全与隔离 | 基础插件管理 | 受管目录隔离防误删、DPAPI 加密凭据与 PIN、`.hime` 拓展独立权限与受限 `hime-script/1` 沙盒 |
-| 远程服务模式 | 支持连接远程 Suwayomi | 聚焦纯本地独立运行；旧版数据可通过 `.tachibk` 单向迁入 |
+| 运行架构 | 前后端分离（界面 + 独立 `Suwayomi-Server` 服务） | **一体化原生桌面应用**，全部功能内嵌运行，无常驻服务进程 |
+| 网络端口 | 依赖本地 HTTP/TCP 监听端口通信 | **0 个监听端口**，纯本地调用 |
+| Java 环境 | 需要配置和运行服务端 Java 环境 | 随包裁剪 JRE 21（`plugins-jvm/`）仅按需服务兼容扩展，无需系统安装 Java |
+| 浏览器验证 | 服务端托管 / 转发流程 | 原生系统 WebView2，独立 profile、按域名校验 Cookie |
+| AVIF 解码 | `flutter_avif` | 优先 Windows WIC 原生硬件/系统解码，缺失时自动回退 |
+| 安全与拓展 | 基础插件管理 | 受管目录隔离防误删、DPAPI 加密凭据与 PIN、`.hime` 拓展独立权限与受限 `hime-script/1` 沙盒 |
+| 数据迁移 | 服务端数据库存储 | 本地 SQLite（WAL）存储；旧版数据可通过 `.tachibk` 单向迁入 |
 
-## 技术架构
+## 系统架构
+
+**Yomihime-native 不采用前后端分离架构。** 整个软件是一个自包含的 Windows 原生桌面程序：
 
 ```
-┌──────────────────────────────┐   stdin/stdout（无监听端口）   ┌──────────────────────────────┐
-│  Flutter 前端（Windows x64）   │  ◄────────────────────────►  │  随包 Java 21 worker（按需）   │
-│  · 书架 / 阅读器 / 设置        │                              │  · 通用扩展（APK / JAR）运行   │
-│  · SQLite 本地书库             │                              │  · 图源抓取 / 网络与 Cookie    │
-│  · WebView2 / WIC AVIF 解码    │                              │  · 隔离缓存 / 类加载隔离       │
-│  · 键鼠 / Xbox 手柄 / DPAPI    │                              │                              │
-└──────────────────────────────┘                              └──────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Yomihime-native（一体式 Windows 原生应用）             │
+│                                                                         │
+│  · 桌面界面、书架、阅读器、实时图像增强（Flutter / Dart + 着色器）        │
+│  · 本地书库、队列与凭据（内嵌 SQLite WAL + Windows DPAPI）               │
+│  · 原生解码与浏览器（Windows WIC AVIF / XInput 手柄 / Microsoft WebView2）│
+│  · 按需扩展示宿主（随包裁剪 Temurin 21 Runtime，仅运行兼容 APK/JAR 图源） │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **前端与桌面壳**：Flutter / Dart（Windows x64），XInput 手柄服务、PowerShell WinRT Toast 通知。
-- **本地存储与加密**：SQLite（WAL），Windows DPAPI。
-- **原生解码与浏览器**：Windows WIC 原生 AVIF 解码（回退 `flutter_avif` / `libavif` + `dav1d`）；系统 Microsoft Edge WebView2。
-- **随包图源运行时**（`plugins-jvm/`）：Eclipse Temurin 21 JRE（CI `jlink` 裁剪）、Kotlin、OkHttp、Jsoup、dex2jar、GraalJS、Google `apksig` 等，完整清单见 `THIRD_PARTY_LICENSES/BUNDLED-COMPONENTS.md`。
+- **桌面应用主体**：Flutter / Dart（Windows x64），集成 Xbox 手柄（XInput）与 Windows 原生 Toast 通知。
+- **本地存储与加密**：内嵌 SQLite（WAL 模式）与 Windows DPAPI。
+- **原生媒体与浏览器**：Windows WIC 原生 AVIF 解码（回退 `flutter_avif` / `libavif` + `dav1d`）；系统 Microsoft Edge WebView2。
+- **随包扩展运行库**（`plugins-jvm/`）：仅在运行 Android 图源 APK / JAR 时按需加载（Eclipse Temurin 21 JRE、AndroidCompat 兼容层、OkHttp、Jsoup、dex2jar、GraalJS 等），完整组件见 `THIRD_PARTY_LICENSES/BUNDLED-COMPONENTS.md`。
 
 ## 从源码构建
 
@@ -178,16 +184,17 @@ CI 正式构建见 `.github/workflows/build.yml`：固定使用 Eclipse Temurin 
 
 ## 适合谁
 
-- 想在 Windows 上获得类似 Komikku / Mihon 一站式体验、又不想维护独立后端服务的漫画读者；
+- 想在 Windows 上获得类似 Komikku / Mihon 一站式体验、告别复杂配置的一体化软件使用者；
 - 同时管理大量跨图源在线漫画与本地下载章节的重度追更用户；
 - 习惯宽屏阅读、右键菜单、键盘快捷键，或用 Xbox 手柄翻页的桌面用户；
 - 重视阅读隐私、本地离线备份与多设备进度同步的个人用户。
 
 ## 致谢
 
-- [PicaComic](https://github.com/bainiao0706/PicaComic) —— 前端阅读器外壳与部分底层代码来源（MIT）
+- [PicaComic](https://github.com/bainiao0706/PicaComic) —— 阅读器外壳与部分底层代码来源（MIT）
 - [Komikku](https://github.com/komikku-app/komikku) —— 功能与交互设计参考（Apache-2.0）
-- [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) —— 扩展运行时与后端核心来源（MPL-2.0）
+- [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) —— AndroidCompat 与图源扩展运行核心来源（MPL-2.0）
+- [Yomihime（旧版）](https://github.com/bainiao0706/Yomihime) —— 前代仓库（已归档，现已整体演进至本仓库）
 - Tachiyomi / Mihon 生态与所有扩展作者
 
 ## 声明
