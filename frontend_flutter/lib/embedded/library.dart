@@ -1558,7 +1558,7 @@ class Library extends ChangeNotifier {
   }
 
   static final _offlineArtifactName = RegExp(
-    r'^(?:\d+\.img|index\.json(?:\.tmp)?|ComicInfo\.xml|chapter\.cbz)$',
+    r'^(?:\d+\.img|index\.json(?:\.tmp)?|ComicInfo\.xml|chapter\.cbz(?:\.tmp)?)$',
   );
 
   void _sweepOrphanedStagingDirsSync() {
@@ -4311,7 +4311,13 @@ class Library extends ChangeNotifier {
     if (!_disposed) notifyListeners();
     Directory? stage;
     ZipFileEncoder? writer;
-    final asCbz = downloadAsCbz;
+    final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
+    final useMdm = requestedMdm && MdmAdapter.available;
+    final asCbz = downloadAsCbz || useMdm;
+    Future<bool>? transfer;
+    var archiveClosed = false;
+    var stopTransfer = false;
+    var hasSlot = false;
     final withMetadata = embedComicInfo;
     try {
       final task = _downloadQueue.where((t) => t.chapterId == id).firstOrNull;
@@ -4331,16 +4337,44 @@ class Library extends ChangeNotifier {
       _syncGlobalImageSemaphoreLimit();
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
-      final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
-      final useMdm = requestedMdm && !conservativeRequests && MdmAdapter.available &&
-          list.any((page) => MdmAdapter.accepts(MdmAdapter.addressFor(page)));
-      reportRoute(!requestedMdm ? '' : useMdm ? '正在提交到 MDM'
-          : conservativeRequests ? '保守模式，使用内置下载'
-          : !MdmAdapter.available ? '未找到 MDM，使用内置下载'
-          : '无可用直链，使用图源下载');
-      var mdmFailures = 0;
-      var submitted = 0;
-      final handledByStreaming = !useMdm && await _tryStreamingDownload(
+      final finalArchive = File(p.join(stage.path, 'chapter.cbz'));
+      final archiveFile = useMdm ? File('${finalArchive.path}.tmp') : finalArchive;
+      final staging = stage;
+      var packed = 0;
+      final packLock = Lock();
+      // Pages can finish out of order. Publish only the contiguous prefix.
+      Future<void> packReady() => packLock.synchronized(() async {
+        while (packed < list.length && cbzExts![packed] != null) {
+          if (_disposed || _cancelledDownloads.contains(id)) {
+            throw const _DownloadCancelled();
+          }
+          final img = File(p.join(staging.path, '$packed.img'));
+          final data = await img.readAsBytes();
+          final name = '${(packed + 1).toString().padLeft(4, '0')}${cbzExts[packed]!}';
+          writer!.addArchiveFile(ArchiveFile(name, data.length, data)..compress = false);
+          await img.delete();
+          packed++;
+        }
+      });
+      if (useMdm) {
+        reportRoute('等待 MDM 章节任务');
+        await _mdmSlots.acquire();
+        hasSlot = true;
+        if (_disposed || _cancelledDownloads.contains(id)) throw const _DownloadCancelled();
+        writer = ZipFileEncoder()..create(archiveFile.path);
+        final title = _sanitizeExportName("${book['title']} - ${ch['name']}", maxLength: 72);
+        transfer = MdmAdapter.receiveChapter(
+          archive: archiveFile,
+          fileName: '$title-$id.cbz',
+          finished: () => archiveClosed,
+          cancelled: () => stopTransfer || _disposed || _cancelledDownloads.contains(id) ||
+              !LabsConfig.instance.unlocked || downloadMode != 'external_mdm',
+          onSubmitted: () => reportRoute('MDM · 整话 CBZ（${list.length} 页）'),
+        );
+      } else {
+        reportRoute(requestedMdm ? '未找到 MDM，使用内置下载' : '');
+      }
+      final handledByStreaming = await _tryStreamingDownload(
         chapterId: id,
         book: book,
         ch: ch,
@@ -4370,7 +4404,6 @@ class Library extends ChangeNotifier {
             final page = list[i];
             try {
               late Uint8List data;
-              var validated = false;
               var retries = 0;
               while (true) {
                 await _globalImageSemaphore.acquire();
@@ -4381,41 +4414,7 @@ class Library extends ChangeNotifier {
                     firstError ??= const _DownloadCancelled();
                     return;
                   }
-                  Uint8List? external;
-                  final address = useMdm ? MdmAdapter.addressFor(page) : '';
-                  if (useMdm && retries == 0 && MdmAdapter.accepts(address)) {
-                    await _mdmSlots.acquire();
-                    try {
-                      external = await MdmAdapter.fetch(
-                        address,
-                        () => _disposed || _cancelledDownloads.contains(id) ||
-                            firstError != null || mdmFailures >= 3 || !LabsConfig.instance.unlocked ||
-                            downloadMode != 'external_mdm' || conservativeRequests,
-                        chapter: id,
-                        page: i,
-                        onSubmitted: () => reportRoute('已提交 MDM ${++submitted} 页'),
-                      );
-                      if (external != null) {
-                        try {
-                          await _validateImageBytes(external, book, ch, page, i);
-                        } on FormatException {
-                          external = null;
-                        }
-                      }
-                    } finally {
-                      _mdmSlots.release();
-                    }
-                    if (external == null) {
-                      mdmFailures++;
-                      reportRoute('MDM 未完成，转图源下载');
-                    }
-                    if (firstError != null) return;
-                    if (_disposed || _cancelledDownloads.contains(id)) {
-                      throw const _DownloadCancelled();
-                    }
-                  }
-                  data = external ?? await image(book, ch, page, i, useCache: false);
-                  validated = external != null;
+                  data = await image(book, ch, page, i, useCache: false);
                   break;
                 } catch (e) {
                   retryDelay = _extractRateLimitRetryDelay(e);
@@ -4438,21 +4437,19 @@ class Library extends ChangeNotifier {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
-              if (!validated) {
-                await _validateImageBytes(data, book, ch, page, i);
-              }
+              await _validateImageBytes(data, book, ch, page, i);
               if (firstError != null) return;
               if (_disposed || _cancelledDownloads.contains(id)) {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
+              await File(p.join(staging.path, '$i.img')).writeAsBytes(data, flush: true);
               if (cbzExts != null) {
                 final ext = _sniffImageExtension(data);
                 if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
                 cbzExts[i] = ext;
               }
-              await File(p.join(stage!.path, '$i.img'))
-                  .writeAsBytes(data, flush: true);
+              if (useMdm) await packReady();
               completed++;
               _completedPages++;
               _updateDownloadProgress(id, completed / list.length);
@@ -4477,18 +4474,8 @@ class Library extends ChangeNotifier {
       final xml =
           withMetadata ? buildComicInfoXml(book, ch, list.length) : null;
       if (asCbz) {
-        writer = ZipFileEncoder()..create(p.join(stage.path, 'chapter.cbz'));
-        for (var i = 0; i < list.length; i++) {
-          if (_disposed || _cancelledDownloads.contains(id)) {
-            throw const _DownloadCancelled();
-          }
-          final imgFile = File(p.join(stage.path, '$i.img'));
-          final data = await imgFile.readAsBytes();
-          final name = '${(i + 1).toString().padLeft(4, '0')}${cbzExts![i]!}';
-          writer.addArchiveFile(
-              ArchiveFile(name, data.length, data)..compress = false);
-          await imgFile.delete();
-        }
+        writer ??= ZipFileEncoder()..create(archiveFile.path);
+        await packReady();
         if (xml != null) {
           final data = utf8.encode(xml);
           writer
@@ -4497,6 +4484,16 @@ class Library extends ChangeNotifier {
         final archive = writer;
         writer = null;
         await archive.close();
+        archiveClosed = true;
+        if (transfer != null) {
+          final verified = await transfer;
+          if (verified) {
+            await archiveFile.delete();
+          } else {
+            await archiveFile.rename(finalArchive.path);
+          }
+          reportRoute(verified ? 'MDM 整话校验完成' : 'MDM 未完成，保留本地 CBZ');
+        }
         if (_readValidOfflineCount(stage.path) != list.length) {
           throw const FormatException('CBZ 页数校验失败');
         }
@@ -4536,6 +4533,9 @@ class Library extends ChangeNotifier {
       }
       rethrow;
     } finally {
+      stopTransfer = true;
+      if (transfer != null) await transfer;
+      if (hasSlot) _mdmSlots.release();
       if (_activeChapters > 0) _activeChapters--;
       downloads.remove(id);
       _cancelledDownloads.remove(id);

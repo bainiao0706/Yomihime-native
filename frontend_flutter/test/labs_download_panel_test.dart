@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/embedded/extension_host.dart';
-import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'package:pica_comic/embedded/labs_download_panel.dart';
 import 'package:pica_comic/embedded/library.dart';
 import 'package:pica_comic/foundation/labs_config.dart';
@@ -208,27 +207,12 @@ void main() {
     expect(lib.downloadMode, 'builtin');
     await tester.tap(find.text('MDM'));
     await tester.pumpAndSettle();
+    expect(find.textContaining('每话创建一个 CBZ'), findsOneWidget);
     await tester.tap(find.text('启用 MDM'));
     await tester.pumpAndSettle();
     expect(lib.downloadMode, 'external_mdm');
     await tester.tap(find.text('内置下载器'));
     await tester.pumpAndSettle();
     expect(lib.downloadMode, 'builtin');
-  });
-
-  test('MDM leaves credentials and non-direct links to the plugin', () {
-    expect(MdmAdapter.accepts('https://example.org/1.jpg'), isTrue);
-    expect(MdmAdapter.addressFor({'image': '', 'imageUrl': 'https://example.org/1.jpg'}), 'https://example.org/1.jpg');
-    expect(MdmAdapter.addressFor({'url': 'https://example.org/01.WEBP'}), 'https://example.org/01.WEBP');
-    expect(MdmAdapter.addressFor({'url': 'https://example.org/chapter/1'}), isEmpty);
-    for (final url in [
-      'https://a:b@example.org/a',
-      'https://example.org/a?token=1',
-      'file:///a',
-      '--help',
-      'https://example.org/a#secret'
-    ]) {
-      expect(MdmAdapter.accepts(url), isFalse);
-    }
   });
 }

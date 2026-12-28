@@ -39,9 +39,8 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
         context: context,
         builder: (dialog) => AlertDialog(
           title: const Text('使用 Mister Download Manager？'),
-          content: Text('将图片直链作为命令行参数交给本机 MDM，其他本机进程可能看到链接。'
-              '不传递图源 Cookie 和请求头。带查询参数的链接、保守模式和失败的页面使用内置下载。'
-              '\n\nMDM 会立即创建临时任务，最多同时提交 4 张图片，完成后不保留 MDM 历史。'
+          content: Text('每话创建一个 CBZ 下载任务。Yomihime 通过图源获取图片，MDM 从本机接收整话文件。'
+              '\n\n最多同时处理 4 话，完成后不保留 MDM 历史。请在 Yomihime 中查看离线章节。'
               '\n\n${MdmAdapter.executable}'),
           actions: [
             TextButton(
@@ -287,10 +286,10 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
             ),
             const SizedBox(height: 10),
             Text(MdmAdapter.available
-                ? '已检测到 Mister Download Manager。下载章节时自动创建 MDM 临时任务，最多同时处理 4 张图片。完成后请在本应用查看离线章节。'
+                ? '已检测到 Mister Download Manager。每话一个 CBZ 任务，最多同时处理 4 话。完成后在本应用查看离线章节。'
                 : '未检测到 Mister Download Manager 命令行工具，将使用内置下载器。'),
             if (mode == _kDownloadModeExternalMdm)
-              Text('${MdmAdapter.executable}\\n保守模式、带查询参数的链接及失败页面使用内置下载。'),
+              Text('${MdmAdapter.executable}\n由图源取图，MDM 在本机接收整话。传输失败时保留本地 CBZ。'),
           ],
         );
       },

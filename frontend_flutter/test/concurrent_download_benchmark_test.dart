@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'dart:typed_data';
+import 'package:archive/archive.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -32,7 +33,6 @@ class _LoopbackImageServer {
   int inFlight = 0;
   int peakInFlight = 0;
   int totalRequests = 0;
-  List<int>? fixedBody;
   Duration delay = const Duration(milliseconds: 25);
 
   int get port => _server.port;
@@ -70,9 +70,7 @@ class _LoopbackImageServer {
       }
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.contentType = ContentType('image', 'png');
-      final body = fixedBody;
-      if (body != null) req.response.contentLength = body.length;
-      req.response.add(body ?? _validPngBytes);
+      req.response.add(_validPngBytes);
       await req.response.close();
     } catch (_) {
       try {
@@ -438,8 +436,9 @@ void main() {
       final offlineDir = lib.offlineDirectory(chIds.first);
       expect(offlineDir, isNotNull);
       expect(offlineDir!.existsSync(), isTrue);
-      final img0 = File(p.join(offlineDir.path, '0.img'));
-      expect(img0.existsSync(), isTrue);
+      final saved = File(p.join(offlineDir.path, MdmAdapter.available ? 'chapter.cbz' : '0.img'));
+      expect(saved.existsSync(), isTrue);
+      final original = await saved.readAsBytes();
 
       await LabsConfig.instance.lockAndResetDefaults();
 
@@ -447,17 +446,49 @@ void main() {
       expect(lib.labsDownloadEnabled, isFalse);
       expect(lib.downloadMode, 'builtin');
       expect(offlineDir.existsSync(), isTrue);
-      expect(img0.existsSync(), isTrue);
+      expect(await saved.readAsBytes(), original);
     });
   });
 
   group('Concurrent download engine & loopback HTTP benchmark', () {
-    test('MDM desktop submission downloads and validates an offline chapter without internal image calls', () async {
-      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 10));
-      server.fixedBody = _validPngBytes;
+    test('MDM submits one verified CBZ per multi-page chapter', () async {
+      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 120));
       addTearDown(server.close);
-      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 2,
-        onImageRequest: (_, __) async => throw StateError('Unexpected internal fallback'));
+      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 4);
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+      LabsConfig.instance.resetForTesting(unlocked: true);
+      lib.setDownloadMode('external_mdm');
+      lib.setDownloadAsCbz(false);
+      _registerSource(lib, '10', 'MDM');
+      final bookId = _insertBook(lib);
+      final ids = _insertChapters(lib, bookId, 2);
+      final routes = <int, List<String>>{};
+      lib.addListener(() {
+        for (final t in lib.downloadQueue) {
+          final log = routes.putIfAbsent(t.chapterId, () => []);
+          if (log.isEmpty || log.last != t.route) log.add(t.route);
+        }
+      });
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty, timeout: const Duration(seconds: 80));
+      expect(server.totalRequests, 8);
+      for (final id in ids) {
+        expect(routes[id], contains('MDM 整话校验完成'), reason: routes.toString());
+        expect(routes[id]!.where((r) => r.startsWith('MDM ·')), hasLength(1));
+        final dir = lib.offlineDirectory(id)!;
+        final file = File(p.join(dir.path, 'chapter.cbz'));
+        final zip = ZipDecoder().decodeBytes(await file.readAsBytes(), verify: true);
+        expect(zip.files.map((e) => e.name).where((n) => n.endsWith('.png')),
+            ['0001.png', '0002.png', '0003.png', '0004.png']);
+        expect(dir.listSync().where((f) => f.path.endsWith('.img')), isEmpty);
+      }
+    }, skip: !MdmAdapter.available, timeout: const Timeout(Duration(seconds: 90)));
+
+    test('switching off MDM mid-chapter keeps the complete local CBZ', () async {
+      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 200));
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 3);
       final lib = Library(root, host: host);
       addTearDown(lib.dispose);
       LabsConfig.instance.resetForTesting(unlocked: true);
@@ -465,38 +496,22 @@ void main() {
       _registerSource(lib, '10', 'MDM');
       final bookId = _insertBook(lib);
       final id = _insertChapters(lib, bookId, 1).single;
-      final routes = <String>{};
-      lib.addListener(() => routes.addAll(lib.downloadQueue.map((t) => t.route)));
       lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => server.totalRequests > 0);
+      lib.setDownloadMode('builtin');
       await _waitUntil(() => lib.downloadQueue.isEmpty);
-      expect(routes, contains('已提交 MDM 2 页'));
-      expect(server.totalRequests, 2);
-      expect(lib.offlineDirectory(id), isNotNull);
+      final dir = lib.offlineDirectory(id)!;
+      final file = File(p.join(dir.path, 'chapter.cbz'));
+      final zip = ZipDecoder().decodeBytes(await file.readAsBytes(), verify: true);
+      expect(zip.files.where((e) => e.name.endsWith('.png')), hasLength(3));
+      expect(dir.listSync().where((f) => f.path.endsWith('.tmp')), isEmpty);
     }, skip: !MdmAdapter.available);
 
-    test('MDM invalid image falls back to the plugin before committing', () async {
-      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 10));
-      server.fixedBody = utf8.encode('<html>login</html>');
-      var fallbackCalls = 0;
-      addTearDown(server.close);
-      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 2,
-        onImageRequest: (_, __) async {
-          fallbackCalls++;
-          return base64Encode(_validPngBytes);
-        });
-      final lib = Library(root, host: host);
-      addTearDown(lib.dispose);
-      LabsConfig.instance.resetForTesting(unlocked: true);
-      lib.setDownloadMode('external_mdm');
-      _registerSource(lib, '10', 'MDM');
-      final bookId = _insertBook(lib);
-      final id = _insertChapters(lib, bookId, 1).single;
-      lib.enqueueBookDownloads(bookId);
-      await _waitUntil(() => lib.downloadQueue.isEmpty);
-      expect(server.totalRequests, 2);
-      expect(fallbackCalls, 2);
-      expect(lib.offlineDirectory(id), isNotNull);
-    }, skip: !MdmAdapter.available);
+    test('MDM rejects output outside the temporary chapter folder', () async {
+      expect(await MdmAdapter.receiveChapter(archive: File(p.join(root.path,'test.cbz')),
+        fileName: '../outside.cbz', finished: () => true, cancelled: () => false,
+        onSubmitted: () => fail('should not submit')), isFalse);
+    });
 
     test('1/1 mode caps server peak at 1 and active chapters peak at 1',
         () async {

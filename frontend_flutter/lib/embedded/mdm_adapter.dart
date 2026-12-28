@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 /// Submit an immediate task to the desktop app. The CLI only acknowledges submission. Never use a path
@@ -17,44 +18,71 @@ class MdmAdapter {
   static bool get available =>
       Platform.isWindows && File(executable).existsSync();
 
-  static bool accepts(String address) {
-    final uri = Uri.tryParse(address);
-    return uri != null &&
-        (uri.scheme == 'https' || uri.scheme == 'http') &&
-        uri.host.isNotEmpty &&
-        uri.userInfo.isEmpty &&
-        !uri.hasQuery &&
-        !uri.hasFragment &&
-        !address.contains(RegExp(r'[\x00-\x20"\\]'));
-  }
-
-  static String addressFor(Map<String, dynamic> page) {
-    for (final key in ['image', 'imageUrl']) {
-      final candidate = (page[key] ?? '').toString().trim();
-      if (candidate.isNotEmpty) return candidate;
+  // One desktop job per chapter. MDM may probe, disconnect and GET again.
+  // Every request reads the same append-only archive, never the source URLs.
+  static Future<bool> receiveChapter({
+    required File archive,
+    required String fileName,
+    required bool Function() finished,
+    required bool Function() cancelled,
+    required void Function() onSubmitted,
+  }) async {
+    if (!available ||
+        cancelled() ||
+        fileName != p.basename(fileName) ||
+        !fileName.endsWith('.cbz')) {
+      return false;
     }
-    // Some sources expose the direct file only as the page URL.
-    final url = (page['url'] ?? '').toString().trim();
-    return RegExp(r'\.(png|jpe?g|gif|webp|avif|bmp)$', caseSensitive: false)
-            .hasMatch(url)
-        ? url
-        : '';
-  }
-
-  static Future<Uint8List?> fetch(String address, bool Function() cancelled,
-      {required int chapter,
-      required int page,
-      void Function()? onSubmitted}) async {
-    if (!accepts(address) || !available || cancelled()) return null;
-    // Keep late desktop writes outside the committed offline chapter.
-    final folder = await Directory.systemTemp.createTemp('yomihime-mdm-');
-    final nonce = p.basename(folder.path).split('-').last;
-    final name = 'Yomihime-$chapter-${page + 1}-$nonce.img';
-    final target = File(p.join(folder.path, name));
-    final partial = File('${target.path}.mdm.part');
-    const limit = 48 * 1024 * 1024;
+    HttpServer? server;
+    Directory? folder;
+    var stopped = false;
     try {
-      if (cancelled()) return null;
+      final random = Random.secure();
+      final token = List.generate(
+              24, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+          .join();
+      final path = '/$token/chapter.cbz';
+      final temp = await Directory.systemTemp.createTemp('yomihime-mdm-');
+      folder = temp;
+      final target = File(p.join(temp.path, fileName));
+      final listener = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server = listener;
+      listener.listen((request) async {
+        final response = request.response;
+        try {
+          if (request.uri.path != path ||
+              (request.method != 'GET' && request.method != 'HEAD')) {
+            response.statusCode = HttpStatus.notFound;
+            await response.close();
+            return;
+          }
+          response.headers.contentType = ContentType('application', 'zip');
+          response.headers.set('Accept-Ranges', 'none');
+          response.headers.set('Cache-Control', 'no-store');
+          response.bufferOutput = false;
+          if (finished()) response.contentLength = await archive.length();
+          if (request.method == 'GET') {
+            var offset = 0;
+            while (!stopped && !cancelled()) {
+              final done = finished();
+              final size = await archive.length();
+              if (size > offset) {
+                await response.addStream(archive.openRead(offset, size));
+                offset = size;
+              }
+              if (done) break;
+              await Future<void>.delayed(const Duration(milliseconds: 100));
+            }
+          }
+          await response.close();
+        } on Exception {
+          // An initial probe may be aborted by MDM before the actual GET.
+          try {
+            await response.close();
+          } catch (_) {}
+        }
+      }, onError: (Object _) {});
+      if (cancelled()) return false;
       final process = await Process.start(
           executable,
           [
@@ -63,10 +91,10 @@ class MdmAdapter {
             '--private',
             '--json',
             '-o',
-            folder.path,
+            temp.path,
             '-f',
-            name,
-            address,
+            fileName,
+            'http://127.0.0.1:${listener.port}$path',
           ],
           runInShell: false);
       final streams = Future.wait(
@@ -77,39 +105,44 @@ class MdmAdapter {
         return -1;
       });
       await streams.timeout(const Duration(seconds: 2));
-      if (code != 0 || cancelled()) return null;
-      onSubmitted?.call();
-      // MDM preallocates .mdm.part and renames it only on completion.
-      // Its CLI returns before the file exists. Never import a partial file.
-      final elapsed = Stopwatch()..start();
-      while (!cancelled() && elapsed.elapsed < const Duration(seconds: 60)) {
-        if (await target.exists()) {
-          final size = await target.length();
-          if (size <= 0 || size > limit) return null;
-          return await target.readAsBytes();
-        }
-        final stat = await partial.stat();
-        if (stat.size > limit) return null;
-        if (stat.type == FileSystemEntityType.notFound &&
-            elapsed.elapsed >= const Duration(seconds: 8)) {
-          return null;
+      if (code != 0 || cancelled()) return false;
+      onSubmitted();
+      final deadline = Stopwatch();
+      while (!cancelled()) {
+        if (finished()) {
+          if (!deadline.isRunning) deadline.start();
+          if (await target.exists()) {
+            if (await target.length() != await archive.length()) return false;
+            final original = await sha256.bind(archive.openRead()).first;
+            if (original != await sha256.bind(target.openRead()).first ||
+                cancelled()) {
+              return false;
+            }
+            final destination = File(p.join(archive.parent.path, 'chapter.cbz'));
+            if (await destination.exists()) return false;
+            try {
+              await target.rename(destination.path);
+            } on FileSystemException {
+              // A custom download folder can be on another volume.
+              await target.copy(destination.path);
+            }
+            return true;
+          }
+          if (deadline.elapsed > const Duration(seconds: 30)) return false;
         }
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
-      return null;
-    } on TimeoutException {
-      return null;
-    } on ProcessException {
-      return null;
-    } on FileSystemException catch (e) {
-      if (e.osError?.errorCode == 112) rethrow;
-      return null;
+    } on Exception {
+      // The validated local archive is still usable if the desktop app fails.
     } finally {
+      stopped = true;
+      await server?.close(force: true);
       try {
-        await folder.delete(recursive: true);
+        await folder?.delete(recursive: true);
       } on FileSystemException {
-        // An already submitted desktop transfer may still hold the file.
+        // A cancelled desktop transfer can still have its temporary file open.
       }
     }
+    return false;
   }
 }
