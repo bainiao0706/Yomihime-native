@@ -1,3 +1,4 @@
+import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
@@ -223,12 +224,15 @@ class _DynamicSemaphore {
     _dispatch();
   }
 
+  bool tryAcquire() {
+    if (_active >= _maxPermits || _waiters.isNotEmpty) return false;
+    _active++;
+    if (_active > _peak) _peak = _active;
+    return true;
+  }
+
   Future<void> acquire() {
-    if (_active < _maxPermits && _waiters.isEmpty) {
-      _active++;
-      if (_active > _peak) _peak = _active;
-      return Future<void>.value();
-    }
+    if (tryAcquire()) return Future<void>.value();
     final completer = Completer<void>();
     _waiters.addLast(completer);
     _dispatch();
@@ -343,6 +347,9 @@ class Library extends ChangeNotifier {
       CREATE TABLE IF NOT EXISTS tracks(book INTEGER PRIMARY KEY REFERENCES books(id), media INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS repositories(url TEXT PRIMARY KEY, automatic INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS chapter_meta(chapter INTEGER PRIMARY KEY REFERENCES chapters(id), number REAL, marked INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS pending_downloads(
+        path TEXT PRIMARY KEY, token TEXT NOT NULL, created INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS category_meta(
         category TEXT PRIMARY KEY REFERENCES categories(name) ON DELETE CASCADE ON UPDATE CASCADE,
         is_hidden INTEGER NOT NULL DEFAULT 0,
@@ -1122,6 +1129,7 @@ class Library extends ChangeNotifier {
   void setDownloadMode(String mode) {
     final normalized = mode == 'external_mdm' ? 'external_mdm' : 'builtin';
     setOption('dl.mode', normalized);
+    if (!_downloadsPaused) unawaited(_drainDownloadQueue());
     _changed();
   }
 
@@ -1169,10 +1177,17 @@ class Library extends ChangeNotifier {
     );
   }
 
+  int get _chapterWorkerLimit => LabsConfig.instance.unlocked &&
+          downloadMode == 'external_mdm' &&
+          mdm.installed &&
+          effectiveDownloadChapters > 4
+      ? 4
+      : effectiveDownloadChapters;
+
   Future<void> _drainDownloadQueue() async {
     while (!_downloadsPaused &&
         !_disposed &&
-        _activeDownloadWorkers < effectiveDownloadChapters &&
+        _activeDownloadWorkers < _chapterWorkerLimit &&
         _downloadQueue.any((t) => t.status == 'queued')) {
       _activeDownloadWorkers++;
       unawaited(_consumeDownloads());
@@ -1183,7 +1198,7 @@ class Library extends ChangeNotifier {
     try {
       while (!_downloadsPaused &&
           !_disposed &&
-          _activeDownloadWorkers <= effectiveDownloadChapters) {
+          _activeDownloadWorkers <= _chapterWorkerLimit) {
         final task =
             _downloadQueue.where((t) => t.status == 'queued').firstOrNull;
         if (task == null) break;
@@ -1536,11 +1551,13 @@ class Library extends ChangeNotifier {
         [bookId]);
     for (final entry in entries) {
       final dir = _resolveOfflineDir(entry['offline'] as String?);
-      if (dir != null &&
-          (File(p.join(dir, 'chapter.cbz')).existsSync() ||
-              File(p.join(dir, 'index.json')).existsSync())) {
+      if (dir != null && _readValidOfflineCount(dir) != null) {
         return Directory(dir);
       }
+    }
+    for (final entry in entries) {
+      final dir = _resolveOfflineDir(entry['offline'] as String?);
+      if (dir != null) return Directory(dir);
     }
     return null;
   }
@@ -1579,61 +1596,69 @@ class Library extends ChangeNotifier {
     r'^(?:\d+\.img|index\.json(?:\.tmp)?|ComicInfo\.xml|chapter\.cbz(?:\.tmp)?)$',
   );
 
+  static const _pendingMarker = '.yomihime-pending';
+
+  void _registerStage(Directory dir) {
+    final token = _secureStageToken();
+    final canonical = dir.resolveSymbolicLinksSync();
+    File(p.join(canonical, _pendingMarker))
+        .writeAsStringSync(token, flush: true);
+    db.execute(
+        'INSERT INTO pending_downloads(path,token,created) VALUES(?,?,?)',
+        [canonical, token, DateTime.now().millisecondsSinceEpoch]);
+  }
+
+  String _secureStageToken() {
+    final random = Random.secure();
+    return base64Url.encode(List.generate(24, (_) => random.nextInt(256)));
+  }
+
+  // Do not enumerate download roots. Both this library's journal and the
+  // matching marker are required before removing any expired staging files.
   void _sweepOrphanedStagingDirsSync() {
-    final roots = <String>{
-      p.join(home.path, 'offline'),
-      if (customDownloadDir.trim().isNotEmpty) customDownloadDir.trim(),
-    };
-    final referenced = <String>{};
-    try {
-      for (final row
-          in rows('SELECT offline FROM chapters WHERE offline IS NOT NULL')) {
-        final raw = row['offline'];
-        if (raw is String && raw.isNotEmpty) {
-          referenced.add(_normalizedFsPath(_canonicalPath(raw)));
-        }
-      }
-    } catch (_) {
-      return;
-    }
-    for (final rootPath in roots) {
-      final root = Directory(rootPath);
-      if (!root.existsSync()) continue;
-      final stack = <(Directory, int)>[(root, 0)];
-      while (stack.isNotEmpty) {
-        final (current, depth) = stack.removeLast();
-        if (depth > 8) continue;
-        List<FileSystemEntity> children;
-        try {
-          children = current.listSync(followLinks: false);
-        } catch (_) {
-          continue;
-        }
-        for (final entity in children) {
-          if (entity is! Directory) continue;
-          final base = p.basename(entity.path);
-          if (!base.startsWith('chapter-')) {
-            if (depth < 8) stack.add((entity, depth + 1));
+    final cutoff =
+        DateTime.now().subtract(const Duration(days: 1)).millisecondsSinceEpoch;
+    final expired = rows(
+        'SELECT path,token FROM pending_downloads WHERE created<?', [cutoff]);
+    if (expired.isEmpty) return;
+    final referenced =
+        rows('SELECT offline FROM chapters WHERE offline IS NOT NULL')
+            .map((row) =>
+                _normalizedFsPath(_canonicalPath(row['offline'] as String)))
+            .toSet();
+    for (final row in expired) {
+      final path = row['path'] as String;
+      final dir = Directory(path);
+      try {
+        if (dir.existsSync()) {
+          if (!_isManagedOfflineDir(path) ||
+              !p.equals(dir.resolveSymbolicLinksSync(), path) ||
+              referenced.contains(_normalizedFsPath(path))) {
             continue;
           }
-          final canonical = _normalizedFsPath(_canonicalPath(entity.path));
-          if (referenced.contains(canonical)) continue;
-          try {
-            final files = entity.listSync(followLinks: false);
-            if (files.isNotEmpty &&
-                files.any((f) =>
-                    f is! File ||
-                    !_offlineArtifactName.hasMatch(p.basename(f.path)))) {
-              continue;
-            }
-            for (final file in files) {
-              file.deleteSync();
-            }
-            entity.deleteSync();
-          } on FileSystemException {
-            // Skip locked staging artifacts.
+          final marker = File(p.join(path, _pendingMarker));
+          if (FileSystemEntity.typeSync(marker.path, followLinks: false) !=
+                  FileSystemEntityType.file ||
+              marker.lengthSync() != 32 ||
+              marker.readAsStringSync() != row['token']) {
+            continue;
           }
+          final files = dir.listSync(followLinks: false);
+          if (files.any((e) =>
+              e is! File ||
+              (e.path != marker.path &&
+                  !_offlineArtifactName.hasMatch(p.basename(e.path))))) {
+            continue;
+          }
+          for (final file in files) {
+            if (file.path != marker.path) file.deleteSync();
+          }
+          marker.deleteSync();
+          dir.deleteSync();
         }
+        db.execute('DELETE FROM pending_downloads WHERE path=?', [path]);
+      } on FileSystemException {
+        // Leave locked files untouched until a later startup.
       }
     }
   }
@@ -1744,6 +1769,7 @@ class Library extends ChangeNotifier {
       };
     }).toList();
   }
+
   List<JsonMap> chapters(int book) => rows('''
     SELECT c.*, m.number, coalesce(m.scanlator,'') AS scanlator, coalesce(m.uploaded,0) AS uploaded
     FROM chapters c
@@ -2372,10 +2398,11 @@ class Library extends ChangeNotifier {
 
   String? get _runtime =>
       rows('SELECT jar FROM plugins WHERE runtime=1').firstOrNull?['jar'];
-  Future<void> install(File file, {JsonMap? entry}) =>
+  Future<JsonMap> install(File file, {JsonMap? entry}) =>
       _install(file, entry: entry);
 
-  Future<void> _install(File file, {JsonMap? entry, bool automatic = false}) =>
+  Future<JsonMap> _install(File file,
+          {JsonMap? entry, bool automatic = false}) =>
       _pluginLock.synchronized(() async {
         final old = entry == null ? null : package(entry);
         if (old != null && (old['code'] as int) >= (entry!['code'] as int)) {
@@ -2422,6 +2449,7 @@ class Library extends ChangeNotifier {
             );
             if (!check.allowed) throw StateError(check.reason);
           }
+
           checkAuthorization();
           JsonMap? inspectedMeta;
           try {
@@ -2430,8 +2458,9 @@ class Library extends ChangeNotifier {
             inspectedMeta = null;
           }
           final runtime = _runtime == previous ? null : _runtime;
-          final result = await host.inspect(target,
+          final report = await host.inspect(target,
               apk: apk, runtime: runtime, entry: entry);
+          final result = report['accepted'] as List<JsonMap>;
           if (result.any((s) => sources
                   .any((r) => s['id'] == r['id'] && r['jar'] != previous)) ||
               (result.isEmpty && runtime != null)) {
@@ -2592,6 +2621,7 @@ class Library extends ChangeNotifier {
               }
             }
           }
+          return report;
         } finally {
           try {
             await temp.delete(recursive: true);
@@ -4191,7 +4221,11 @@ class Library extends ChangeNotifier {
   }) async {
     if (!LabsConfig.instance.unlocked ||
         !labsDownloadEnabled ||
-        !host.supportsStreamingDownload) {
+        !host.supportsStreamingDownload ||
+        (!p.isWithin(
+                _canonicalPath(home.path), stage.resolveSymbolicLinksSync()) &&
+            !p.isWithin(_canonicalPath(Directory.systemTemp.path),
+                stage.resolveSymbolicLinksSync()))) {
       return false;
     }
     final taskId =
@@ -4214,7 +4248,8 @@ class Library extends ChangeNotifier {
         maxGlobalImages: effectiveGlobalImageConcurrency,
       );
     } catch (e) {
-      if (_isUnsupportedStreamingError(e)) {
+      if (_isUnsupportedStreamingError(e) ||
+          e.toString().contains('outputDir escapes allowed root directory')) {
         return false;
       }
       rethrow;
@@ -4245,7 +4280,7 @@ class Library extends ChangeNotifier {
         }
         if (completed != lastReportedCompleted) {
           lastReportedCompleted = completed;
-          _updateDownloadProgress(chapterId, completed / total);
+          _updateDownloadProgress(chapterId, .85 * completed / total);
         }
         if (state == 'not_found') {
           // The worker restarted or dropped this job. Retry via page requests.
@@ -4301,7 +4336,7 @@ class Library extends ChangeNotifier {
         }
       }
       _completedPages += list.length;
-      _updateDownloadProgress(chapterId, 1.0);
+      _updateDownloadProgress(chapterId, .90);
       return true;
     } finally {
       if (activeUpdated) {
@@ -4328,13 +4363,11 @@ class Library extends ChangeNotifier {
     }
     if (!_disposed) notifyListeners();
     Directory? stage;
+    String? journalPath;
     ZipFileEncoder? writer;
     final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
     final useMdm = requestedMdm && mdm.installed;
     final asCbz = downloadAsCbz || useMdm;
-    Future<bool>? transfer;
-    var archiveClosed = false;
-    var stopTransfer = false;
     var hasSlot = false;
     final withMetadata = embedComicInfo;
     try {
@@ -4344,6 +4377,7 @@ class Library extends ChangeNotifier {
         task.route = route;
         notifyListeners();
       }
+
       reportRoute('正在获取分页');
       // Broken offline data must never be the input to its own repair.
       final list = await pages(book, {...ch, 'offline': null});
@@ -4352,6 +4386,8 @@ class Library extends ChangeNotifier {
       }
       final dir = _chapterParent(book, ch);
       stage = await dir.createTemp('chapter-$id-');
+      _registerStage(stage);
+      journalPath = stage.resolveSymbolicLinksSync();
       _syncGlobalImageSemaphoreLimit();
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
@@ -4359,9 +4395,9 @@ class Library extends ChangeNotifier {
       final archiveFile = useMdm ? File('${finalArchive.path}.tmp') : finalArchive;
       final staging = stage;
       var packed = 0;
-      final packLock = Lock();
+
       // Pages can finish out of order. Publish only the contiguous prefix.
-      Future<void> packReady() => packLock.synchronized(() async {
+      Future<void> packReady() async {
         while (packed < list.length && cbzExts![packed] != null) {
           if (_disposed || _cancelledDownloads.contains(id)) {
             throw const _DownloadCancelled();
@@ -4373,26 +4409,9 @@ class Library extends ChangeNotifier {
           await img.delete();
           packed++;
         }
-      });
-      if (useMdm) {
-        reportRoute('等待 MDM 章节任务');
-        await _mdmSlots.acquire();
-        hasSlot = true;
-        if (_disposed || _cancelledDownloads.contains(id)) throw const _DownloadCancelled();
-        writer = ZipFileEncoder()..create(archiveFile.path);
-        final title = _sanitizeExportName("${book['title']} - ${ch['name']}", maxLength: 72);
-        transfer = mdm.receiveChapter(
-          archive: archiveFile,
-          fileName: '$title-$id.cbz',
-          finished: () => archiveClosed,
-          // Changing preferences affects the next chapter. Keep this relay alive
-          // until the accepted transfer finishes or this chapter is cancelled.
-          cancelled: () => stopTransfer || _disposed || _cancelledDownloads.contains(id),
-          onSubmitted: () => reportRoute('MDM · 整话 CBZ（${list.length} 页）'),
-        );
-      } else {
-        reportRoute(requestedMdm ? '未找到 MDM，使用内置下载' : '');
       }
+
+      reportRoute(requestedMdm && !useMdm ? '未找到 MDM，使用内置下载' : '正在下载图片');
       final handledByStreaming = await _tryStreamingDownload(
         chapterId: id,
         book: book,
@@ -4468,10 +4487,9 @@ class Library extends ChangeNotifier {
                 if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
                 cbzExts[i] = ext;
               }
-              if (useMdm) await packReady();
               completed++;
               _completedPages++;
-              _updateDownloadProgress(id, completed / list.length);
+              _updateDownloadProgress(id, .90 * completed / list.length);
             } catch (e, st) {
               firstError ??= e;
               firstStack ??= st;
@@ -4493,6 +4511,7 @@ class Library extends ChangeNotifier {
       final xml =
           withMetadata ? buildComicInfoXml(book, ch, list.length) : null;
       if (asCbz) {
+        reportRoute("正在打包 CBZ");
         writer ??= ZipFileEncoder()..create(archiveFile.path);
         await packReady();
         if (xml != null) {
@@ -4503,9 +4522,28 @@ class Library extends ChangeNotifier {
         final archive = writer;
         writer = null;
         await archive.close();
-        archiveClosed = true;
-        if (transfer != null) {
-          final verified = await transfer;
+        if (useMdm) {
+          if (_localPages(archiveFile.path).length != list.length) {
+            throw const FormatException('CBZ 页数校验失败');
+          }
+          reportRoute('等待 MDM 章节任务');
+          _updateDownloadProgress(id, .95);
+          while (!_mdmSlots.tryAcquire()) {
+            if (_disposed || _cancelledDownloads.contains(id)) {
+              throw const _DownloadCancelled();
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+          }
+          hasSlot = true;
+          final title = _sanitizeExportName("${book['title']} - ${ch['name']}",
+              maxLength: 72);
+          final verified = await mdm.receiveChapter(
+            archive: archiveFile,
+            fileName: '$title-$id.cbz',
+            finished: () => true,
+            cancelled: () => _disposed || _cancelledDownloads.contains(id),
+            onSubmitted: () => reportRoute('MDM · 整话 CBZ（${list.length} 页）'),
+          );
           if (verified) {
             await archiveFile.delete();
           } else {
@@ -4532,8 +4570,21 @@ class Library extends ChangeNotifier {
         'SELECT offline FROM chapters WHERE id=?',
         [id],
       ).firstOrNull?['offline'] as String?;
-      db.execute('UPDATE chapters SET offline=? WHERE id=?', [stage.path, id]);
+      _transaction(() {
+        db.execute(
+            'UPDATE chapters SET offline=? WHERE id=?', [staging.path, id]);
+        db.execute('DELETE FROM pending_downloads WHERE path=?', [journalPath]);
+      });
+      try {
+        File(p.join(staging.path, _pendingMarker)).deleteSync();
+      } on FileSystemException {
+        // The database reference protects a committed chapter.
+      }
       stage = null;
+      _updateDownloadProgress(id, 1.0);
+      if (!isBookHidden(book['id'])) {
+        HimeEventBus.emitAppEvent(HimeEventBus.downloadCompleted);
+      }
       if (notifyEnabled && !isBookHidden(book['id'])) {
         try {
           onDownloaded?.call(book['title'] ?? '', ch['name'] ?? '');
@@ -4552,8 +4603,6 @@ class Library extends ChangeNotifier {
       }
       rethrow;
     } finally {
-      stopTransfer = true;
-      if (transfer != null) await transfer;
       if (hasSlot) _mdmSlots.release();
       if (_activeChapters > 0) _activeChapters--;
       downloads.remove(id);
@@ -4567,6 +4616,10 @@ class Library extends ChangeNotifier {
       if (stage != null) {
         try {
           await stage.delete(recursive: true);
+          if (!_disposed && journalPath != null) {
+            db.execute(
+                'DELETE FROM pending_downloads WHERE path=?', [journalPath]);
+          }
         } catch (_) {}
       }
     }

@@ -1,7 +1,13 @@
 /// Management UI for `.hime` application extensions inside Labs settings.
 library;
 
+import 'dart:async';
 import 'dart:io';
+import '../embedded/classic_more_pages.dart';
+import '../pages/logs_page.dart';
+import '../pages/settings/settings_page.dart';
+import '../suwayomi/suwayomi_about_page.dart';
+import '../suwayomi/suwayomi_settings_sections.dart';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,7 +21,22 @@ import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
 /// Wires [HimeManagerPage] into [LabsSettingsPage.pluginsBuilder].
 void registerHimePluginsPanel() {
-  LabsSettingsPage.pluginsBuilder = (_) => const HimeManagerPage();
+  LabsSettingsPage.pluginsBuilder =
+      (context) => HimeManagerPage(onNavigate: (route) async {
+            if (!context.mounted) throw StateError('页面已关闭');
+            final library = EmbeddedSettingsBridge.library;
+            final Widget page = switch (route) {
+              'settings' => const SettingsPage(),
+              'labs' => const LabsSettingsPage(embedded: true),
+              'about' => const SuwayomiAboutPage(embedded: true),
+              'logs' => const LogsPage(),
+              'downloads' when library != null =>
+                EmbeddedDownloadQueuePage(library: library),
+              _ => throw StateError('页面不可用'),
+            };
+            unawaited(Navigator.of(context)
+                .push(MaterialPageRoute<void>(builder: (_) => page)));
+          });
   LabsSettingsPage.notifyHooksChanged();
 }
 
@@ -75,6 +96,7 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
         file,
         _registry,
         confirmed: true,
+        expectedSha256: preview.archiveSha256,
       );
       _snack(
         preview.isUpgrade
@@ -152,7 +174,8 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
                           label: Text(
                             diff.added.contains(perm)
                                 ? '新增：${HimePermissions.catalog[perm]?.label ?? perm}'
-                                : (HimePermissions.catalog[perm]?.label ?? perm),
+                                : (HimePermissions.catalog[perm]?.label ??
+                                    perm),
                           ),
                           backgroundColor: diff.added.contains(perm)
                               ? theme.colorScheme.errorContainer

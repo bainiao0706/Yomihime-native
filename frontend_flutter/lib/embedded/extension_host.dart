@@ -824,6 +824,7 @@ class ExtensionHost {
                 throw StateError('不支持的网页请求动作: ${reply['web']}');
             }
           }
+
           final webAction = reply['web'] as String?;
           ack['result'] =
               await runWebAction().timeout(const Duration(seconds: 22));
@@ -876,11 +877,21 @@ class ExtensionHost {
     return reply['data'];
   }
 
+  static JsonMap parseLoadReport(dynamic raw) {
+    final sources = raw is Map ? raw['accepted'] ?? raw['sources'] : raw;
+    final skipped = raw is Map ? raw['skipped'] : null;
+    return {
+      'accepted': (sources as List).cast<JsonMap>(),
+      'skipped': (skipped as List? ?? const []).cast<JsonMap>()
+    };
+  }
+
   Future<List<JsonMap>> _load(String path, {Duration? timeout}) async {
     if (_loaded.containsKey(path)) return _loaded[path]!;
-    final result =
-        await _send({'op': 'load', 'jar': path}, timeout: timeout) as List;
-    return _loaded[path] = result.cast<JsonMap>();
+    final result = parseLoadReport(await _send(
+        {'op': 'load', 'jar': path, 'detailed': true},
+        timeout: timeout));
+    return _loaded[path] = result['accepted'] as List<JsonMap>;
   }
 
   Future<String> ping() => _lock.synchronized(() async {
@@ -953,7 +964,7 @@ class ExtensionHost {
         }
       });
 
-  Future<List<JsonMap>> inspect(String jar,
+  Future<JsonMap> inspect(String jar,
           {String? apk, String? runtime, JsonMap? entry}) =>
       _lock.synchronized(() async {
         await _stop();
@@ -962,12 +973,12 @@ class ExtensionHost {
             await _send({'op': 'convert', 'apk': apk, 'jar': jar});
           }
           if (runtime != null) await _load(runtime);
-          return (await _send({
+          return parseLoadReport(await _send({
             'op': 'load',
+            'detailed': true,
             'jar': jar,
             if (entry != null) ...{'pkg': entry['pkg'], 'code': entry['code']}
-          }) as List)
-              .cast<JsonMap>();
+          }));
         } finally {
           await _stop();
         }
@@ -1106,20 +1117,23 @@ class ExtensionHost {
     } catch (_) {}
   }
 
-  Future<void> reloadJar(String jar) => _lock.synchronized(() async {
+  Future<JsonMap?> reloadJar(String jar) => _lock.synchronized(() async {
         if (_worker == null || _workerExited) {
           _loaded.remove(jar);
-          return;
+          return null;
         }
         try {
-          final result = await _send({'op': 'reload', 'jar': jar}) as List;
-          _loaded[jar] = result.cast<JsonMap>();
+          final result = parseLoadReport(
+              await _send({'op': 'reload', 'jar': jar, 'detailed': true}));
+          _loaded[jar] = result['accepted'] as List<JsonMap>;
           for (final s in _loaded[jar]!) {
             final sid = s['id']?.toString();
             if (sid != null) _sessions.remove(sid);
           }
+          return result;
         } catch (_) {
           await _stop();
+          rethrow;
         }
       });
 

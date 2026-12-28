@@ -1,3 +1,4 @@
+import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
@@ -65,6 +66,9 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
   @override
   void initState() {
     super.initState();
+    if (!lib.isBookHidden(widget.bookId)) {
+      HimeEventBus.emitAppEvent(HimeEventBus.bookOpened);
+    }
     lib.addListener(_onLibraryChanged);
     _loadMissingMetadata();
   }

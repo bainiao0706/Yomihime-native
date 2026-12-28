@@ -43,8 +43,9 @@ class _PerfFakeHost extends ExtensionHost {
   }
 
   @override
-  Future<void> reloadJar(String jar) async {
+  Future<JsonMap?> reloadJar(String jar) async {
     reloadedJars.add(jar);
+    return null;
   }
 
   @override

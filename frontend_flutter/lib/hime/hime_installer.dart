@@ -256,6 +256,7 @@ class HimeInstaller {
     File himeFile,
     HimeRegistry registry, {
     required bool confirmed,
+    required String expectedSha256,
   }) async {
     if (!confirmed) {
       throw const HimeInstallException(
@@ -283,6 +284,10 @@ class HimeInstaller {
     try {
       final inspected =
           await _inspectArchive(himeFile, extractToDir: stagingDir);
+      if (inspected.archiveSha256 != expectedSha256) {
+        throw const HimeInstallException('插件包已发生变化，请重新预览并确认权限',
+            code: 'archive_changed');
+      }
       final manifest = inspected.manifest;
 
       // Verify all referenced files exist and stay strictly inside stagingDir.
@@ -378,12 +383,6 @@ class HimeInstaller {
         );
       }
 
-      if (movedOldPrev && await backupPrevDir.exists()) {
-        try {
-          await backupPrevDir.delete(recursive: true);
-        } catch (_) {}
-      }
-
       final existing = registry.getPlugin(manifest.id);
       final now = DateTime.now().toUtc();
       final installed = HimeInstalledPlugin(
@@ -399,7 +398,20 @@ class HimeInstaller {
         safeModeDisabled: false,
       );
 
-      await registry.registerInstalled(installed);
+      try {
+        await registry.registerInstalled(installed);
+      } catch (_) {
+        await currentDir.rename(stagingDir.path);
+        if (movedCurrentToPrev) await previousDir.rename(currentDir.path);
+        if (movedOldPrev) await backupPrevDir.rename(previousDir.path);
+        rethrow;
+      }
+      if (movedOldPrev && await backupPrevDir.exists()) {
+        try {
+          await backupPrevDir.delete(recursive: true);
+        } catch (_) {}
+      }
+
       return registry.getPlugin(manifest.id) ?? installed;
     } finally {
       if (await stagingDir.exists()) {

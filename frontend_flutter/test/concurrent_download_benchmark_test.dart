@@ -361,6 +361,46 @@ Future<void> _waitUntil(
   }
 }
 
+class _Ack extends MdmAdapter {
+  _Ack({super.idleTimeout});
+  final targets = <File>[];
+  Future<void> collect(int n) async {
+    final client = _createRealHttpClient();
+    try {
+      final response = await (await client.getUrl(addresses[n])).close();
+      expect(response.statusCode, 200);
+      expect(response.contentLength, greaterThan(0));
+      await response.pipe(targets[n].openWrite());
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  final addresses = <Uri>[];
+  @override
+  bool get installed => true;
+  @override
+  Future<int> submit(Uri address, File target) async {
+    addresses.add(address);
+    targets.add(target);
+    return 0;
+  }
+}
+
+class _Fail extends _StreamingMockHost {
+  _Fail(super.home) : super(pagesPerChapter: 1) {
+    loseTask = true;
+  }
+  @override
+  Future<JsonMap> dlStatus(String taskId) async {
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    return {
+      'state': 'failed',
+      'errors': ['local failure']
+    };
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -381,6 +421,74 @@ void main() {
     }
   });
 
+  Library create(ExtensionHost host, MdmAdapter mdm) {
+    LabsConfig.instance.resetForTesting(unlocked: true, loaded: true);
+    final lib = Library(root, host: host, mdm: mdm);
+    addTearDown(lib.dispose);
+    lib.setLabsDownloadEnabled(true);
+    lib.setLabsDownloadChapters(6);
+    lib.setDownloadMode('external_mdm');
+    _registerSource(lib, '10', 'review');
+    return lib;
+  }
+
+  test('cancel fifth waiting job', () async {
+    final host = _StreamingMockHost(root, pagesPerChapter: 1);
+    final mdm = _Ack();
+    final lib = create(host, mdm);
+    final book = _insertBook(lib);
+    _insertChapters(lib, book, 5);
+    lib.enqueueBookDownloads(book);
+
+    await _waitUntil(() => mdm.addresses.length == 4);
+    final fifth = lib.downloadQueue
+        .singleWhere((t) => t.status != 'downloading')
+        .chapterId;
+    lib.cancelDownload(fifth);
+    expect(lib.downloadQueue, hasLength(4));
+    final active = lib.downloadQueue.first.chapterId;
+    lib.cancelDownload(active);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await Future.wait(List.generate(4, mdm.collect));
+    await _waitUntil(() => lib.downloadQueue.isEmpty);
+    expect(mdm.addresses, hasLength(4));
+    expect(lib.offlineDirectory(active), isNull);
+    expect(lib.offlineDirectory(fifth), isNull);
+  });
+  test(
+      'idle MDM keeps the verified local archive and publishes only after delivery',
+      () async {
+    final mdm = _Ack(idleTimeout: const Duration(milliseconds: 400));
+    final lib = create(_StreamingMockHost(root, pagesPerChapter: 3), mdm);
+    final book = _insertBook(lib);
+    final id = _insertChapters(lib, book, 1).single;
+    lib.enqueueBookDownloads(book);
+    await _waitUntil(() => mdm.addresses.isNotEmpty);
+    expect(lib.downloads[id], lessThan(1));
+    expect(lib.offlineDirectory(id), isNull);
+    await _waitUntil(() => lib.downloadQueue.isEmpty);
+    expect(lib.offlineDirectory(id), isNotNull);
+  });
+  test('source failure before MDM submission', () async {
+    final mdm = _Ack();
+    final lib = create(_Fail(root), mdm);
+    final book = _insertBook(lib);
+    _insertChapters(lib, book, 1);
+    lib.enqueueBookDownloads(book);
+    await _waitUntil(() => lib.downloadQueue.first.status == 'failed');
+    expect(mdm.addresses, isEmpty);
+  });
+  test('book folder first file empty', () async {
+    final host = _StreamingMockHost(root, pagesPerChapter: 1);
+    final lib = create(host, const _TestMdm());
+    final book = _insertBook(lib);
+    _insertChapters(lib, book, 2);
+    lib.enqueueBookDownloads(book);
+    await _waitUntil(() => lib.downloadQueue.isEmpty);
+    final first = lib.downloadedBookDirectory(book)!;
+    File(p.join(first.path, 'chapter.cbz')).writeAsBytesSync([]);
+    expect(lib.downloadedBookDirectory(book)?.path, isNot(first.path));
+  });
   group('Labs download config & reset hook', () {
     test('effective concurrency respects legacy, Labs, conservative, and lock states',
         () async {
@@ -789,10 +897,25 @@ void main() {
       );
     });
 
-    test('orphaned staging directory is cleaned up on Library reopen',
-        () async {
-      final orphanDir = Directory(p.join(root.path, 'offline', 'chapter-999-orphan'))
+    test('only expired journal entries with matching markers are cleaned', () {
+      final first = Library(root);
+      final dir = Directory(p.join(root.path, 'offline', 'chapter-999-old'))
         ..createSync(recursive: true);
+      final token = 'a' * 32;
+      File(p.join(dir.path, '.yomihime-pending')).writeAsStringSync(token);
+      File(p.join(dir.path, '0.img')).writeAsBytesSync(_validPngBytes);
+      first.db.execute(
+          'INSERT INTO pending_downloads(path,token,created) VALUES(?,?,0)',
+          [dir.resolveSymbolicLinksSync(), token]);
+      first.dispose();
+      final second = Library(root);
+      addTearDown(second.dispose);
+      expect(dir.existsSync(), isFalse);
+    });
+    test('unmarked chapter directories survive Library reopen', () async {
+      final orphanDir =
+          Directory(p.join(root.path, 'offline', 'chapter-999-orphan'))
+            ..createSync(recursive: true);
       File(p.join(orphanDir.path, '0.img'))
           .writeAsBytesSync(_validPngBytes, flush: true);
 
@@ -801,7 +924,7 @@ void main() {
       final lib = Library(root);
       addTearDown(lib.dispose);
 
-      expect(orphanDir.existsSync(), isFalse);
+      expect(orphanDir.existsSync(), isTrue);
     });
   });
 

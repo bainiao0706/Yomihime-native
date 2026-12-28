@@ -22,6 +22,28 @@ import kotlin.test.assertTrue
 
 class BackupTest {
     @Test
+    fun absentFieldsStayAbsentButExplicitZeroAndFalseSurvive() {
+        val file = java.io.File.createTempFile("presence", ".tachibk")
+        try {
+            val snapshot = Json.parseToJsonElement("""{"books":[{"source":"123","url":"/x","title":"M",
+                "tracks":{"anilist":{"media":12,"status":"reading","hasMeta":true},
+                "mal":{"media":34,"score":0,"private":false,"hasMeta":true}}}]}""").jsonObject
+            writeBackup(file, snapshot)
+            val tracks = readBackup(file)["books"]!!.jsonArray.single().jsonObject["tracking"]!!.jsonArray
+                .associate { it.jsonObject["service"]!!.jsonPrimitive.content to it.jsonObject }
+            val ani = tracks.getValue("anilist")
+            assertEquals(1, ani["status"]!!.jsonPrimitive.int)
+            assertEquals(null, ani["private"])
+            assertEquals(null, ani["score"])
+            assertEquals(null, ani["startedReadingDate"])
+            assertEquals(false, tracks.getValue("mal")["private"]!!.jsonPrimitive.boolean)
+            assertEquals(0f, tracks.getValue("mal")["score"]!!.jsonPrimitive.float)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun emptyExportPreservesReadableBackup() {
         val file = Files.createTempFile("yomihime-backup", ".tachibk").toFile()
         try {

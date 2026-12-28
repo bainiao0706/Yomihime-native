@@ -357,7 +357,7 @@ void main() {
 
       // Must reject if confirmed == false.
       await expectLater(
-        () => HimeInstaller.installFromArchive(
+        () => _install(
           v1Zip,
           registry,
           confirmed: false,
@@ -365,7 +365,7 @@ void main() {
         throwsA(isA<HimeInstallException>()),
       );
 
-      final installed1 = await HimeInstaller.installFromArchive(
+      final installed1 = await _install(
         v1Zip,
         registry,
         confirmed: true,
@@ -437,7 +437,15 @@ void main() {
       expect(upgradePreview.permissionDiff.requiresReauth, isTrue);
       expect(upgradePreview.permissionDiff.added, <String>{'script.run'});
 
-      final installed2 = await HimeInstaller.installFromArchive(
+      await expectLater(
+          HimeInstaller.installFromArchive(v2Zip, registry,
+              confirmed: true,
+              expectedSha256:
+                  (await HimeInstaller.previewArchive(v1Zip, registry))
+                      .archiveSha256),
+          throwsA(isA<HimeInstallException>()
+              .having((e) => e.code, 'code', 'archive_changed')));
+      final installed2 = await _install(
         v2Zip,
         registry,
         confirmed: true,
@@ -486,8 +494,8 @@ void main() {
         })),
       });
 
-      await HimeInstaller.installFromArchive(p1Zip, registry, confirmed: true);
-      await HimeInstaller.installFromArchive(p2Zip, registry, confirmed: true);
+      await _install(p1Zip, registry, confirmed: true);
+      await _install(p2Zip, registry, confirmed: true);
 
       expect(registry.activeTheme?.pluginId, 'com.example.first');
       expect(registry.activeLocales['zh-HK']?.strings['shared'], 'From First');
@@ -518,7 +526,7 @@ void main() {
           permissions: <String>['storage.local'],
         ))),
       });
-      await HimeInstaller.installFromArchive(zip, registry, confirmed: true);
+      await _install(zip, registry, confirmed: true);
       await registry.writeStorage('com.example.store', {'count': 42});
       expect(registry.readStorage('com.example.store')['count'], 42);
 
@@ -528,7 +536,7 @@ void main() {
       expect(registry.readStorage('com.example.store')['count'], 42);
 
       // Reinstall and uninstall with deleteData: true.
-      await HimeInstaller.installFromArchive(zip, registry, confirmed: true);
+      await _install(zip, registry, confirmed: true);
       await registry.uninstall('com.example.store', deleteData: true);
       expect(registry.readStorage('com.example.store'), isEmpty);
     });
@@ -550,7 +558,7 @@ void main() {
           theme: <String, dynamic>{'accentColor': '#FF0000'},
         ))),
       });
-      await HimeInstaller.installFromArchive(zip, registry, confirmed: true);
+      await _install(zip, registry, confirmed: true);
       expect(registry.activeTheme?.pluginId, 'com.example.crash');
 
       // Simulate a crash mid-boot (markBootStart without markBootComplete).
@@ -584,8 +592,7 @@ void main() {
           theme: <String, dynamic>{'accentColor': '#00FF00'},
         ))),
       });
-      final installed =
-          await HimeInstaller.installFromArchive(zip, registry, confirmed: true);
+      final installed = await _install(zip, registry, confirmed: true);
       await registry.writeStorage('com.example.labs', {'note': 'keep me'});
       expect(registry.activeTheme?.pluginId, 'com.example.labs');
 
@@ -727,4 +734,11 @@ void main() {
       );
     });
   });
+}
+
+Future<HimeInstalledPlugin> _install(File file, HimeRegistry registry,
+    {required bool confirmed}) async {
+  final preview = await HimeInstaller.previewArchive(file, registry);
+  return HimeInstaller.installFromArchive(file, registry,
+      confirmed: confirmed, expectedSha256: preview.archiveSha256);
 }

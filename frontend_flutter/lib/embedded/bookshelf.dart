@@ -1,3 +1,4 @@
+import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'package:pica_comic/pages/settings/settings_page.dart' show SettingsPage;
 import 'dart:convert';
 import 'dart:async';
@@ -233,6 +234,7 @@ class _Shelf extends State<Bookshelf> {
   @override
   void initState() {
     super.initState();
+    HimeEventBus.emitAppEvent(HimeEventBus.shelfOpened);
     _initGamepad();
     _registerSettingsBridge();
   }
@@ -519,8 +521,8 @@ class _Shelf extends State<Bookshelf> {
         if (path == null || !mounted) {
           return;
         }
-        await lib.install(File(path));
-        notice('图源插件已安装');
+        final report = await lib.install(File(path));
+        notice(formatInstallResultNotice('图源插件已安装', report));
       });
   Future<void> read(JsonMap book, int chapter) async {
     final chapters = lib.chapters(book['id']);
@@ -826,6 +828,7 @@ class _Shelf extends State<Bookshelf> {
       return null;
     }
   }
+
   Future<void> _clearAllSessionsAction() => run(() async {
         if (!await confirm(
           '清除全部图源会话？',
@@ -2988,10 +2991,14 @@ class _Shelf extends State<Bookshelf> {
                             onPressed: busy
                                 ? null
                                 : () => run(() async {
-                                      await lib.installEntry(repoEntry);
+                                      final report =
+                                          await lib.installEntry(repoEntry);
                                       await _loadRepoCatalogsInternal(
                                           showFeedback: false);
-                                      if (mounted) notice('已更新 $name');
+                                      if (mounted) {
+                                        notice(formatInstallResultNotice(
+                                            '已更新 $name', report));
+                                      }
                                     }),
                             child: const Text('更新'),
                           )
@@ -3026,10 +3033,14 @@ class _Shelf extends State<Bookshelf> {
                             onPressed: busy
                                 ? null
                                 : () => run(() async {
-                                      await lib.installEntry(repoEntry);
+                                      final report =
+                                          await lib.installEntry(repoEntry);
                                       await _loadRepoCatalogsInternal(
                                           showFeedback: false);
-                                      if (mounted) notice('已安装 $name');
+                                      if (mounted) {
+                                        notice(formatInstallResultNotice(
+                                            '已安装 $name', report));
+                                      }
                                     }),
                             child: const Text('安装'),
                           ),
@@ -4113,6 +4124,7 @@ class _CoverState extends State<_Cover> {
       _refreshCover();
     }
   }
+
   Future<Uint8List> _read() async {
     final b = widget.book;
     if (b['source'] != 'local') {

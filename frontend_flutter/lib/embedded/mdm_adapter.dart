@@ -8,7 +8,8 @@ import 'package:path/path.dart' as p;
 /// Submit an immediate task to the desktop app. The CLI only acknowledges submission. Never use a path
 /// supplied by a source, a plugin, or an imported settings database.
 class MdmAdapter {
-  const MdmAdapter();
+  const MdmAdapter({this.idleTimeout = const Duration(minutes: 2)});
+  final Duration idleTimeout;
 
   bool get installed => available;
   static String get executable => p.join(
@@ -22,7 +23,7 @@ class MdmAdapter {
       Platform.isWindows && File(executable).existsSync();
 
   // One desktop job per chapter. MDM may probe, disconnect and GET again.
-  // Every request reads the same append-only archive, never the source URLs.
+  // Every request reads the same verified archive, never the source URLs.
   Future<bool> receiveChapter({
     required File archive,
     required String fileName,
@@ -30,7 +31,8 @@ class MdmAdapter {
     required bool Function() cancelled,
     required void Function() onSubmitted,
   }) async {
-    if (!installed ||
+    if (!finished() ||
+        !installed ||
         cancelled() ||
         fileName != p.basename(fileName) ||
         !fileName.endsWith('.cbz')) {
@@ -38,7 +40,7 @@ class MdmAdapter {
     }
     HttpServer? server;
     Directory? folder;
-    var stopped = false;
+    final idle = Stopwatch();
     try {
       final random = Random.secure();
       final token = List.generate(
@@ -48,6 +50,7 @@ class MdmAdapter {
       final temp = await Directory.systemTemp.createTemp('yomihime-mdm-');
       folder = temp;
       final target = File(p.join(temp.path, fileName));
+      final size = await archive.length();
       final listener = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server = listener;
       listener.listen((request) async {
@@ -63,19 +66,14 @@ class MdmAdapter {
           response.headers.set('Accept-Ranges', 'none');
           response.headers.set('Cache-Control', 'no-store');
           response.bufferOutput = false;
-          if (finished()) response.contentLength = await archive.length();
+          response.contentLength = size;
           if (request.method == 'GET') {
-            var offset = 0;
-            while (!stopped && !cancelled()) {
-              final done = finished();
-              final size = await archive.length();
-              if (size > offset) {
-                await response.addStream(archive.openRead(offset, size));
-                offset = size;
-              }
-              if (done) break;
-              await Future<void>.delayed(const Duration(milliseconds: 100));
-            }
+            idle.reset();
+            await response.addStream(archive.openRead().map((data) {
+              idle.reset();
+              return data;
+            }));
+            idle.reset();
           }
           await response.close();
         } on Exception {
@@ -88,38 +86,35 @@ class MdmAdapter {
       if (cancelled()) return false;
       final address = Uri.parse('http://127.0.0.1:${listener.port}$path');
       final code = await submit(address, target);
-      if (code != 0 || cancelled()) return false;
+      if (code != 0) return false;
+      // An accepted desktop task owns its URL until delivery or bounded idle
+      // expiry. Cancelling the app-side import must not break a delayed GET.
+      idle.start();
       onSubmitted();
-      final deadline = Stopwatch();
-      while (!cancelled()) {
-        if (finished()) {
-          if (!deadline.isRunning) deadline.start();
-          if (await target.exists()) {
-            if (await target.length() != await archive.length()) return false;
-            final original = await sha256.bind(archive.openRead()).first;
-            if (original != await sha256.bind(target.openRead()).first ||
-                cancelled()) {
-              return false;
-            }
-            final destination =
-                File(p.join(archive.parent.path, 'chapter.cbz'));
-            if (await destination.exists()) return false;
-            try {
-              await target.rename(destination.path);
-            } on FileSystemException {
-              // A custom download folder can be on another volume.
-              await target.copy(destination.path);
-            }
-            return true;
+      final deadline = Stopwatch()..start();
+      while (deadline.elapsed < const Duration(minutes: 10)) {
+        if (await target.exists() && await target.length() == size) {
+          final original = await sha256.bind(archive.openRead()).first;
+          if (original != await sha256.bind(target.openRead()).first ||
+              cancelled()) {
+            return false;
           }
-          if (deadline.elapsed > const Duration(seconds: 30)) return false;
+          final destination = File(p.join(archive.parent.path, 'chapter.cbz'));
+          if (await destination.exists()) return false;
+          try {
+            await target.rename(destination.path);
+          } on FileSystemException {
+            // A custom download folder can be on another volume.
+            await target.copy(destination.path);
+          }
+          return true;
         }
+        if (idle.elapsed > idleTimeout) return false;
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
     } on Exception {
       // The validated local archive is still usable if the desktop app fails.
     } finally {
-      stopped = true;
       await server?.close(force: true);
       try {
         await folder?.delete(recursive: true);

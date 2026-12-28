@@ -7,6 +7,7 @@
 /// external downloader executable paths are strictly forbidden.
 library;
 
+import 'hime_hooks.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
@@ -225,14 +226,17 @@ class HimeRestrictedRuntime {
             message: '不允许跳转到白名单之外的路由: "$route"',
           );
         }
-        if (onNavigate != null) {
-          await onNavigate(route);
-        }
+        if (onNavigate == null) throw StateError('导航服务不可用');
+        await onNavigate(route);
         return true;
 
       case 'events.recent':
         _requirePerm(registry, pluginId, HimePermissions.eventsRead, method);
-        final events = recentEventsProvider?.call() ?? const <Map<String, dynamic>>[];
+        final events = recentEventsProvider?.call() ??
+            HimeEventBus.instance
+                .recentEvents(limit: HimeEventBus.defaultMaxEvents)
+                .map((event) => event.toJson())
+                .toList(growable: false);
         final limit = (params['limit'] is num)
             ? (params['limit'] as num).toInt().clamp(1, 200)
             : 50;

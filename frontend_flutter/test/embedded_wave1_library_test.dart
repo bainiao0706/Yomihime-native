@@ -61,12 +61,15 @@ class _UpdateHost extends ExtensionHost {
   }
 
   @override
-  Future<List<JsonMap>> inspect(String jar,
+  Future<JsonMap> inspect(String jar,
       {String? apk, String? runtime, JsonMap? entry}) async {
     inspected = true;
-    return [
-      {'id': '10', 'name': 'Test', 'lang': 'zh'}
-    ];
+    return {
+      'skipped': <JsonMap>[],
+      'accepted': <JsonMap>[
+        {'id': '10', 'name': 'Test', 'lang': 'zh'}
+      ]
+    };
   }
 }
 

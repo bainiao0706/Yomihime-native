@@ -649,11 +649,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     ];
     final result = <Locale>[...builtIn];
     final seen = <String>{
-      for (final l in builtIn) '${l.languageCode}_${l.countryCode ?? ''}',
+      for (final l in builtIn) l.toLanguageTag(),
     };
     for (final bundle in AppTranslation.availablePluginLocales) {
       final parsed = AppTranslation.parseLocaleCode(bundle.code);
-      final key = '${parsed.languageCode}_${parsed.countryCode ?? ''}';
+      final key = parsed.toLanguageTag();
       if (seen.add(key)) {
         result.add(parsed);
       }

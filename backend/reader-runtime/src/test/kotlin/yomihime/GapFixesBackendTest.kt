@@ -600,7 +600,7 @@ class GapFixesBackendTest {
             val anilist = byService.getValue("anilist")
             assertFalse(anilist["hasMeta"]!!.jsonPrimitive.boolean)
             assertEquals(7.75f, anilist["lastChapterRead"]!!.jsonPrimitive.float)
-            assertEquals(0, anilist["status"]!!.jsonPrimitive.int)
+            assertFalse("status" in anilist)
 
             val bangumi = byService.getValue("bangumi")
             assertTrue(bangumi["hasMeta"]!!.jsonPrimitive.boolean)

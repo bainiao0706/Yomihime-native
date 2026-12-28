@@ -21,6 +21,21 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DownloadSchedulerTest {
+    @Test
+    fun terminalHistoryIsBounded() {
+        val root = Files.createTempDirectory("scheduler-history").toFile()
+        val scheduler = DownloadScheduler(root)
+        val client = okhttp3.OkHttpClient()
+        try {
+            repeat(100) { scheduler.enqueue("job$it", root, emptyList(), client) { error("no pages") } }
+            assertEquals("not_found", scheduler.status("job0")["state"]!!.jsonPrimitive.content)
+            assertEquals("completed", scheduler.status("job99")["state"]!!.jsonPrimitive.content)
+        } finally {
+            scheduler.shutdown()
+            root.delete()
+        }
+    }
+
     private val validPng = Base64.getDecoder().decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     )

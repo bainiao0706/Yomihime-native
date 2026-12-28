@@ -348,8 +348,8 @@ class HimeRegistry extends ChangeNotifier {
       }
     }
 
+    if (await _initializePlugins()) dirty = true;
     _loaded = true;
-    _rebuildResolvedCaches();
     if (dirty) {
       await _save();
     }
@@ -430,6 +430,7 @@ class HimeRegistry extends ChangeNotifier {
 
   /// Registers a newly installed plugin or updates an existing one in place.
   Future<void> registerInstalled(HimeInstalledPlugin plugin) async {
+    final before = _plugins.toList();
     final index = _plugins.indexWhere((existing) => existing.id == plugin.id);
     if (index >= 0) {
       final existing = _plugins[index];
@@ -444,7 +445,14 @@ class HimeRegistry extends ChangeNotifier {
       _plugins.add(plugin.copyWith(priority: _plugins.length));
     }
     _normalizePriorities();
-    await _save();
+    try {
+      await _save();
+    } catch (_) {
+      _plugins
+        ..clear()
+        ..addAll(before);
+      rethrow;
+    }
     _rebuildResolvedCaches();
     notifyListeners();
   }
@@ -475,51 +483,54 @@ class HimeRegistry extends ChangeNotifier {
       ),
     );
 
-    var movedCurrentToTemp = false;
-    try {
-      if (await currentDir.exists()) {
-        await currentDir.rename(tempDir.path);
-        movedCurrentToTemp = true;
-      }
-      await previousDir.rename(currentDir.path);
-      if (movedCurrentToTemp && await tempDir.exists()) {
-        await tempDir.rename(previousDir.path);
-      }
-    } catch (_) {
-      // Restore original layout if rename failed mid-way.
-      if (!await currentDir.exists() &&
-          movedCurrentToTemp &&
-          await tempDir.exists()) {
-        try {
-          await tempDir.rename(currentDir.path);
-        } catch (_) {}
-      }
-      rethrow;
-    }
-
-    final manifestFile = File(p.join(currentDir.path, 'manifest.json'));
+    final manifestFile = File(p.join(previousDir.path, 'manifest.json'));
     if (!await manifestFile.exists()) {
-      throw StateError('回滚后的插件目录缺少 manifest.json');
+      throw StateError('待回滚的插件目录缺少 manifest.json');
     }
     final decoded = jsonDecode(await manifestFile.readAsString());
     if (decoded is! Map<String, dynamic>) {
-      throw StateError('回滚后的 manifest.json 格式无效');
+      throw StateError('待回滚的 manifest.json 格式无效');
     }
     final restoredManifest = HimeManifest.fromJson(decoded);
     final restoredPerms = plugin.grantedPermissions
         .intersection(restoredManifest.permissions.toSet());
 
-    _plugins[index] = plugin.copyWith(
-      manifest: restoredManifest,
-      grantedPermissions: restoredPerms,
-      previousDir: await previousDir.exists() ? previousDir.path : null,
-      clearPreviousDir: !await previousDir.exists(),
-      safeModeDisabled: false,
-      crashCount: 0,
-      clearLastError: true,
-      updatedAt: DateTime.now().toUtc(),
-    );
-    await _save();
+    if (restoredManifest.id != id) throw StateError('回滚包 ID 不匹配');
+    for (final path in restoredManifest.referencedFiles) {
+      if (!await File(p.join(previousDir.path, path)).exists()) {
+        throw StateError('回滚包缺少文件 $path');
+      }
+    }
+    var moved = false, promoted = false, swapped = false;
+    try {
+      if (await currentDir.exists()) {
+        await currentDir.rename(tempDir.path);
+        moved = true;
+      }
+      await previousDir.rename(currentDir.path);
+      promoted = true;
+      if (moved) {
+        await tempDir.rename(previousDir.path);
+        swapped = true;
+      }
+      _plugins[index] = plugin.copyWith(
+        manifest: restoredManifest,
+        grantedPermissions: restoredPerms,
+        previousDir: await previousDir.exists() ? previousDir.path : null,
+        clearPreviousDir: !await previousDir.exists(),
+        safeModeDisabled: false,
+        crashCount: 0,
+        clearLastError: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+      await _save();
+    } catch (_) {
+      _plugins[index] = plugin;
+      if (swapped) await previousDir.rename(tempDir.path);
+      if (promoted) await currentDir.rename(previousDir.path);
+      if (moved) await tempDir.rename(currentDir.path);
+      rethrow;
+    }
     _rebuildResolvedCaches();
     notifyListeners();
     return true;
@@ -716,7 +727,9 @@ class HimeRegistry extends ChangeNotifier {
     if (plugin == null) {
       return false;
     }
-    return plugin.grantedPermissions.contains(permission);
+    return LabsConfig.instance.unlocked &&
+        plugin.isActive &&
+        plugin.grantedPermissions.contains(permission);
   }
 
   /// Throws [HimePermissionDeniedException] if plugin [id] lacks [permission].
@@ -771,14 +784,50 @@ class HimeRegistry extends ChangeNotifier {
     tmpFile.renameSync(_registryFile.path);
   }
 
-  void _rebuildResolvedCaches() {
-    _activeTheme = _computeActiveTheme();
-    _activeLocales = _computeActiveLocales();
-    _registeredPages = _computeRegisteredPages();
+  Future<bool> _initializePlugins() async {
+    final locales = <String, _LocaleBuilder>{};
+    final pages = <HimeRegisteredPage>[];
+    _activeTheme = null;
+    var dirty = false;
+    for (var i = 0; i < _plugins.length; i++) {
+      final plugin = _plugins[i];
+      if (!plugin.isActive) continue;
+      await markBootStart(plugin.id);
+      try {
+        final single = [plugin];
+        final theme = _activeTheme ?? _computeActiveTheme(single);
+        final registered = _computeRegisteredPages(single);
+        _collectLocales(single, locales);
+        pages.addAll(registered);
+        _activeTheme = theme;
+      } catch (error) {
+        _plugins[i] = plugin.copyWith(
+            enabled: false,
+            safeModeDisabled: true,
+            crashCount: plugin.crashCount + 1,
+            lastError: error.toString());
+        dirty = true;
+      } finally {
+        await markBootComplete(plugin.id);
+      }
+    }
+    _registeredPages = List.unmodifiable(pages);
+    _activeLocales = _freezeLocales(locales);
+    if (dirty) _rebuildResolvedCaches();
+    return dirty;
   }
 
-  HimeResolvedTheme? _computeActiveTheme() {
-    for (final plugin in _plugins) {
+  void _rebuildResolvedCaches() {
+    _activeTheme = _computeActiveTheme(_plugins);
+    final locales = <String, _LocaleBuilder>{};
+    _collectLocales(_plugins, locales);
+    _activeLocales = _freezeLocales(locales);
+    _registeredPages = _computeRegisteredPages(_plugins);
+  }
+
+  HimeResolvedTheme? _computeActiveTheme(
+      Iterable<HimeInstalledPlugin> plugins) {
+    for (final plugin in plugins) {
       if (!plugin.isActive) {
         continue;
       }
@@ -807,10 +856,9 @@ class HimeRegistry extends ChangeNotifier {
     return null;
   }
 
-  Map<String, HimeResolvedLocale> _computeActiveLocales() {
-    final builders = <String, _LocaleBuilder>{};
-
-    for (final plugin in _plugins) {
+  void _collectLocales(Iterable<HimeInstalledPlugin> plugins,
+      Map<String, _LocaleBuilder> builders) {
+    for (final plugin in plugins) {
       if (!plugin.isActive) {
         continue;
       }
@@ -867,7 +915,10 @@ class HimeRegistry extends ChangeNotifier {
         }
       }
     }
+  }
 
+  Map<String, HimeResolvedLocale> _freezeLocales(
+      Map<String, _LocaleBuilder> builders) {
     final result = <String, HimeResolvedLocale>{};
     builders.forEach((code, builder) {
       result[code] = HimeResolvedLocale(
@@ -883,9 +934,10 @@ class HimeRegistry extends ChangeNotifier {
     return Map<String, HimeResolvedLocale>.unmodifiable(result);
   }
 
-  List<HimeRegisteredPage> _computeRegisteredPages() {
+  List<HimeRegisteredPage> _computeRegisteredPages(
+      Iterable<HimeInstalledPlugin> plugins) {
     final pages = <HimeRegisteredPage>[];
-    for (final plugin in _plugins) {
+    for (final plugin in plugins) {
       if (!plugin.isActive) {
         continue;
       }

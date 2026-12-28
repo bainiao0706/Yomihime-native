@@ -30,7 +30,7 @@ class _GapFakeHost extends ExtensionHost {
   }
 
   @override
-  Future<void> reloadJar(String jar) async {}
+  Future<JsonMap?> reloadJar(String jar) async => null;
 
   @override
   Future<void> close() async {}

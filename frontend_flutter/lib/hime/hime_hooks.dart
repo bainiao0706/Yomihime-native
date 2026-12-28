@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../suwayomi/suwayomi_service.dart';
 import 'dart:collection';
 import 'dart:io';
 
@@ -129,6 +130,15 @@ class HimeEventBus {
     settingsOpened,
   ];
 
+  static void emitAppEvent(String type) {
+    if (!LabsConfig.instance.unlocked) return;
+    final prefs = SuwayomiService.instance;
+    if (prefs.incognitoMode || (prefs.appLockEnabled && !prefs.appUnlocked)) {
+      return;
+    }
+    instance.emit(type);
+  }
+
   static final HimeEventBus instance = HimeEventBus();
 
   final int maxEvents;
@@ -229,6 +239,7 @@ class HimeHooks {
   }) {
     final targetLabs = labs ?? _labs ?? LabsConfig.instance;
     if (!targetLabs.unlocked) {
+      HimeEventBus.instance.clear();
       AppTranslation.setPluginLocales(const <String, PluginLocaleBundle>{});
       return;
     }

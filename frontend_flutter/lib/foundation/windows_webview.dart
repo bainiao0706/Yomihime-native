@@ -429,6 +429,16 @@ class SourceBrowser {
     );
   }
 
+  Future<String> _waitForLoad(Completer<String> ready, int seconds) async {
+    try {
+      return await ready.future.timeout(Duration(seconds: seconds));
+    } on TimeoutException {
+      // A late stop cannot be attributed to the next navigation on this view.
+      if (identical(_pendingLoad, ready)) await dispose();
+      rethrow;
+    }
+  }
+
   void _handleLoadStop(WebUri? uri) {
     final pending = _pendingLoad;
     if (pending == null || pending.isCompleted || uri == null) return;
@@ -499,8 +509,7 @@ class SourceBrowser {
       _allowAboutBlank = false;
       try {
         await existingController!.loadUrl(urlRequest: urlRequest);
-        final loaded =
-            await ready.future.timeout(const Duration(seconds: 18));
+        final loaded = await _waitForLoad(ready, 18);
         if (Platform.environment['YOMIHIME_LIVE_TEST'] == '1') {
           final report = await _controller?.evaluateJavascript(
               source:
@@ -558,7 +567,9 @@ class SourceBrowser {
       initialUserScripts: _buildInitialUserScripts(),
       onWebViewCreated: _attachJsBridge,
       onLoadStart: (_, uri) => _handleLoadStart(uri),
-      onLoadStop: (_, uri) => _handleLoadStop(uri),
+      onLoadStop: (controller, uri) {
+        if (identical(controller, _controller)) _handleLoadStop(uri);
+      },
     );
     _view = view;
     _controllerUsesIntercept = needsIntercept;
@@ -568,7 +579,7 @@ class SourceBrowser {
     _controllerProxy = desiredProxy;
     try {
       await view.run();
-      final loaded = await ready.future.timeout(const Duration(seconds: 18));
+      final loaded = await _waitForLoad(ready, 18);
       if (Platform.environment['YOMIHIME_LIVE_TEST'] == '1') {
         final report = await _controller?.evaluateJavascript(
             source:
@@ -624,7 +635,7 @@ class SourceBrowser {
           encoding: encoding,
           baseUrl: parsedBase,
         );
-        return await ready.future.timeout(const Duration(seconds: 18));
+        return await _waitForLoad(ready, 18);
       } finally {
         if (identical(_pendingLoad, ready)) _pendingLoad = null;
       }
@@ -660,7 +671,9 @@ class SourceBrowser {
       initialUserScripts: _buildInitialUserScripts(),
       onWebViewCreated: _attachJsBridge,
       onLoadStart: (_, uri) => _handleLoadStart(uri),
-      onLoadStop: (_, uri) => _handleLoadStop(uri),
+      onLoadStop: (controller, uri) {
+        if (identical(controller, _controller)) _handleLoadStop(uri);
+      },
     );
     _view = view;
     _controllerUsesIntercept = onInterceptRequest != null;
@@ -670,7 +683,7 @@ class SourceBrowser {
     _controllerProxy = sanitizeWebViewProxy(proxy);
     try {
       await view.run();
-      return await ready.future.timeout(const Duration(seconds: 18));
+      return await _waitForLoad(ready, 18);
     } finally {
       if (identical(_pendingLoad, ready)) _pendingLoad = null;
     }
@@ -694,7 +707,7 @@ class SourceBrowser {
     _allowAboutBlank = currentUrl.isEmpty || currentUrl == 'about:blank';
     try {
       await controller.reload();
-      return await ready.future.timeout(const Duration(seconds: 18));
+      return await _waitForLoad(ready, 18);
     } finally {
       if (identical(_pendingLoad, ready)) _pendingLoad = null;
     }
@@ -729,7 +742,7 @@ class SourceBrowser {
       _allowAboutBlank = false;
       try {
         await controller.loadUrl(urlRequest: request);
-        return await ready.future.timeout(const Duration(seconds: 18));
+        return await _waitForLoad(ready, 18);
       } finally {
         if (identical(_pendingLoad, ready)) _pendingLoad = null;
       }
@@ -765,7 +778,9 @@ class SourceBrowser {
       initialUserScripts: _buildInitialUserScripts(),
       onWebViewCreated: _attachJsBridge,
       onLoadStart: (_, uri) => _handleLoadStart(uri),
-      onLoadStop: (_, uri) => _handleLoadStop(uri),
+      onLoadStop: (controller, uri) {
+        if (identical(controller, _controller)) _handleLoadStop(uri);
+      },
     );
     _view = view;
     _controllerUsesIntercept = onInterceptRequest != null;
@@ -775,7 +790,7 @@ class SourceBrowser {
     _controllerProxy = sanitizeWebViewProxy(proxy);
     try {
       await view.run();
-      return await ready.future.timeout(const Duration(seconds: 18));
+      return await _waitForLoad(ready, 18);
     } finally {
       if (identical(_pendingLoad, ready)) _pendingLoad = null;
     }
@@ -793,11 +808,7 @@ class SourceBrowser {
     _allowAboutBlank = true;
     try {
       await controller.goBack();
-      try {
-        return await ready.future.timeout(const Duration(seconds: 10));
-      } on TimeoutException {
-        return (await controller.getUrl())?.toString() ?? '';
-      }
+      return await _waitForLoad(ready, 10);
     } finally {
       if (identical(_pendingLoad, ready)) _pendingLoad = null;
     }
@@ -815,11 +826,7 @@ class SourceBrowser {
     _allowAboutBlank = true;
     try {
       await controller.goForward();
-      try {
-        return await ready.future.timeout(const Duration(seconds: 10));
-      } on TimeoutException {
-        return (await controller.getUrl())?.toString() ?? '';
-      }
+      return await _waitForLoad(ready, 10);
     } finally {
       if (identical(_pendingLoad, ready)) _pendingLoad = null;
     }

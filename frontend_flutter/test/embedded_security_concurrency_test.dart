@@ -448,7 +448,7 @@ void main() {
       if (!fixture.existsSync()) return;
       final copy = await fixture.copy(p.join(root.path, 'fixture_copy.jar'));
 
-      final sources = await lib.host.inspect(copy.path);
+      final sources = (await lib.host.inspect(copy.path))['accepted'] as List;
       expect(sources, isNotEmpty);
 
       // inspect() closes the worker in finally; rename/delete must succeed now.

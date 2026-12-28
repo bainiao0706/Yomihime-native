@@ -210,6 +210,16 @@ class DownloadScheduler(
     private var configuredMaxGlobalImages: Int = DEFAULT_GLOBAL_IMAGES
 
     private val tasks = LinkedHashMap<String, ChapterTask>()
+    private val terminal = LinkedHashMap<String, JsonObject>()
+
+    // Lock is reentrant. Snapshot once and release clients, source closures
+    // and page queues as soon as the task leaves the active set.
+    private fun retire(task: ChapterTask) {
+        if (tasks[task.taskId] !== task) return
+        terminal[task.taskId] = status(task.taskId)
+        tasks.remove(task.taskId)
+        while (terminal.size > 64) terminal.remove(terminal.keys.first())
+    }
     private val queuedChapters = ArrayDeque<ChapterTask>()
     private val activeChapters = ArrayList<ChapterTask>()
     private var rrCursor: Int = 0
@@ -328,7 +338,9 @@ class DownloadScheduler(
             if (existing != null && (existing.state == "queued" || existing.state == "running")) {
                 throw IllegalArgumentException("Download task '$taskId' is already active")
             }
+            terminal.remove(taskId)
             tasks[taskId] = task
+            if (task.total == 0) retire(task)
             if (task.total > 0) {
                 queuedChapters.addLast(task)
                 condition.signalAll()
@@ -347,6 +359,14 @@ class DownloadScheduler(
         return lock.withLock {
             val task = tasks[taskId]
             if (task == null) {
+                terminal[taskId]?.let { summary ->
+                    return@withLock buildJsonObject {
+                        summary.forEach { (key, value) -> put(key, value) }
+                        put("globalActiveRequests", globalActiveRequests)
+                        put("activeChapters", activeChapters.size)
+                        put("activeRequests", 0)
+                    }
+                }
                 buildJsonObject {
                     put("taskId", taskId)
                     put("state", "not_found")
@@ -424,6 +444,7 @@ class DownloadScheduler(
             task.active = false
             callsToCancel = task.activeCalls.toList()
             outputDirToClean = task.outputDir
+            retire(task)
             response = buildJsonObject {
                 put("ok", true)
                 put("taskId", task.taskId)
@@ -460,6 +481,8 @@ class DownloadScheduler(
                     dirsToClean.add(task.outputDir)
                 }
             }
+            tasks.clear()
+            terminal.clear()
             queuedChapters.clear()
             activeChapters.clear()
             condition.signalAll()
@@ -478,7 +501,7 @@ class DownloadScheduler(
     private fun cleanupTempFiles(dir: File) {
         if (!dir.isDirectory) return
         runCatching {
-            dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }
+            dir.listFiles { f -> f.isFile && f.extension == "tmp" && f.nameWithoutExtension.toIntOrNull() != null }
                 ?.forEach { tmp -> runCatching { tmp.delete() } }
         }
     }
@@ -524,6 +547,7 @@ class DownloadScheduler(
                         activeChapters.removeAt(idx)
                         chapter.active = false
                         chapter.state = if (chapter.failed > 0) "failed" else "completed"
+                        retire(chapter)
                         continue
                     }
                     idx++
@@ -816,6 +840,7 @@ class DownloadScheduler(
             }
             chapter.active = false
             chapter.state = if (chapter.failed > 0) "failed" else "completed"
+            retire(chapter)
         }
     }
 

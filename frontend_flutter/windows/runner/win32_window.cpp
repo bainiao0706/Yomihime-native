@@ -146,7 +146,10 @@ bool Win32Window::SendAppLinkToInstance(const std::wstring& title) {
             break;
         }
 
-        SetWindowPos(0, HWND_TOP, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE);
+        if (!SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                          SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE)) {
+            OutputDebugStringW(L"Yomihime: could not raise existing window\n");
+        }
         SetForegroundWindow(hwnd);
         // END Restore
 

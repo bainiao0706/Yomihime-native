@@ -30,14 +30,14 @@ class _MetaFakeHost extends ExtensionHost {
   Future<JsonMap> inspectMeta(String path) async => metaResult;
 
   @override
-  Future<List<JsonMap>> inspect(
+  Future<JsonMap> inspect(
     String jar, {
     String? apk,
     String? runtime,
     JsonMap? entry,
   }) async {
     await File(jar).writeAsBytes([1, 2, 3, 4], flush: true);
-    return inspectSources;
+    return {'accepted': inspectSources, 'skipped': <JsonMap>[]};
   }
 
   @override

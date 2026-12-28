@@ -1,3 +1,4 @@
+import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:convert';
 
 import 'package:pica_comic/foundation/def.dart';
@@ -122,6 +123,7 @@ class EmbeddedReadingData extends ReadingData {
     if (scanlator.isEmpty) return false;
     return _filteredScanlators().contains(scanlator);
   }
+
   @override
   bool isEpDuplicate(int ep) {
     final idx = ep - 1;
@@ -133,6 +135,7 @@ class EmbeddedReadingData extends ReadingData {
     }
     return false;
   }
+
   @override
   int? resumePage(int ep) => chapters.elementAtOrNull(ep - 1)?['page'];
   @override
@@ -176,6 +179,9 @@ class EmbeddedReadingData extends ReadingData {
         _pages.remove(_pages.keys.first);
       }
       if (!_isPrivate) {
+        if (!library.isBookHidden(book['id'])) {
+          HimeEventBus.emitAppEvent(HimeEventBus.readerChapterOpened);
+        }
         if (chId != null && library.readAheadCount > 0) {
           library.triggerReadAhead(book, chId);
         }
@@ -234,6 +240,9 @@ class EmbeddedReadingData extends ReadingData {
       _activateChapter(chId);
     }
     final done = page == totalPages || (isTwoPage && page + 1 == totalPages);
+    if (!library.isBookHidden(book['id'])) {
+      HimeEventBus.emitAppEvent(HimeEventBus.readerPageChanged);
+    }
     library.progress(chapter['id'], page, totalPages, finished: done);
     chapter['page'] = page;
     if (done) chapter['finished'] = 1;

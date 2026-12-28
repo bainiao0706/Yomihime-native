@@ -1,5 +1,6 @@
 library pica_settings;
 
+import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:async';
 import 'dart:convert';
 
@@ -1346,6 +1347,7 @@ class _SettingsPageState extends State<SettingsPage> {
         }
       };
     super.initState();
+    HimeEventBus.emitAppEvent(HimeEventBus.settingsOpened);
   }
 
   @override

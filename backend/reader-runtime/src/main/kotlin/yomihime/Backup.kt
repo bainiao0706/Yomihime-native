@@ -96,6 +96,7 @@ import kotlinx.serialization.protobuf.ProtoNumber
 private const val META_BACKUP_FORMAT = "yomihime.backup.format"
 private const val META_NOTES = "yomihime.v1.notes"
 private const val META_TRACK_PREFIX = "yomihime.track."
+private const val META_FIELDS = "yomihime.track.fields."
 private const val META_TRACK_META_PREFIX = "yomihime.track.meta."
 private const val META_TRACK_CONDITIONAL_PREFIX = "yomihime.track.conditional."
 
@@ -330,11 +331,14 @@ fun readBackup(file: File): JsonObject {
                                     put("mediaId", mediaId)
                                     put("title", t.title)
                                     put("lastChapterRead", t.lastChapterRead)
-                                    put("status", canonical)
-                                    put("score", t.score)
-                                    put("startedReadingDate", t.startedReadingDate)
-                                    put("finishedReadingDate", t.finishedReadingDate)
-                                    put("private", t.private)
+                                    val fields = b.meta["$META_FIELDS${t.syncId}"]?.split(",")?.toSet()
+                                    fun present(key: String, nonDefault: Boolean) =
+                                        hasMeta && (fields?.contains(key) ?: nonDefault)
+                                    if (present("status", canonical > 0)) put("status", canonical)
+                                    if (present("score", t.score > 0f)) put("score", t.score)
+                                    if (present("startDate", t.startedReadingDate > 0L)) put("startedReadingDate", t.startedReadingDate)
+                                    if (present("finishDate", t.finishedReadingDate > 0L)) put("finishedReadingDate", t.finishedReadingDate)
+                                    if (present("private", t.private)) put("private", t.private)
                                 }
                             }
                         }
@@ -432,7 +436,7 @@ fun writeBackup(file: File, payload: JsonObject): Int {
         val notes: String,
         val memo: ByteArray,
         val version: Long,
-        val explicitMeta: Set<Int>,
+        val explicitMeta: Map<Int, String>,
         val labels: List<String>,
         val chapters: List<Chapter>,
         val history: List<Visit>,
@@ -490,7 +494,7 @@ fun writeBackup(file: File, payload: JsonObject): Int {
                 }
             }
         }
-        val explicitMeta = mutableSetOf<Int>()
+        val explicitMeta = mutableMapOf<Int, String>()
         val tracking = extractTrackingEntries(obj).mapNotNull { (fallbackService, tr) ->
             val serviceName = tr.str("service").trim().ifEmpty { fallbackService.trim() }.lowercase()
             val syncId = tr.intOr("syncId", 0).takeIf { it > 0 }
@@ -507,7 +511,16 @@ fun writeBackup(file: File, payload: JsonObject): Int {
                 .takeIf { it > 0L }
                 ?: parseTrackDateMs(tr["finishDate"])
             val hasMeta = tr.boolOr("hasMeta", true)
-            if (hasMeta) explicitMeta.add(syncId)
+            if (hasMeta) {
+                explicitMeta[syncId] = listOf("status", "score", "private", "startDate", "finishDate")
+                    .filter { key ->
+                        (tr[key] ?: when (key) {
+                            "startDate" -> tr["startedReadingDate"]
+                            "finishDate" -> tr["finishedReadingDate"]
+                            else -> null
+                        })?.let { it !is JsonNull } == true
+                    }.joinToString(",")
+            }
             val canonicalStatus = parseTrackStatus(tr["status"])
             Tracking(
                 syncId = syncId,
@@ -565,7 +578,10 @@ fun writeBackup(file: File, payload: JsonObject): Int {
             meta = buildMap {
                 put(META_BACKUP_FORMAT, "2")
                 put(META_NOTES, b.notes)
-                for (id in b.explicitMeta) put("$META_TRACK_META_PREFIX$id", "true")
+                for ((id, fields) in b.explicitMeta) {
+                    put("$META_TRACK_META_PREFIX$id", "true")
+                    put("$META_FIELDS$id", fields)
+                }
             },
         )
     }

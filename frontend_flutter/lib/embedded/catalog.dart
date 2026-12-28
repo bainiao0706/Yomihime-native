@@ -576,7 +576,7 @@ extension Catalog on Library {
     return entries;
   }
 
-  Future<void> installEntry(JsonMap entry, {bool automatic = false}) async {
+  Future<JsonMap> installEntry(JsonMap entry, {bool automatic = false}) async {
     final url = checkedEndpoint(entry['url']);
     final res = await exchange(
       url,
@@ -596,7 +596,7 @@ extension Catalog on Library {
       final ext = p.extension(url.path).toLowerCase() == '.jar' ? '.jar' : '.apk';
       final file = File(p.join(temp.path, '$pkg$ext'));
       await file.writeAsBytes(res.bytes, flush: true);
-      await _install(file, entry: entry, automatic: automatic);
+      return await _install(file, entry: entry, automatic: automatic);
     } finally {
       await temp.delete(recursive: true);
     }
@@ -607,7 +607,8 @@ extension Catalog on Library {
   Future<List<JsonMap>> options(String id, {bool settings = false}) async =>
       (await _call(id, {'op': settings ? 'settings' : 'filters'}) as List)
           .cast<JsonMap>();
-  Future<void> savePreference(String id, JsonMap pref, dynamic value) async {
+  Future<JsonMap?> savePreference(
+      String id, JsonMap pref, dynamic value) async {
     await _call(id, {
       'op': 'settings',
       'edit': {'key': pref['key'], 'class': pref['class'], 'value': value}
@@ -615,9 +616,10 @@ extension Catalog on Library {
     final jar = rows('SELECT jar FROM sources WHERE id=?', [id])
         .firstOrNull?['jar'] as String?;
     if (jar != null && jar.isNotEmpty) {
-      await host.reloadJar(jar);
+      return await host.reloadJar(jar);
     } else {
       await host.close();
+      return null;
     }
   }
 

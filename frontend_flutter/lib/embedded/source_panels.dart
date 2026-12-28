@@ -377,6 +377,7 @@ extension _SourceControls on _Shelf {
                 label: Text('全部更新 (${filtered.where(lib.upgrade).length})'),
                 onPressed: () => s.work(() async {
                       final updates = filtered.where(lib.upgrade).toList();
+                      final skipped = <JsonMap>[];
                       var count = 0;
                       final failures = <String>[];
                       for (final e in updates) {
@@ -386,13 +387,16 @@ extension _SourceControls on _Shelf {
                           break;
                         }
                         try {
-                          await lib.installEntry(e);
+                          final report = await lib.installEntry(e);
+                          skipped.addAll(report["skipped"] as List<JsonMap>);
                           count++;
                         } catch (error) {
                           failures.add('${e["name"]}：$error');
                         }
                       }
-                      return '已更新 $count 个插件，失败 ${failures.length} 个 ${failures.firstOrNull ?? ""}';
+                      return formatInstallResultNotice(
+                          '已更新 $count 个插件，失败 ${failures.length} 个 ${failures.firstOrNull ?? ""}',
+                          {'skipped': skipped});
                     })),
           Text('匹配 ${filtered.length} / ${items.length} 个插件',
               style: Theme.of(context).textTheme.bodySmall),
@@ -430,8 +434,9 @@ extension _SourceControls on _Shelf {
                     onPressed: lib.package(e) != null && !lib.upgrade(e)
                         ? null
                         : () => s.work(() async {
-                              await lib.installEntry(e);
-                              return '已安装 ${e["name"]}';
+                              final report = await lib.installEntry(e);
+                              return formatInstallResultNotice(
+                                  '已安装 ${e["name"]}', report);
                             }),
                     child: Text(lib.upgrade(e)
                         ? '更新'
@@ -1105,13 +1110,15 @@ extension _SourceControls on _Shelf {
                                     alignment: Alignment.centerRight,
                                     child: TextButton(
                                         onPressed: () => s.work(() async {
-                                              await lib.savePreference(
-                                                  id, item, draft[item['key']]);
+                                              final report =
+                                                  await lib.savePreference(id,
+                                                      item, draft[item['key']]);
                                               criteria = {};
                                               draft.remove(item['key']);
                                               fields = await lib.options(id,
                                                   settings: true);
-                                              return '已保存并重新加载图源';
+                                              return formatInstallResultNotice(
+                                                  '已保存并重新加载图源', report);
                                             }),
                                         child: const Text('保存此项')))
                             ],

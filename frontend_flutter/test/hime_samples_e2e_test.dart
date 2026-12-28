@@ -53,7 +53,7 @@ void main() {
     expect(file.existsSync(), isTrue);
     final preview = await HimeInstaller.previewArchive(file, registry);
     expect(preview.manifest.id, 'org.yomihime.sample.night_study');
-    await HimeInstaller.installFromArchive(file, registry, confirmed: true);
+    await _install(file, registry, confirmed: true);
 
     final theme = registry.activeTheme;
     expect(theme, isNotNull);
@@ -69,7 +69,7 @@ void main() {
       () async {
     final file = File(p.join(distDir.path, 'zh_hk_locale.hime'));
     expect(file.existsSync(), isTrue);
-    await HimeInstaller.installFromArchive(file, registry, confirmed: true);
+    await _install(file, registry, confirmed: true);
 
     HimeHooks.syncTranslations(registry: registry, labs: LabsConfig.instance);
     expect(
@@ -90,7 +90,7 @@ void main() {
     final file = File(p.join(distDir.path, 'reading_timer.hime'));
     expect(file.existsSync(), isTrue);
     await tester.runAsync(
-      () => HimeInstaller.installFromArchive(file, registry, confirmed: true),
+      () => _install(file, registry, confirmed: true),
     );
 
     final page = registry.registeredPages
@@ -189,12 +189,12 @@ void main() {
         ..writeAsBytesSync(ZipEncoder().encode(a)!);
     }
 
-    await HimeInstaller.installFromArchive(
+    await _install(
       makeLocaleZip('p1.hime', 'org.test.p1', '高优先'),
       registry,
       confirmed: true,
     );
-    await HimeInstaller.installFromArchive(
+    await _install(
       makeLocaleZip('p2.hime', 'org.test.p2', '低优先'),
       registry,
       confirmed: true,
@@ -216,4 +216,11 @@ void main() {
     expect(afterCrash.getPlugin('org.test.p2')!.safeModeDisabled, isTrue);
     expect(afterCrash.getPlugin('org.test.p2')!.isActive, isFalse);
   });
+}
+
+Future<HimeInstalledPlugin> _install(File file, HimeRegistry registry,
+    {required bool confirmed}) async {
+  final preview = await HimeInstaller.previewArchive(file, registry);
+  return HimeInstaller.installFromArchive(file, registry,
+      confirmed: confirmed, expectedSha256: preview.archiveSha256);
 }

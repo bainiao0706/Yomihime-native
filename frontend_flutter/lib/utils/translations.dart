@@ -171,42 +171,29 @@ extension AppTranslation on String {
         .toList(growable: false);
     if (parts.isEmpty) return '';
     final lang = parts[0].toLowerCase();
-    if (parts.length == 1) return lang;
-    // If script+country are present (e.g. zh-Hant-HK), normalize to lang_COUNTRY
-    // for translation table lookup.
-    final country = parts.length >= 3 ? parts[2] : parts[1];
-    if (country.length == 4 && parts.length == 2) {
-      return '${lang}_${_capitalizeScript(country)}';
-    }
-    return '${lang}_${country.toUpperCase()}';
+    return [
+      lang,
+      for (final part in parts.skip(1))
+        part.length == 4 ? _capitalizeScript(part) : part.toUpperCase()
+    ].join('_');
   }
 
-  static String _localeToKey(Locale locale) {
-    final lang = locale.languageCode.toLowerCase();
-    final country = locale.countryCode?.trim();
-    if (country != null && country.isNotEmpty) {
-      return '${lang}_${country.toUpperCase()}';
-    }
-    return lang;
-  }
+  static String _localeToKey(Locale locale) =>
+      _normalizeLocaleKey(locale.toLanguageTag());
 
-  static PluginLocaleBundle? _lookupPluginBundle(Locale locale) {
-    if (_pluginLocalesIndex.isEmpty) return null;
-    final fullKey = _localeToKey(locale);
-    final exact = _pluginLocalesIndex[fullKey];
-    if (exact != null) return exact;
-    final langOnly = locale.languageCode.toLowerCase();
-    return _pluginLocalesIndex[langOnly];
-  }
+  static PluginLocaleBundle? _lookupPluginBundle(Locale locale) =>
+      _lookupPluginBundleByCode(_localeToKey(locale));
 
   static PluginLocaleBundle? _lookupPluginBundleByCode(String code) {
     if (_pluginLocalesIndex.isEmpty) return null;
     final norm = _normalizeLocaleKey(code);
-    if (norm.isEmpty) return null;
-    final exact = _pluginLocalesIndex[norm];
-    if (exact != null) return exact;
-    final langOnly = norm.split('_').first;
-    return _pluginLocalesIndex[langOnly];
+    final parts = norm.split('_');
+    return _pluginLocalesIndex[norm] ??
+        (parts.length == 3
+            ? _pluginLocalesIndex['${parts.first}_${parts[1]}'] ??
+                _pluginLocalesIndex['${parts.first}_${parts.last}']
+            : null) ??
+        _pluginLocalesIndex[parts.first];
   }
 
   static String? _lookupBuiltIn(String localeKey, String source) {
@@ -246,7 +233,10 @@ extension AppTranslation on String {
     }
 
     // 3. Built-in _translations[localeKey].
-    var key = _localeToKey(locale);
+    var key = [
+      locale.languageCode.toLowerCase(),
+      if (locale.countryCode != null) locale.countryCode!.toUpperCase()
+    ].join('_');
     if (locale.languageCode.toLowerCase() == 'en') {
       key = 'en_US';
     }
