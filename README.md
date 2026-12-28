@@ -6,7 +6,6 @@
 
 **面向 Windows x64 的独立原生漫画阅读器与图源管理客户端**
 
-解压即用，无需安装系统 Java，也无需手动配置后端服务：
 多图源聚合搜索、书架与更新管理、桌面阅读、离线下载、同步与隐私保护，一应俱全。
 
 [![Release](https://img.shields.io/badge/release-v1.0.4-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v1.0.4)
