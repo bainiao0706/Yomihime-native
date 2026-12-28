@@ -10,6 +10,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('About and Windows package use the same release version', () {
+    final version = File('pubspec.yaml')
+        .readAsLinesSync()
+        .singleWhere((line) => line.startsWith('version: '))
+        .substring('version: '.length)
+        .split('+')
+        .first;
+    expect(kYomihimeVersion, version);
+  });
+
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     LabsConfig.instance.resetForTesting(unlocked: false, loaded: true);
