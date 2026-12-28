@@ -21,6 +21,8 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -31,6 +33,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.protobuf.ProtoBuf
+import kotlinx.serialization.protobuf.ProtoNumber
 import okhttp3.Request
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
@@ -39,10 +43,12 @@ import xyz.nulldev.androidcompat.AndroidCompatInitializer
 import xyz.nulldev.androidcompat.androidCompatModule
 import xyz.nulldev.ts.config.configManagerModule
 import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
 import java.io.PrintStream
 import java.nio.file.Files
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.zip.GZIPOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -139,8 +145,8 @@ class GapFixesBackendTest {
                         "kitsu": {"media": 3003, "synced": 5, "status": "PAUSED", "startDate": "invalid-date", "finishDate": "", "score": 7.5, "title": "Kitsu Title"},
                         "shikimori": {"media": 4004, "synced": 4, "status": "DROPPED", "score": 6.0, "title": "Shiki Title"},
                         "bangumi": {"media": 5005, "synced": 6, "status": "PLANNING", "score": 8.0, "title": "BGM Title"},
-                        "mangaupdates": {"media": 9876543210123, "synced": 7, "status": "REPEATING", "score": 7.0, "title": "MU Title"},
-                        "mangabaka": {"media": 7007, "synced": 8, "status": "on_hold", "score": 9.5, "title": "MB Title", "private": true}
+                        "mangaupdates": {"media": 9876543210123, "synced": 7, "status": "on_hold", "score": 7.0, "title": "MU Title"},
+                        "mangabaka": {"media": 7007, "synced": 8, "status": "REPEATING", "score": 9.5, "title": "MB Title", "private": true}
                       }
                     }
                   ]
@@ -150,6 +156,7 @@ class GapFixesBackendTest {
 
             assertEquals(1, writeBackup(file, payload))
             val restored = readBackup(file)
+            assertEquals("standard", restored["format"]!!.jsonPrimitive.content)
             val book = restored["books"]!!.jsonArray.single().jsonObject
             assertEquals("Keep this note", book["note"]!!.jsonPrimitive.content)
 
@@ -184,9 +191,11 @@ class GapFixesBackendTest {
             assertEquals(0L, byService.getValue("kitsu")["startedReadingDate"]!!.jsonPrimitive.long)
             assertEquals(4, byService.getValue("shikimori")["status"]!!.jsonPrimitive.int)
             assertEquals(5, byService.getValue("bangumi")["status"]!!.jsonPrimitive.int)
-            assertEquals(6, byService.getValue("mangaupdates")["status"]!!.jsonPrimitive.int)
+            assertEquals(7, byService.getValue("mangaupdates")["syncId"]!!.jsonPrimitive.int)
+            assertEquals(3, byService.getValue("mangaupdates")["status"]!!.jsonPrimitive.int)
             assertEquals(9876543210123L, byService.getValue("mangaupdates")["mediaId"]!!.jsonPrimitive.long)
-            assertEquals(3, byService.getValue("mangabaka")["status"]!!.jsonPrimitive.int)
+            assertEquals(11, byService.getValue("mangabaka")["syncId"]!!.jsonPrimitive.int)
+            assertEquals(6, byService.getValue("mangabaka")["status"]!!.jsonPrimitive.int)
         } finally {
             file.delete()
         }
@@ -227,9 +236,376 @@ class GapFixesBackendTest {
                 listOf("mal", "anilist", "kitsu", "shikimori", "bangumi", "mangaupdates", "mangabaka"),
                 tracking.map { it["service"]!!.jsonPrimitive.content },
             )
+            assertEquals(listOf(1, 2, 3, 4, 5, 7, 11), tracking.map { it["syncId"]!!.jsonPrimitive.int })
             assertEquals(1700000000000L, tracking[0]["startedReadingDate"]!!.jsonPrimitive.long)
             assertEquals(1700050000000L, tracking[0]["finishedReadingDate"]!!.jsonPrimitive.long)
             assertEquals(5, tracking[1]["status"]!!.jsonPrimitive.int)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class RawTrack(
+        @ProtoNumber(1) val syncId: Int = 0,
+        @ProtoNumber(6) val lastChapterRead: Float = 0f,
+        @ProtoNumber(9) val status: Int = 0,
+        @ProtoNumber(100) val mediaId: Long = 0L,
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class LegacyEmbeddedBook(
+        @ProtoNumber(1) val source: Long = 0L,
+        @ProtoNumber(2) val url: String = "",
+        @ProtoNumber(3) val title: String = "",
+        @ProtoNumber(18) val tracking: List<RawTrack> = emptyList(),
+        @ProtoNumber(100) val favorite: Boolean = true,
+        @ProtoNumber(109) val legacyNote: String = "",
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class LegacyEmbeddedBackup(
+        @ProtoNumber(1) val books: List<LegacyEmbeddedBook> = emptyList(),
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class StandardSuwayomiBook(
+        @ProtoNumber(1) val source: Long = 0L,
+        @ProtoNumber(2) val url: String = "",
+        @ProtoNumber(3) val title: String = "",
+        @ProtoNumber(18) val tracking: List<RawTrack> = emptyList(),
+        @ProtoNumber(100) val favorite: Boolean = true,
+        @ProtoNumber(109) val version: Long = 0L,
+        @ProtoNumber(112) val memo: ByteArray = ByteArray(0),
+        @ProtoNumber(9000) val meta: Map<String, String> = emptyMap(),
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class StandardSuwayomiBackup(
+        @ProtoNumber(1) val books: List<StandardSuwayomiBook> = emptyList(),
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class AmbiguousBook(
+        @ProtoNumber(1) val source: Long = 0L,
+        @ProtoNumber(2) val url: String = "",
+        @ProtoNumber(3) val title: String = "",
+        @ProtoNumber(18) val tracking: List<RawTrack> = emptyList(),
+        @ProtoNumber(100) val favorite: Boolean = true,
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private data class AmbiguousBackup(
+        @ProtoNumber(1) val books: List<AmbiguousBook> = emptyList(),
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun a01LegacyString109NoteAndLegacySyncIdMapping() {
+        val file = Files.createTempFile("yomihime-a01-legacy109", ".tachibk").toFile()
+        try {
+            val backup = LegacyEmbeddedBackup(
+                books = listOf(
+                    LegacyEmbeddedBook(
+                        source = 100L,
+                        url = "/legacy-book",
+                        title = "Legacy Book",
+                        legacyNote = "旧版字符串109笔记",
+                        tracking = listOf(
+                            RawTrack(syncId = 5, mediaId = 501L, lastChapterRead = 3.5f, status = 1),
+                            RawTrack(syncId = 6, mediaId = 601L, lastChapterRead = 4.0f, status = 5),
+                            RawTrack(syncId = 7, mediaId = 701L, lastChapterRead = 8.25f, status = 6),
+                        ),
+                    ),
+                ),
+            )
+            val bytes = ProtoBuf.encodeToByteArray(LegacyEmbeddedBackup.serializer(), backup)
+            GZIPOutputStream(FileOutputStream(file)).use { it.write(bytes) }
+
+            val restored = readBackup(file)
+            assertEquals("legacy_embedded", restored["format"]!!.jsonPrimitive.content)
+            val book = restored["books"]!!.jsonArray.single().jsonObject
+            assertEquals("legacy_embedded", book["format"]!!.jsonPrimitive.content)
+            assertEquals("旧版字符串109笔记", book["note"]!!.jsonPrimitive.content)
+            assertEquals("", book["memo"]!!.jsonPrimitive.content)
+
+            val bySyncId = book["tracking"]!!.jsonArray
+                .map { it.jsonObject }
+                .associateBy { it["syncId"]!!.jsonPrimitive.int }
+
+            assertEquals("bangumi", bySyncId.getValue(5)["service"]!!.jsonPrimitive.content)
+            assertEquals(1, bySyncId.getValue(5)["status"]!!.jsonPrimitive.int)
+
+            assertEquals("mangaupdates", bySyncId.getValue(6)["service"]!!.jsonPrimitive.content)
+            assertEquals(5, bySyncId.getValue(6)["status"]!!.jsonPrimitive.int)
+
+            assertEquals("mangabaka", bySyncId.getValue(7)["service"]!!.jsonPrimitive.content)
+            assertEquals(6, bySyncId.getValue(7)["status"]!!.jsonPrimitive.int)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun a01StandardVarint109WithMetaNotesAndIndependentMemo() {
+        val file = Files.createTempFile("yomihime-a01-std109", ".tachibk").toFile()
+        try {
+            val backup = StandardSuwayomiBackup(
+                books = listOf(
+                    StandardSuwayomiBook(
+                        source = 200L,
+                        url = "/std-book-1",
+                        title = "Standard With Note And Memo",
+                        version = 4L,
+                        memo = """{"suwayomi_memo":true}""".toByteArray(Charsets.UTF_8),
+                        meta = mapOf("yomihime.v1.notes" to "Meta note stays separate"),
+                        tracking = listOf(
+                            RawTrack(syncId = 6, mediaId = 600L, status = 1),
+                            RawTrack(syncId = 7, mediaId = 700L, status = 0),
+                            RawTrack(syncId = 8, mediaId = 800L, status = 1),
+                            RawTrack(syncId = 9, mediaId = 900L, status = 1),
+                            RawTrack(syncId = 11, mediaId = 1100L, status = 6),
+                            RawTrack(syncId = 99, mediaId = 9900L, status = 1),
+                        ),
+                    ),
+                    StandardSuwayomiBook(
+                        source = 201L,
+                        url = "/std-book-2",
+                        title = "Standard Memo Only",
+                        version = 2L,
+                        memo = "raw-memo-only".toByteArray(Charsets.UTF_8),
+                    ),
+                ),
+            )
+            val bytes = ProtoBuf.encodeToByteArray(StandardSuwayomiBackup.serializer(), backup)
+            GZIPOutputStream(FileOutputStream(file)).use { it.write(bytes) }
+
+            val restored = readBackup(file)
+            assertEquals("standard", restored["format"]!!.jsonPrimitive.content)
+            val books = restored["books"]!!.jsonArray.map { it.jsonObject }
+            assertEquals(2, books.size)
+
+            val b1 = books[0]
+            assertEquals("standard", b1["format"]!!.jsonPrimitive.content)
+            assertEquals("Meta note stays separate", b1["note"]!!.jsonPrimitive.content)
+            assertEquals("""{"suwayomi_memo":true}""", b1["memo"]!!.jsonPrimitive.content)
+
+            val bySyncId = b1["tracking"]!!.jsonArray
+                .map { it.jsonObject }
+                .associateBy { it["syncId"]!!.jsonPrimitive.int }
+            assertEquals("komga", bySyncId.getValue(6)["service"]!!.jsonPrimitive.content)
+            assertEquals("mangaupdates", bySyncId.getValue(7)["service"]!!.jsonPrimitive.content)
+            assertEquals(1, bySyncId.getValue(7)["status"]!!.jsonPrimitive.int)
+            assertEquals("kavita", bySyncId.getValue(8)["service"]!!.jsonPrimitive.content)
+            assertEquals("suwayomi", bySyncId.getValue(9)["service"]!!.jsonPrimitive.content)
+            assertEquals("mangabaka", bySyncId.getValue(11)["service"]!!.jsonPrimitive.content)
+            assertEquals(6, bySyncId.getValue(11)["status"]!!.jsonPrimitive.int)
+            assertEquals("unsupported", bySyncId.getValue(99)["service"]!!.jsonPrimitive.content)
+
+            val b2 = books[1]
+            assertEquals("", b2["note"]!!.jsonPrimitive.content)
+            assertEquals("raw-memo-only", b2["memo"]!!.jsonPrimitive.content)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun a01AmbiguousBackupFlagsSyncId6And7() {
+        val file = Files.createTempFile("yomihime-a01-ambiguous", ".tachibk").toFile()
+        try {
+            val backup = AmbiguousBackup(
+                books = listOf(
+                    AmbiguousBook(
+                        source = 300L,
+                        url = "/ambiguous-book",
+                        title = "Ambiguous Book",
+                        tracking = listOf(
+                            RawTrack(syncId = 1, mediaId = 10L, status = 1),
+                            RawTrack(syncId = 6, mediaId = 60L, status = 2),
+                            RawTrack(syncId = 7, mediaId = 70L, status = 1),
+                        ),
+                    ),
+                ),
+            )
+            val bytes = ProtoBuf.encodeToByteArray(AmbiguousBackup.serializer(), backup)
+            GZIPOutputStream(FileOutputStream(file)).use { it.write(bytes) }
+
+            val restored = readBackup(file)
+            assertEquals("ambiguous", restored["format"]!!.jsonPrimitive.content)
+            val book = restored["books"]!!.jsonArray.single().jsonObject
+            assertEquals("ambiguous", book["format"]!!.jsonPrimitive.content)
+
+            val bySyncId = book["tracking"]!!.jsonArray
+                .map { it.jsonObject }
+                .associateBy { it["syncId"]!!.jsonPrimitive.int }
+
+            assertEquals("mal", bySyncId.getValue(1)["service"]!!.jsonPrimitive.content)
+            assertNull(bySyncId.getValue(1)["ambiguous"])
+
+            for (ambiguousId in listOf(6, 7)) {
+                val entry = bySyncId.getValue(ambiguousId)
+                assertEquals("ambiguous", entry["service"]!!.jsonPrimitive.content)
+                assertTrue(entry["ambiguous"]!!.jsonPrimitive.boolean)
+                val reason = entry["reason"]!!.jsonPrimitive.content
+                assertTrue(reason.contains("syncId=$ambiguousId"), "Unexpected reason: $reason")
+                assertEquals(0, entry["status"]!!.jsonPrimitive.int)
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun a01AllSevenPlatformsBidirectionalStatusAndUnknownRemainZero() {
+        // Explicit wire-code verification against backend/server Tracker classes
+        assertEquals(6, statusToWire("mal", 5))
+        assertEquals(7, statusToWire("mal", 6))
+        assertEquals(5, statusFromWire("mal", 6, legacy = false))
+        assertEquals(6, statusFromWire("mal", 7, legacy = false))
+        assertEquals(0, statusFromWire("mal", 5, legacy = false))
+
+        assertEquals(3, statusToWire("bangumi", 1))
+        assertEquals(2, statusToWire("bangumi", 2))
+        assertEquals(4, statusToWire("bangumi", 3))
+        assertEquals(5, statusToWire("bangumi", 4))
+        assertEquals(1, statusToWire("bangumi", 5))
+        assertEquals(1, statusFromWire("bangumi", 3, legacy = false))
+        assertEquals(5, statusFromWire("bangumi", 1, legacy = false))
+
+        assertEquals(0, statusToWire("mangaupdates", 1))
+        assertEquals(2, statusToWire("mangaupdates", 2))
+        assertEquals(4, statusToWire("mangaupdates", 3))
+        assertEquals(3, statusToWire("mangaupdates", 4))
+        assertEquals(1, statusToWire("mangaupdates", 5))
+        assertEquals(-1, statusToWire("mangaupdates", 0))
+        assertEquals(1, statusFromWire("mangaupdates", 0, legacy = false))
+        assertEquals(0, statusFromWire("mangaupdates", -1, legacy = false))
+
+        val supportedByPlatform = mapOf(
+            "mal" to listOf(1, 2, 3, 4, 5, 6),
+            "anilist" to listOf(1, 2, 3, 4, 5, 6),
+            "kitsu" to listOf(1, 2, 3, 4, 5),
+            "shikimori" to listOf(1, 2, 3, 4, 5, 6),
+            "bangumi" to listOf(1, 2, 3, 4, 5),
+            "mangaupdates" to listOf(1, 2, 3, 4, 5),
+            "mangabaka" to listOf(1, 2, 3, 4, 5, 6),
+        )
+
+        for ((service, statuses) in supportedByPlatform) {
+            for (canonical in statuses) {
+                val wire = statusToWire(service, canonical)
+                assertEquals(
+                    canonical,
+                    statusFromWire(service, wire, legacy = false),
+                    "Failed round-trip for $service canonical=$canonical wire=$wire",
+                )
+            }
+            assertEquals(0, statusFromWire(service, 99, legacy = false), "Unknown 99 for $service")
+            val unknownWire = statusToWire(service, 0)
+            assertEquals(0, statusFromWire(service, unknownWire, legacy = false), "Unknown 0 for $service")
+        }
+
+        // Full writeBackup -> readBackup round-trip with unknown statuses 0 and 99
+        val file = Files.createTempFile("yomihime-a01-unknown-status", ".tachibk").toFile()
+        try {
+            val payload = Json.parseToJsonElement(
+                """
+                {
+                  "books": [
+                    {
+                      "source": "500",
+                      "url": "/unknown-status",
+                      "title": "Unknown Status Book",
+                      "tracking": [
+                        {"service": "mal", "mediaId": 1, "status": 0},
+                        {"service": "anilist", "mediaId": 2, "status": 99},
+                        {"service": "bangumi", "mediaId": 3, "status": 0},
+                        {"service": "mangaupdates", "mediaId": 4, "status": 0},
+                        {"service": "mangaupdates", "mediaId": 5, "status": 99},
+                        {"service": "mangabaka", "mediaId": 6, "status": 0}
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ).jsonObject
+            assertEquals(1, writeBackup(file, payload))
+            val tracking = readBackup(file)["books"]!!.jsonArray.single().jsonObject["tracking"]!!.jsonArray
+                .map { it.jsonObject }
+            assertEquals(6, tracking.size)
+            for (entry in tracking) {
+                assertEquals(
+                    0,
+                    entry["status"]!!.jsonPrimitive.int,
+                    "Expected unknown status to stay 0 for ${entry["service"]}",
+                )
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun a01HasMetaFalseDecimalProgressAndMultilineChineseEmojiNotes() {
+        val file = Files.createTempFile("yomihime-a01-meta-decimal-notes", ".tachibk").toFile()
+        try {
+            val multilineNote = "第一行中文笔记 📚\n第二行：角色「爱丽丝」✨\n第三行 ❤️‍🔥"
+            val payload = Json.parseToJsonElement(
+                """
+                {
+                  "books": [
+                    {
+                      "source": "600",
+                      "url": "/rich-book",
+                      "title": "Rich Book",
+                      "note": ${Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(multilineNote))},
+                      "memo": "{\"independent\":true}",
+                      "tracking": [
+                        {"service": "mal", "mediaId": 1001, "lastChapterRead": 0.5, "status": 5, "hasMeta": true},
+                        {"service": "anilist", "mediaId": 2002, "syncedProgress": 7.75, "status": 0, "hasMeta": false},
+                        {"service": "bangumi", "mediaId": 5005, "synced": 12.5, "status": 1, "hasMeta": true}
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ).jsonObject
+
+            assertEquals(1, writeBackup(file, payload))
+            val restored = readBackup(file)
+            assertEquals("standard", restored["format"]!!.jsonPrimitive.content)
+            val book = restored["books"]!!.jsonArray.single().jsonObject
+            assertEquals(multilineNote, book["note"]!!.jsonPrimitive.content)
+            assertEquals("""{"independent":true}""", book["memo"]!!.jsonPrimitive.content)
+
+            val byService = book["tracking"]!!.jsonArray
+                .map { it.jsonObject }
+                .associateBy { it["service"]!!.jsonPrimitive.content }
+
+            val mal = byService.getValue("mal")
+            assertTrue(mal["hasMeta"]!!.jsonPrimitive.boolean)
+            assertEquals(0.5f, mal["lastChapterRead"]!!.jsonPrimitive.float)
+            assertEquals(5, mal["status"]!!.jsonPrimitive.int)
+
+            val anilist = byService.getValue("anilist")
+            assertFalse(anilist["hasMeta"]!!.jsonPrimitive.boolean)
+            assertEquals(7.75f, anilist["lastChapterRead"]!!.jsonPrimitive.float)
+            assertEquals(0, anilist["status"]!!.jsonPrimitive.int)
+
+            val bangumi = byService.getValue("bangumi")
+            assertTrue(bangumi["hasMeta"]!!.jsonPrimitive.boolean)
+            assertEquals(12.5f, bangumi["lastChapterRead"]!!.jsonPrimitive.float)
+            assertEquals(1, bangumi["status"]!!.jsonPrimitive.int)
         } finally {
             file.delete()
         }

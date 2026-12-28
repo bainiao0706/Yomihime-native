@@ -66,6 +66,7 @@ String _syncFieldLabel(String field) => switch (field) {
       'historyTombstones' => '历史清空记录 (historyTombstones)',
       'activeState' => '章节状态 (activeState)',
       'nonOnlineBooks' => '非在线作品 (nonOnlineBooks)',
+      'unsupportedTrackers' => '不支持或歧义追踪 (unsupportedTrackers)',
       _ => field,
     };
 
@@ -1287,6 +1288,9 @@ extension _Controls on _Shelf {
     final skippedFields = (preview['skippedFields'] as List? ?? const [])
         .map((e) => e.toString())
         .toList();
+    final skippedReasons = (preview['skippedReasons'] as List? ?? const [])
+        .map((e) => e.toString())
+        .toList();
     final scheme = Theme.of(context).colorScheme;
     var mergeExisting = false;
     var importNotes = true;
@@ -1378,6 +1382,30 @@ extension _Controls on _Shelf {
                       ],
                     ),
                   ],
+                  if (skippedReasons.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text('预计跳过说明（${skippedReasons.length}）',
+                        style: const TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 160),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final reason in skippedReasons)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text(
+                                  '• $reason',
+                                  style: Theme.of(ctx).textTheme.bodySmall,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                   if (conflicts.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     Text('冲突列表（共 ${conflicts.length} 项）',
@@ -1461,12 +1489,22 @@ extension _Controls on _Shelf {
                   Text('跳过 / 保留说明（${skippedReasons.length}）',
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
-                  for (final reason in skippedReasons)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: Text('• $reason',
-                          style: Theme.of(ctx).textTheme.bodySmall),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final reason in skippedReasons)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text('• $reason',
+                                  style: Theme.of(ctx).textTheme.bodySmall),
+                            ),
+                        ],
+                      ),
                     ),
+                  ),
                 ],
               ],
             ),
@@ -1753,31 +1791,39 @@ extension _Controls on _Shelf {
                               onPressed: () => s.work(() async {
                                 final preview =
                                     await lib.previewLegacyDavMigration();
-                                final opts =
-                                    await _showLegacyDavPreviewDialog(preview);
-                                if (opts == null) return null;
-                                final result = await lib.migrateLegacyDavSync(
-                                  confirmed: true,
-                                  mergeExisting: opts.mergeExisting,
-                                  importNotes: opts.importNotes,
-                                  importTracks: opts.importTracks,
-                                );
-                                await _showLegacyDavResultDialog(result);
-                                final added =
-                                    (result['added'] as num?)?.toInt() ?? 0;
-                                final merged =
-                                    (result['merged'] as num?)?.toInt() ?? 0;
-                                final skipped =
-                                    (result['skipped'] as num?)?.toInt() ?? 0;
-                                final notesRestored =
-                                    (result['notesRestored'] as num?)
-                                            ?.toInt() ??
-                                        0;
-                                final tracksRestored =
-                                    (result['tracksRestored'] as num?)
-                                            ?.toInt() ??
-                                        0;
-                                return '旧版迁移完成：新增 $added 本，合并 $merged 本，跳过 $skipped 项（恢复备注 $notesRestored 条，追踪 $tracksRestored 条）';
+                                final plan =
+                                    preview['plan'] as BackupImportPlan?;
+                                try {
+                                  final opts =
+                                      await _showLegacyDavPreviewDialog(
+                                          preview);
+                                  if (opts == null) return null;
+                                  final result = await lib.migrateLegacyDavSync(
+                                    confirmed: true,
+                                    plan: plan,
+                                    mergeExisting: opts.mergeExisting,
+                                    importNotes: opts.importNotes,
+                                    importTracks: opts.importTracks,
+                                  );
+                                  await _showLegacyDavResultDialog(result);
+                                  final added =
+                                      (result['added'] as num?)?.toInt() ?? 0;
+                                  final merged =
+                                      (result['merged'] as num?)?.toInt() ?? 0;
+                                  final skipped =
+                                      (result['skipped'] as num?)?.toInt() ?? 0;
+                                  final notesRestored =
+                                      (result['notesRestored'] as num?)
+                                              ?.toInt() ??
+                                          0;
+                                  final tracksRestored =
+                                      (result['tracksRestored'] as num?)
+                                              ?.toInt() ??
+                                          0;
+                                  return '旧版迁移完成：新增 $added 本，合并 $merged 本，跳过 $skipped 项（恢复备注 $notesRestored 条，追踪 $tracksRestored 条）';
+                                } finally {
+                                  await plan?.dispose();
+                                }
                               }),
                             ),
                           ),

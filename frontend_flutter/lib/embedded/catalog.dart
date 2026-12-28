@@ -2072,46 +2072,100 @@ extension Catalog on Library {
     return pool[Random().nextInt(pool.length)];
   }
 
-  void _writeServiceTrackInTx(int bookId, String service, JsonMap trackData) {
+  void _writeServiceTrackInTx(
+    int bookId,
+    String service,
+    JsonMap trackData, {
+    bool? writeMeta,
+  }) {
     final media = trackData['media'] as int;
-    final synced = ((trackData['synced'] as int?) ?? 0).clamp(0, 1 << 30);
+    final rawProgress = _asDouble(trackData['syncedProgress']);
+    final int synced;
+    final double? syncedProgress;
+    if (rawProgress != null && rawProgress.isFinite && rawProgress >= 0) {
+      synced = rawProgress.floor().clamp(0, 1 << 30);
+      syncedProgress = rawProgress;
+    } else {
+      synced = ((trackData['synced'] as num?)?.floor() ?? 0).clamp(0, 1 << 30);
+      syncedProgress = null;
+    }
+    final hasMeta = writeMeta ?? (trackData['hasMeta'] != false);
     final title = (trackData['title'] as String?) ?? '';
-    final status = (trackData['status'] as String?) ?? 'READING';
-    final score = (trackData['score'] as num?)?.toDouble() ?? 0.0;
-    final startDate = (trackData['startDate'] as String?) ?? '';
-    final finishDate = (trackData['finishDate'] as String?) ?? '';
-    final isPrivate = trackData['private'] == true;
+    final isFractional =
+        syncedProgress != null && syncedProgress != synced.toDouble();
+
     if (service == 'anilist') {
       db.execute(
         'INSERT OR REPLACE INTO tracks(book,media,synced) VALUES(?,?,?)',
         [bookId, media, synced],
       );
-      setOption(
-        'track.anilist.meta.$bookId',
-        jsonEncode({
-          'title': title,
-          'status': status,
-          'score': score,
-          'startDate': startDate,
-          'finishDate': finishDate,
-          'private': isPrivate,
-        }),
-      );
+      if (!hasMeta) {
+        if (title.isEmpty && !isFractional) {
+          db.execute(
+            'DELETE FROM options WHERE key=?',
+            ['track.anilist.meta.$bookId'],
+          );
+        } else {
+          setOption(
+            'track.anilist.meta.$bookId',
+            jsonEncode({
+              if (title.isNotEmpty) 'title': title,
+              if (isFractional) 'syncedProgress': syncedProgress,
+            }),
+          );
+        }
+        return;
+      }
+      final meta = <String, dynamic>{
+        'title': title,
+        if (isFractional) 'syncedProgress': syncedProgress,
+      };
+      if (trackData.containsKey('status')) {
+        final st = _normalizeOptionalStatus(trackData['status']);
+        if (st.isNotEmpty) meta['status'] = st;
+      }
+      if (trackData.containsKey('score')) {
+        meta['score'] = (trackData['score'] as num?)?.toDouble() ?? 0.0;
+      }
+      if (trackData.containsKey('startDate')) {
+        meta['startDate'] = _normalizeDate(trackData['startDate']);
+      }
+      if (trackData.containsKey('finishDate')) {
+        meta['finishDate'] = _normalizeDate(trackData['finishDate']);
+      }
+      if (trackData.containsKey('private')) {
+        meta['private'] = trackData['private'] == true;
+      }
+      setOption('track.anilist.meta.$bookId', jsonEncode(meta));
       return;
     }
-    setOption(
-      'track.$service.$bookId',
-      jsonEncode({
-        'media': media,
-        'synced': synced,
-        'title': title,
-        'status': status,
-        'score': score,
-        'startDate': startDate,
-        'finishDate': finishDate,
-        'private': isPrivate,
-      }),
-    );
+
+    final payload = <String, dynamic>{
+      'media': media,
+      'synced': synced,
+      if (syncedProgress != null && (service == 'mangabaka' || isFractional))
+        'syncedProgress': syncedProgress,
+      'title': title,
+    };
+    if (hasMeta) {
+      if (trackData.containsKey('status')) {
+        final st = _normalizeOptionalStatus(trackData['status']);
+        if (st.isNotEmpty) payload['status'] = st;
+      }
+      if (trackData.containsKey('score')) {
+        payload['score'] = (trackData['score'] as num?)?.toDouble() ?? 0.0;
+      }
+      if (trackData.containsKey('startDate')) {
+        payload['startDate'] = _normalizeDate(trackData['startDate']);
+      }
+      if (trackData.containsKey('finishDate')) {
+        payload['finishDate'] = _normalizeDate(trackData['finishDate']);
+      }
+      if (trackData.containsKey('private')) {
+        payload['private'] = trackData['private'] == true;
+      }
+    }
+    setOption('track.$service.$bookId', jsonEncode(payload));
   }
 
   void _deleteServiceTrackInTx(int bookId, String service) {
@@ -2161,11 +2215,32 @@ extension Catalog on Library {
     final newBookId = await add(newBookInfo, favorite: true);
     if (newBookId == oldBookId) return newBookId;
 
+    JsonMap? snapshotTrack(int bookId, String svc) {
+      final t = serviceTrack(bookId, svc);
+      if (t == null) return null;
+      final hasMeta = _hasStoredMeta(bookId, svc);
+      final progress = serviceTrackProgress(bookId, svc);
+      return {
+        'media': t['media'],
+        'synced': t['synced'],
+        'syncedProgress': progress,
+        'title': t['title'],
+        'hasMeta': hasMeta,
+        if (hasMeta) ...{
+          'status': t['status'],
+          'score': t['score'],
+          'startDate': t['startDate'],
+          'finishDate': t['finishDate'],
+          'private': t['private'],
+        },
+      };
+    }
+
     final oldTrackSnapshot = <String, JsonMap?>{
-      for (final svc in kTrackerServices) svc: serviceTrack(oldBookId, svc),
+      for (final svc in kTrackerServices) svc: snapshotTrack(oldBookId, svc),
     };
     final targetTrackSnapshot = <String, JsonMap?>{
-      for (final svc in kTrackerServices) svc: serviceTrack(newBookId, svc),
+      for (final svc in kTrackerServices) svc: snapshotTrack(newBookId, svc),
     };
 
     try {

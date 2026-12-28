@@ -513,4 +513,245 @@ class EdgeWebViewGapTest {
             SupportLibWebViewChromiumFactory.setUseWebView2(prev)
         }
     }
+
+    @Test
+    fun jsCallEchoesCorrelationAndRejectsStaleNavSubframeAndBadRequestUrl() {
+        val (ctx, e) = ensureReady()
+        val view = createWebView(ctx)
+        e.begin("400")
+        try {
+            val addFuture = postUi { view.addJavascriptInterface(SampleBridge(), "bridge") }
+            val injectMsg = harness.takeJson()
+            val viewId = injectMsg["id"]!!.jsonPrimitive.intOrNull!!
+            harness.sendJson(buildJsonObject { put("result", "") })
+            addFuture.get(5, TimeUnit.SECONDS)
+
+            val loadFuture = postUi { view.loadUrl("https://example.com/page") }
+            val loadMsg = harness.takeJson()
+            assertEquals("load", loadMsg["web"]?.jsonPrimitive?.content)
+            val activeNavId = loadMsg["navigationId"]?.jsonPrimitive?.intOrNull
+            assertNotNull(activeNavId)
+            assertTrue(activeNavId > 0)
+
+            // Valid main-frame call echoes full correlation metadata.
+            harness.sendJson(
+                buildJsonObject {
+                    put("jsCall", true)
+                    put("type", "jsCall")
+                    put("sessionId", 7)
+                    put("viewId", viewId)
+                    put("navigationId", activeNavId)
+                    put("requestId", 101)
+                    put("interface", "bridge")
+                    put("method", "add")
+                    put("args", buildJsonArray { add(JsonPrimitive(2)); add(JsonPrimitive(3)) })
+                    put("origin", "https://example.com")
+                    put("requestUrl", "https://example.com/page?x=1")
+                    put("isMainFrame", true)
+                },
+            )
+            val okReply = harness.takeJson()
+            assertEquals(5, okReply["jsResult"]?.jsonPrimitive?.intOrNull)
+            assertEquals(7, okReply["sessionId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(viewId, okReply["viewId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(activeNavId, okReply["navigationId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(101, okReply["requestId"]?.jsonPrimitive?.intOrNull)
+            assertEquals("jsCall", okReply["type"]?.jsonPrimitive?.content)
+
+            // Stale navigationId is rejected and still echoes correlation metadata.
+            harness.sendJson(
+                buildJsonObject {
+                    put("jsCall", true)
+                    put("sessionId", 7)
+                    put("viewId", viewId)
+                    put("navigationId", activeNavId - 1)
+                    put("requestId", 102)
+                    put("interface", "bridge")
+                    put("method", "add")
+                    put("args", buildJsonArray { add(JsonPrimitive(1)); add(JsonPrimitive(1)) })
+                    put("origin", "https://example.com")
+                    put("requestUrl", "https://example.com/page")
+                    put("isMainFrame", true)
+                },
+            )
+            val staleReply = harness.takeJson()
+            assertNotNull(staleReply["jsError"]?.jsonPrimitive?.content)
+            assertEquals(102, staleReply["requestId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(7, staleReply["sessionId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(viewId, staleReply["viewId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(activeNavId - 1, staleReply["navigationId"]?.jsonPrimitive?.intOrNull)
+            assertEquals("jsCall", staleReply["type"]?.jsonPrimitive?.content)
+
+            // Subframe (isMainFrame == false) is rejected.
+            harness.sendJson(
+                buildJsonObject {
+                    put("jsCall", true)
+                    put("sessionId", 7)
+                    put("viewId", viewId)
+                    put("navigationId", activeNavId)
+                    put("requestId", 103)
+                    put("interface", "bridge")
+                    put("method", "add")
+                    put("args", buildJsonArray { add(JsonPrimitive(1)); add(JsonPrimitive(1)) })
+                    put("origin", "https://example.com")
+                    put("requestUrl", "https://example.com/frame")
+                    put("isMainFrame", false)
+                },
+            )
+            val subframeReply = harness.takeJson()
+            assertNotNull(subframeReply["jsError"]?.jsonPrimitive?.content)
+            assertEquals(103, subframeReply["requestId"]?.jsonPrimitive?.intOrNull)
+
+            // Mismatched or empty requestUrl origin is rejected.
+            for ((reqId, badReqUrl) in listOf(104 to "https://evil.example/frame", 105 to "", 106 to "about:blank")) {
+                harness.sendJson(
+                    buildJsonObject {
+                        put("jsCall", true)
+                        put("sessionId", 7)
+                        put("viewId", viewId)
+                        put("navigationId", activeNavId)
+                        put("requestId", reqId)
+                        put("interface", "bridge")
+                        put("method", "add")
+                        put("args", buildJsonArray { add(JsonPrimitive(1)); add(JsonPrimitive(1)) })
+                        put("origin", "https://example.com")
+                        put("requestUrl", badReqUrl)
+                        put("isMainFrame", true)
+                    },
+                )
+                val badReqReply = harness.takeJson()
+                assertNotNull(badReqReply["jsError"]?.jsonPrimitive?.content, "Expected rejection for requestUrl=$badReqUrl")
+                assertEquals(reqId, badReqReply["requestId"]?.jsonPrimitive?.intOrNull)
+            }
+
+            harness.sendJson(buildJsonObject { put("result", "https://example.com/page") })
+            loadFuture.get(5, TimeUnit.SECONDS)
+        } finally {
+            e.answer(buildJsonObject { put("data", "ok") })
+        }
+    }
+
+    @Test
+    fun historyDoesNotDriftWhenNavigationAckThrowsError() {
+        val (ctx, e) = ensureReady()
+        val view = createWebView(ctx)
+        e.begin("500")
+        try {
+            val t1 = postUi { view.loadUrl("https://example.com/one") }
+            drainUntilWebAck("load", "https://example.com/one")
+            t1.get(5, TimeUnit.SECONDS)
+
+            val t2 = postUi { view.loadUrl("https://example.com/two") }
+            drainUntilWebAck("load", "https://example.com/two")
+            t2.get(5, TimeUnit.SECONDS)
+
+            assertTrue(onUi { view.canGoBack() })
+            assertFalse(onUi { view.canGoForward() })
+            assertEquals("https://example.com/two", onUi { view.url })
+
+            // Simulate goBack failure from Flutter host.
+            val failedBack = postUi { view.goBack() }
+            val backMsg = harness.takeJson()
+            assertEquals("goBack", backMsg["web"]?.jsonPrimitive?.content)
+            harness.sendJson(buildJsonObject { put("error", "navigation failed") })
+            failedBack.get(5, TimeUnit.SECONDS)
+
+            // History cursor and current URL must NOT have drifted.
+            assertTrue(onUi { view.canGoBack() })
+            assertFalse(onUi { view.canGoForward() })
+            assertEquals("https://example.com/two", onUi { view.url })
+
+            // Subsequent successful goBack still works cleanly.
+            val okBack = postUi { view.goBack() }
+            drainUntilWebAck("goBack", "https://example.com/one")
+            okBack.get(5, TimeUnit.SECONDS)
+            assertFalse(onUi { view.canGoBack() })
+            assertTrue(onUi { view.canGoForward() })
+            assertEquals("https://example.com/one", onUi { view.url })
+        } finally {
+            e.answer(buildJsonObject { put("data", "ok") })
+        }
+    }
+
+    @Test
+    fun mainDocumentInterceptIsDeduplicatedPerNavigationIdAndEchoesCorrelation() {
+        val (ctx, e) = ensureReady()
+        val view = createWebView(ctx)
+        var mainDocInterceptCalls = 0
+        val seenSubresources = mutableListOf<Pair<String, Boolean>>()
+        onUi {
+            view.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest,
+                ): WebResourceResponse? {
+                    val url = request.url.toString()
+                    if (url == "https://example.com/doc") {
+                        mainDocInterceptCalls++
+                    } else {
+                        seenSubresources.add(url to request.isForMainFrame)
+                    }
+                    return null
+                }
+            }
+        }
+        e.begin("600")
+        try {
+            val loadFuture = postUi { view.loadUrl("https://example.com/doc") }
+            val loadMsg = harness.takeJson()
+            assertEquals("load", loadMsg["web"]?.jsonPrimitive?.content)
+            val viewId = loadMsg["id"]!!.jsonPrimitive.intOrNull!!
+            val navId = loadMsg["navigationId"]!!.jsonPrimitive.intOrNull!!
+            assertEquals(1, mainDocInterceptCalls)
+
+            // Duplicate main-document intercept for the same navigationId must be deduplicated.
+            harness.sendJson(
+                buildJsonObject {
+                    put("intercept", true)
+                    put("type", "intercept")
+                    put("sessionId", 9)
+                    put("viewId", viewId)
+                    put("navigationId", navId)
+                    put("requestId", 201)
+                    put("url", "https://example.com/doc#section")
+                    put("method", "GET")
+                    put("isForMainFrame", true)
+                    put("mainFrameReliable", false)
+                },
+            )
+            val dedupReply = harness.takeJson()
+            assertTrue(dedupReply["interceptResult"] is JsonNull)
+            assertEquals(9, dedupReply["sessionId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(viewId, dedupReply["viewId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(navId, dedupReply["navigationId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(201, dedupReply["requestId"]?.jsonPrimitive?.intOrNull)
+            assertEquals("intercept", dedupReply["type"]?.jsonPrimitive?.content)
+            assertEquals(1, mainDocInterceptCalls)
+
+            // Subresource with mainFrameReliable=false should not be treated as main frame.
+            harness.sendJson(
+                buildJsonObject {
+                    put("intercept", true)
+                    put("type", "intercept")
+                    put("sessionId", 9)
+                    put("viewId", viewId)
+                    put("navigationId", navId)
+                    put("requestId", 202)
+                    put("url", "https://example.com/script.js")
+                    put("method", "GET")
+                    put("isForMainFrame", true)
+                    put("mainFrameReliable", false)
+                },
+            )
+            val subReply = harness.takeJson()
+            assertEquals(202, subReply["requestId"]?.jsonPrimitive?.intOrNull)
+            assertEquals("intercept", subReply["type"]?.jsonPrimitive?.content)
+            assertEquals(listOf("https://example.com/script.js" to false), seenSubresources)
+
+            harness.sendJson(buildJsonObject { put("result", "https://example.com/doc") })
+            loadFuture.get(5, TimeUnit.SECONDS)
+        } finally {
+            e.answer(buildJsonObject { put("data", "ok") })
+        }
+    }
 }

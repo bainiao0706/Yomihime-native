@@ -66,6 +66,20 @@ private const val HTTP_CACHE_SIZE_BYTES = 5L * 1024L * 1024L
 private val IMAGE_PATH_EXTENSIONS = arrayOf(
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".jxl",
 )
+private val NON_IMAGE_FETCH_DESTS = setOf(
+    "document", "iframe", "script", "style", "fetch", "empty", "xhr",
+)
+private val NON_IMAGE_ACCEPT_MIME_TYPES = arrayOf(
+    "text/html",
+    "application/xhtml",
+    "application/json",
+    "text/plain",
+    "text/javascript",
+    "application/javascript",
+    "application/xml",
+    "text/xml",
+    "text/css",
+)
 
 internal fun resolveConservativeIntervalMs(
     raw: String? = System.getProperty("yomihime.conservativeIntervalMs"),
@@ -77,12 +91,32 @@ internal fun resolveConservativeThrottleImages(
     raw: String? = System.getProperty("yomihime.conservativeThrottleImages"),
 ): Boolean = raw == "true"
 
+/**
+ * Classifies whether [request] represents a pure image fetch for conservative pacing.
+ *
+ * Priority order:
+ * 1. Explicit `Sec-Fetch-Dest` metadata (`image` -> true; document/script/fetch/etc. -> false).
+ * 2. Explicit URL `encodedPath` image extension.
+ * 3. `Accept` header(s): true only if at least one contains `image/` and none contain
+ *    document/data MIME types (so mixed browser navigation headers stay throttled).
+ * 4. Otherwise false (throttle conservatively).
+ */
 internal fun isImageRequest(request: Request): Boolean {
-    if (request.headers("Accept").any { it.contains("image/", ignoreCase = true) }) {
-        return true
-    }
+    val fetchDest = request.header("Sec-Fetch-Dest")?.trim()?.lowercase()
+    if (fetchDest == "image") return true
+    if (fetchDest != null && fetchDest in NON_IMAGE_FETCH_DESTS) return false
+
     val path = request.url.encodedPath.lowercase()
-    return IMAGE_PATH_EXTENSIONS.any { path.endsWith(it) }
+    if (IMAGE_PATH_EXTENSIONS.any { path.endsWith(it) }) return true
+
+    val acceptHeaders = request.headers("Accept")
+    if (acceptHeaders.isEmpty()) return false
+    val acceptsImage = acceptHeaders.any { it.contains("image/", ignoreCase = true) }
+    if (!acceptsImage) return false
+    val acceptsNonImage = acceptHeaders.any { header ->
+        NON_IMAGE_ACCEPT_MIME_TYPES.any { mime -> header.contains(mime, ignoreCase = true) }
+    }
+    return !acceptsNonImage
 }
 
 internal fun shouldThrottleRequest(
@@ -108,6 +142,13 @@ private fun resolveHttpCacheDir(): File {
     return Files.createTempDirectory("yomihime-http-cache-").toFile()
 }
 
+/**
+ * Shared OkHttp networking configuration for extensions and runtime HTTP calls.
+ *
+ * Conservative per-host request pacing applies specifically to this OkHttp client path
+ * ([client] / [cloudflareClient]). Requests routed outside these client instances are not
+ * paced by [awaitHostSlotForRequest].
+ */
 class NetworkHelper(app: Application) {
     init {
         if (CookieHandler.getDefault() !is CookieManager) {
@@ -127,6 +168,10 @@ class NetworkHelper(app: Application) {
     private val hostScheduleLock = Any()
     private val hostNextAllowedNanos = HashMap<String, Long>()
 
+    /**
+     * Enforces conservative per-host pacing for requests flowing through this [NetworkHelper]'s
+     * OkHttp client path ([client] / [cloudflareClient]).
+     */
     internal fun awaitHostSlotForRequest(
         request: Request,
         conservative: Boolean = System.getProperty("yomihime.conservative") == "true",

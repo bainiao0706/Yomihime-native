@@ -52,9 +52,13 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         @Volatile var pendingUrl: String = ""
         @Volatile var currentTitle: String = ""
         @Volatile var closed: Boolean = false
+        @Volatile var navigationId: Int = 0
         val lock = Any()
         val history = mutableListOf<String>()
         var historyIndex: Int = -1
+        var mainDocInterceptedNavId: Int = -1
+        var mainDocInterceptedUrl: String = ""
+        var mainDocDedupConsumed: Boolean = false
         val jsInterfaces = LinkedHashMap<String, JsInterfaceEntry>()
         val injectedInterfaces = HashSet<String>()
     }
@@ -75,44 +79,88 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         output.flush()
     }
 
+    private fun putCorrelation(
+        builder: JsonObjectBuilder,
+        msg: JsonObject,
+        fallbackViewId: Int,
+        type: String,
+    ) {
+        msg["sessionId"]?.let { builder.put("sessionId", it) }
+        msg["requestId"]?.let { builder.put("requestId", it) }
+        val viewId = msg["viewId"]?.jsonPrimitive?.intOrNull
+            ?: msg["id"]?.jsonPrimitive?.intOrNull
+            ?: fallbackViewId
+        builder.put("viewId", viewId)
+        msg["navigationId"]?.let { builder.put("navigationId", it) }
+        builder.put("type", type)
+    }
+
+    private fun jsErrorReply(msg: JsonObject, fallbackViewId: Int, error: String): JsonObject =
+        buildJsonObject {
+            putCorrelation(this, msg, fallbackViewId, "jsCall")
+            put("jsError", error)
+        }
+
+    /**
+     * Dispatches a bridged `@JavascriptInterface` call from WebView2.
+     *
+     * Note: Unlike Android's synchronous `@JavascriptInterface` invocation,
+     * WebView2's `window.flutter_inappwebview.callHandler(...)` bridge is
+     * asynchronous and returns a JS `Promise` that resolves with `jsResult`
+     * or rejects with `jsError`.
+     */
     private fun handleJsCall(
         id: Int,
-        iface: String,
-        methodName: String,
-        args: JsonArray,
-        callerOrigin: String,
+        msg: JsonObject,
     ): JsonObject {
+        val iface = msg["interface"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val methodName = msg["method"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val args = (msg["args"] as? JsonArray) ?: buildJsonArray {}
+        val callerOrigin = msg["origin"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val requestUrl = msg["requestUrl"]?.jsonPrimitive?.contentOrNull
+        val isMainFrame = msg["isMainFrame"]?.jsonPrimitive?.booleanOrNull
+        val msgNavigationId = msg["navigationId"]?.jsonPrimitive?.intOrNull
+
         if (!isValidInterfaceName(iface)) {
-            return buildJsonObject { put("jsError", "Invalid interface name") }
+            return jsErrorReply(msg, id, "Invalid interface name")
         }
         if (!SAFE_JS_IDENTIFIER.matches(methodName) || methodName in EXCLUDED_OBJECT_METHODS) {
-            return buildJsonObject { put("jsError", "Method not allowed: $methodName") }
+            return jsErrorReply(msg, id, "Method not allowed: $methodName")
+        }
+        if (isMainFrame == false) {
+            return jsErrorReply(msg, id, "JS bridge is restricted to main frame")
         }
         val registered = views[id]
-            ?: return buildJsonObject { put("jsError", "WebView not found") }
+            ?: return jsErrorReply(msg, id, "WebView not found")
         val state = registered.state
         if (state.closed) {
-            return buildJsonObject { put("jsError", "WebView is closed") }
+            return jsErrorReply(msg, id, "WebView is closed")
+        }
+        val activeNavId = state.navigationId
+        if (msgNavigationId != null && msgNavigationId != activeNavId) {
+            return jsErrorReply(msg, id, "Stale navigationId: $msgNavigationId (active=$activeNavId)")
         }
         val activeUrl = state.pendingUrl.ifEmpty { state.current }
         val activeOrigin = extractHttpOrigin(activeUrl)
         val normalizedCallerOrigin = extractHttpOrigin(callerOrigin)
         if (activeOrigin == null || normalizedCallerOrigin == null || activeOrigin != normalizedCallerOrigin) {
-            return buildJsonObject {
-                put("jsError", "Origin not allowed: $callerOrigin")
+            return jsErrorReply(msg, id, "Origin not allowed: $callerOrigin")
+        }
+        if (requestUrl != null) {
+            val normalizedRequestOrigin = extractHttpOrigin(requestUrl)
+            if (normalizedRequestOrigin == null || normalizedRequestOrigin != activeOrigin) {
+                return jsErrorReply(msg, id, "Request URL origin not allowed: $requestUrl")
             }
         }
         val entry = synchronized(state.lock) {
             if (state.closed) null else state.jsInterfaces[iface]
-        } ?: return buildJsonObject { put("jsError", "Interface not found: $iface") }
+        } ?: return jsErrorReply(msg, id, "Interface not found: $iface")
 
         val candidates = entry.methods.filter {
             it.name == methodName && it.parameterCount == args.size
         }
         if (candidates.isEmpty()) {
-            return buildJsonObject {
-                put("jsError", "Annotated method not found: $iface.$methodName(${args.size})")
-            }
+            return jsErrorReply(msg, id, "Annotated method not found: $iface.$methodName(${args.size})")
         }
         var selectedMethod: Method? = null
         var coercedArgs: Array<Any?>? = null
@@ -125,34 +173,65 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
             }
         }
         if (selectedMethod == null || coercedArgs == null) {
-            return buildJsonObject {
-                put("jsError", "Invalid argument types for $iface.$methodName")
-            }
+            return jsErrorReply(msg, id, "Invalid argument types for $iface.$methodName")
         }
         return try {
             if (!selectedMethod.canAccess(entry.instance)) {
                 selectedMethod.trySetAccessible()
             }
             val result = selectedMethod.invoke(entry.instance, *coercedArgs)
-            buildJsonObject { put("jsResult", toJsonElement(result)) }
+            buildJsonObject {
+                putCorrelation(this, msg, id, "jsCall")
+                put("jsResult", toJsonElement(result))
+            }
         } catch (e: InvocationTargetException) {
             val target = e.targetException ?: e
-            buildJsonObject { put("jsError", (target.message ?: target.javaClass.simpleName).take(500)) }
+            jsErrorReply(msg, id, (target.message ?: target.javaClass.simpleName).take(500))
         } catch (e: Throwable) {
             if (e is VirtualMachineError || e is ThreadDeath) throw e
-            buildJsonObject { put("jsError", (e.message ?: e.javaClass.simpleName).take(500)) }
+            jsErrorReply(msg, id, (e.message ?: e.javaClass.simpleName).take(500))
         }
     }
 
     private fun handleInterceptRequest(id: Int, msg: JsonObject): JsonObject {
-        val nullReply = buildJsonObject { put("interceptResult", JsonNull) }
+        val nullReply = buildJsonObject {
+            putCorrelation(this, msg, id, "intercept")
+            put("interceptResult", JsonNull)
+        }
         val registered = views[id] ?: return nullReply
         val state = registered.state
         if (state.closed) return nullReply
         val url = msg["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
             ?: return nullReply
         val method = msg["method"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } ?: "GET"
-        val isForMainFrame = msg["isForMainFrame"]?.jsonPrimitive?.booleanOrNull ?: true
+        val rawIsForMainFrame = msg["isForMainFrame"]?.jsonPrimitive?.booleanOrNull ?: true
+        val mainFrameReliable = msg["mainFrameReliable"]?.jsonPrimitive?.booleanOrNull ?: true
+        val msgNavId = msg["navigationId"]?.jsonPrimitive?.intOrNull ?: state.navigationId
+
+        // Deduplicate main-document interception when Edge.loadUrl already called
+        // shouldInterceptRequest for this navigation's main document.
+        val normalizedUrl = normalizeUrlForDedup(url)
+        val duplicateMainDoc = synchronized(state.lock) {
+            if (state.mainDocInterceptedNavId == msgNavId &&
+                !state.mainDocDedupConsumed &&
+                method.equals("GET", ignoreCase = true) &&
+                state.mainDocInterceptedUrl.isNotEmpty() &&
+                state.mainDocInterceptedUrl == normalizedUrl
+            ) {
+                state.mainDocDedupConsumed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (duplicateMainDoc) return nullReply
+
+        val activeUrl = state.pendingUrl.ifEmpty { state.current }
+        val isForMainFrame = if (!mainFrameReliable) {
+            activeUrl.isNotEmpty() && normalizeUrlForDedup(activeUrl) == normalizedUrl
+        } else {
+            rawIsForMainFrame
+        }
         val headers = buildMap<String, String> {
             (msg["headers"] as? JsonObject)?.forEach { (k, v) ->
                 val value = (v as? JsonPrimitive)?.contentOrNull
@@ -180,6 +259,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         }
         if (bytes.size > MAX_INTERCEPT_BYTES) return nullReply
         return buildJsonObject {
+            putCorrelation(this, msg, id, "intercept")
             putJsonObject("interceptResult") {
                 put("mimeType", response.mimeType?.takeIf { it.isNotEmpty() } ?: "application/octet-stream")
                 put("encoding", response.encoding.orEmpty())
@@ -201,10 +281,13 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         value: String,
         ua: String,
         headers: Map<*, *>? = null,
+        navigationId: Int? = null,
     ): WebAck {
         val source = requireNotNull(active) { "No active page request" }
+        val effectiveNavId = navigationId ?: views[id]?.state?.navigationId ?: 0
         output.println(buildJsonObject {
             put("web", action); put("source", source); put("id", id)
+            put("navigationId", effectiveNavId)
             put("value", value); put("ua", ua)
             putJsonObject("headers") { headers?.forEach { (k, v) -> put(k.toString(), v.toString()) } }
         })
@@ -213,17 +296,17 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
             val line = input.readLine() ?: error("Reader closed")
             val ack = Json.parseToJsonElement(line).jsonObject
             if (ack["jsCall"]?.jsonPrimitive?.booleanOrNull == true) {
-                val callId = ack["id"]?.jsonPrimitive?.intOrNull ?: id
-                val iface = ack["interface"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val methodName = ack["method"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val callArgs = (ack["args"] as? JsonArray) ?: buildJsonArray {}
-                val origin = ack["origin"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                output.println(handleJsCall(callId, iface, methodName, callArgs, origin))
+                val callId = ack["viewId"]?.jsonPrimitive?.intOrNull
+                    ?: ack["id"]?.jsonPrimitive?.intOrNull
+                    ?: id
+                output.println(handleJsCall(callId, ack))
                 output.flush()
                 continue
             }
             if (ack["intercept"]?.jsonPrimitive?.booleanOrNull == true) {
-                val callId = ack["id"]?.jsonPrimitive?.intOrNull ?: id
+                val callId = ack["viewId"]?.jsonPrimitive?.intOrNull
+                    ?: ack["id"]?.jsonPrimitive?.intOrNull
+                    ?: id
                 output.println(handleInterceptRequest(callId, ack))
                 output.flush()
                 continue
@@ -324,13 +407,29 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                 }
             }
 
+            fun nextNavigationId(mainDocInterceptUrl: String? = null): Int =
+                synchronized(state.lock) {
+                    val navId = state.navigationId + 1
+                    state.navigationId = navId
+                    if (mainDocInterceptUrl != null) {
+                        state.mainDocInterceptedNavId = navId
+                        state.mainDocInterceptedUrl = normalizeUrlForDedup(mainDocInterceptUrl)
+                        state.mainDocDedupConsumed = false
+                    } else {
+                        state.mainDocInterceptedNavId = -1
+                        state.mainDocInterceptedUrl = ""
+                        state.mainDocDedupConsumed = false
+                    }
+                    navId
+                }
+
             fun completeNavigation(
                 fallbackUrl: String,
                 method: String,
                 headers: Map<*, *>?,
                 ack: WebAck,
                 pushHistory: Boolean,
-                historySlot: Int? = null,
+                commitHistoryIndex: Int? = null,
             ) {
                 val resolved = ack.result.ifEmpty { fallbackUrl }
                 state.current = resolved
@@ -346,8 +445,9 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                                 state.history.add(resolved)
                                 state.historyIndex = state.history.lastIndex
                             }
-                        } else if (historySlot != null && historySlot in state.history.indices) {
-                            state.history[historySlot] = resolved
+                        } else if (commitHistoryIndex != null && commitHistoryIndex in state.history.indices) {
+                            state.historyIndex = commitHistoryIndex
+                            state.history[commitHistoryIndex] = resolved
                         }
                     }
                 }
@@ -384,6 +484,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                 encoding: String?,
                 baseUrl: String?,
                 historyUrl: String?,
+                existingNavigationId: Int? = null,
             ) {
                 if (state.closed) return
                 val targetUrl = historyUrl?.takeIf { it.isNotEmpty() }
@@ -395,11 +496,12 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                     put("encoding", encoding?.takeIf { it.isNotEmpty() } ?: "utf-8")
                     if (!baseUrl.isNullOrEmpty()) put("baseUrl", baseUrl)
                 }.toString()
+                val navId = existingNavigationId ?: nextNavigationId()
                 flushJsInterfaces()
                 state.pendingUrl = targetUrl
                 handler.post { if (!state.closed) state.client.onPageStarted(view, targetUrl, null) }
                 try {
-                    val ack = invokeAck(id, "loadData", payload, settings.userAgentString.orEmpty())
+                    val ack = invokeAck(id, "loadData", payload, settings.userAgentString.orEmpty(), navigationId = navId)
                     completeNavigation(targetUrl, "GET", null, ack, pushHistory = true)
                 } catch (e: Exception) {
                     state.pendingUrl = ""
@@ -416,11 +518,9 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                     prevIndex = state.historyIndex
                     val candidateIndex = prevIndex + direction
                     if (direction < 0 && prevIndex > 0) {
-                        state.historyIndex = candidateIndex
                         targetIndex = candidateIndex
                         target = state.history[candidateIndex]
                     } else if (direction > 0 && prevIndex >= 0 && prevIndex < state.history.lastIndex) {
-                        state.historyIndex = candidateIndex
                         targetIndex = candidateIndex
                         target = state.history[candidateIndex]
                     } else {
@@ -429,9 +529,10 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                     }
                 }
                 val action = if (direction < 0) "goBack" else "goForward"
+                val navId = nextNavigationId()
                 state.pendingUrl = target
                 try {
-                    val ack = invokeAck(id, action, "", settings.userAgentString.orEmpty())
+                    val ack = invokeAck(id, action, "", settings.userAgentString.orEmpty(), navigationId = navId)
                     val navigated = ack.result
                     if (navigated.isNotEmpty()) {
                         handler.post { if (!state.closed) state.client.onPageStarted(view, navigated, null) }
@@ -441,19 +542,21 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                             null,
                             ack,
                             pushHistory = false,
-                            historySlot = if (targetIndex != prevIndex) targetIndex else null,
+                            commitHistoryIndex = if (targetIndex != prevIndex) targetIndex else null,
                         )
                     } else {
                         state.pendingUrl = ""
-                        if (target.isNotEmpty()) {
+                        if (targetIndex != prevIndex && target.isNotEmpty()) {
+                            synchronized(state.lock) {
+                                if (targetIndex in state.history.indices) {
+                                    state.historyIndex = targetIndex
+                                }
+                            }
                             state.current = target
                         }
                     }
                 } catch (e: Exception) {
                     state.pendingUrl = ""
-                    synchronized(state.lock) {
-                        state.historyIndex = prevIndex
-                    }
                     handler.post { if (!state.closed) state.client.onReceivedError(view, -1, e.message, target) }
                 }
             }
@@ -523,6 +626,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                     "destroy" -> {
                         val toCleanup = synchronized(state.lock) {
                             state.closed = true
+                            state.navigationId += 1
                             val names = (state.jsInterfaces.keys + state.injectedInterfaces).toList()
                             state.jsInterfaces.clear()
                             state.injectedInterfaces.clear()
@@ -548,10 +652,11 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                     "reload" -> {
                         if (state.closed) return@newProxyInstance null
                         val url = state.current
+                        val navId = nextNavigationId()
                         state.pendingUrl = url
                         handler.post { if (!state.closed) state.client.onPageStarted(view, url, null) }
                         try {
-                            val ack = invokeAck(id, "reload", "", settings.userAgentString.orEmpty())
+                            val ack = invokeAck(id, "reload", "", settings.userAgentString.orEmpty(), navigationId = navId)
                             completeNavigation(url, "GET", null, ack, pushHistory = false)
                         } catch (e: Exception) {
                             state.pendingUrl = ""
@@ -566,6 +671,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                         val req = buildWebResourceRequest(url, "GET", headers, isForMainFrame = true)
                         val overridden = runCatching { state.client.shouldOverrideUrlLoading(view, req) }.getOrDefault(false)
                         if (!overridden) {
+                            val navId = nextNavigationId(mainDocInterceptUrl = url)
                             val intercepted = runCatching { state.client.shouldInterceptRequest(view, req) }.getOrNull()
                             if (intercepted != null) {
                                 val stream = intercepted.data
@@ -586,6 +692,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                                             encoding = enc,
                                             baseUrl = url,
                                             historyUrl = url,
+                                            existingNavigationId = navId,
                                         )
                                     }
                                 }
@@ -594,7 +701,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                                 state.pendingUrl = url
                                 handler.post { if (!state.closed) state.client.onPageStarted(view, url, null) }
                                 try {
-                                    val ack = invokeAck(id, "load", url, settings.userAgentString.orEmpty(), headers)
+                                    val ack = invokeAck(id, "load", url, settings.userAgentString.orEmpty(), headers, navigationId = navId)
                                     completeNavigation(url, "GET", headers, ack, pushHistory = true)
                                 } catch (e: Exception) {
                                     state.pendingUrl = ""
@@ -616,11 +723,12 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                             put("url", url)
                             put("data", Base64.getEncoder().encodeToString(postData))
                         }.toString()
+                        val navId = nextNavigationId()
                         flushJsInterfaces()
                         state.pendingUrl = url
                         handler.post { if (!state.closed) state.client.onPageStarted(view, url, null) }
                         try {
-                            val ack = invokeAck(id, "postUrl", payload, settings.userAgentString.orEmpty())
+                            val ack = invokeAck(id, "postUrl", payload, settings.userAgentString.orEmpty(), navigationId = navId)
                             completeNavigation(url, "POST", null, ack, pushHistory = true)
                         } catch (e: Exception) {
                             state.pendingUrl = ""
@@ -721,6 +829,13 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
             return JsInterfaceEntry(obj, allowed)
         }
 
+        /**
+         * Builds a JS proxy object for a registered `@JavascriptInterface`.
+         *
+         * Note: On WebView2, each bridged method calls
+         * `window.flutter_inappwebview.callHandler(...)` and returns a JS `Promise`,
+         * unlike Android's synchronous `@JavascriptInterface` call semantics.
+         */
         fun buildInterfaceBridgeScript(name: String, methodNames: List<String>): String {
             require(isValidInterfaceName(name)) { "Invalid JS interface name" }
             val encodedName = JsonPrimitive(name).toString()
@@ -752,6 +867,13 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         fun buildInterfaceCleanupScript(name: String): String {
             val encoded = JsonPrimitive(name).toString()
             return "(function(){var n=$encoded;var m=Symbol.for('__yomihimeBridge');try{if(window[n]&&window[n][m]===true){delete window[n];}}catch(_){}})();"
+        }
+
+        fun normalizeUrlForDedup(rawUrl: String?): String {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return ""
+            val hashIdx = trimmed.indexOf('#')
+            return if (hashIdx >= 0) trimmed.substring(0, hashIdx) else trimmed
         }
 
         fun extractHttpOrigin(rawUrl: String?): String? {

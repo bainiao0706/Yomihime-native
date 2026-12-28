@@ -120,7 +120,8 @@ void main() {
                 'private': false,
               },
               {
-                'syncId': 6,
+                'syncId': 7,
+                'service': 'mangaupdates',
                 'mediaId': 106,
                 'title': 'MangaUpdates Title',
                 'lastChapterRead': 8.5,
@@ -131,7 +132,8 @@ void main() {
                 'private': false,
               },
               {
-                'syncId': 7,
+                'syncId': 11,
+                'service': 'mangabaka',
                 'mediaId': 107,
                 'title': 'MangaBaka Title',
                 'lastChapterRead': -3.0,
@@ -170,7 +172,8 @@ void main() {
 
       final mal = lib.serviceTrack(bookId, 'mal')!;
       expect(mal['media'], 101);
-      expect(mal['synced'], 4);
+      expect(mal['synced'], 3);
+      expect(lib.serviceTrackProgress(bookId, 'mal'), closeTo(3.6, 1e-6));
       expect(mal['status'], 'reading');
       expect(mal['score'], 7.5);
       expect(mal['startDate'], '2024-05-10');
@@ -180,6 +183,7 @@ void main() {
       final ani = lib.serviceTrack(bookId, 'anilist')!;
       expect(ani['media'], 102);
       expect(ani['synced'], 12);
+      expect(lib.serviceTrackProgress(bookId, 'anilist'), closeTo(12.2, 1e-6));
       expect(ani['status'], 'completed');
       expect(ani['score'], 9.0);
       expect(ani['startDate'], '2024-05-10');
@@ -190,7 +194,8 @@ void main() {
       expect(lib.serviceTrack(bookId, 'shikimori')!['status'], 'dropped');
       expect(lib.serviceTrack(bookId, 'bangumi')!['status'], 'plan_to_read');
       expect(lib.serviceTrack(bookId, 'mangaupdates')!['status'], 'reading');
-      expect(lib.serviceTrack(bookId, 'mangaupdates')!['synced'], 9);
+      expect(lib.serviceTrack(bookId, 'mangaupdates')!['synced'], 8);
+      expect(lib.serviceTrackProgress(bookId, 'mangaupdates'), closeTo(8.5, 1e-6));
       expect(lib.serviceTrack(bookId, 'mangabaka')!['status'], 'completed');
       expect(lib.serviceTrack(bookId, 'mangabaka')!['synced'], 0);
       expect(lib.serviceTrack(bookId, 'mangabaka')!['private'], isTrue);

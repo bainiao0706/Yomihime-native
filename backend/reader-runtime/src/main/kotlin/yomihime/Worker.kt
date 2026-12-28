@@ -436,7 +436,7 @@ private const val META_ICON_MAX_BYTES = 256 * 1024
 private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
 private const val EXTENSION_FEATURE = "tachiyomi.extension"
 
-private class ProtoWireReader(
+internal class ProtoWireReader(
     private val data: ByteArray,
     private var pos: Int = 0,
     private val end: Int = data.size,
@@ -1013,38 +1013,84 @@ internal fun inspectMeta(file: File): JsonObject {
     }
 }
 
+internal data class SkippedSource(
+    val className: String,
+    val reason: String,
+)
+
+internal data class PartitionedSources(
+    val accepted: List<HttpSource>,
+    val skipped: List<SkippedSource>,
+)
+
+internal fun partitionSources(
+    all: List<*>,
+    allowEmpty: Boolean = false,
+): PartitionedSources {
+    val accepted = mutableListOf<HttpSource>()
+    val skipped = mutableListOf<SkippedSource>()
+    for (item in all) {
+        if (item is HttpSource) {
+            accepted.add(item)
+        } else {
+            val className = item?.javaClass?.name ?: "null"
+            val reason = if (item == null) {
+                "图源实例为空（null），无法加载"
+            } else {
+                "不是 HttpSource，当前内置版仅支持 HTTP 图源"
+            }
+            skipped.add(SkippedSource(className = className, reason = reason))
+        }
+    }
+    if (skipped.isNotEmpty()) {
+        System.err.println(
+            "Skipped ${skipped.size} unsupported non-HTTP source(s): ${skipped.joinToString(", ") { it.className }}",
+        )
+    }
+    if (accepted.isEmpty() && !allowEmpty) {
+        val reason = if (skipped.isNotEmpty()) skipped.joinToString(", ") { it.className } else "<none>"
+        error("Unsupported source $reason")
+    }
+    return PartitionedSources(accepted = accepted, skipped = skipped)
+}
+
 internal fun partitionHttpSources(
     all: List<*>,
     allowEmpty: Boolean = false,
-): List<HttpSource> {
-    val found = all.filterIsInstance<HttpSource>()
-    val skipped = all.filter { it !is HttpSource }.map { it?.javaClass?.name ?: "null" }
-    if (skipped.isNotEmpty()) {
-        System.err.println(
-            "Skipped ${skipped.size} unsupported non-HTTP source(s): ${skipped.joinToString(", ")}",
-        )
+): List<HttpSource> = partitionSources(all, allowEmpty).accepted
+
+private fun buildLoadReport(
+    accepted: JsonArray,
+    skipped: List<SkippedSource>,
+): JsonObject = buildJsonObject {
+    put("sources", accepted)
+    put("accepted", accepted)
+    putJsonArray("skipped") {
+        skipped.forEach { s ->
+            addJsonObject {
+                put("className", s.className)
+                put("reason", s.reason)
+            }
+        }
     }
-    if (found.isEmpty() && !allowEmpty) {
-        val reason = if (skipped.isNotEmpty()) skipped.joinToString(", ") else "<none>"
-        error("Unsupported source $reason")
-    }
-    return found
 }
 
 internal class Session(private val app: App) : AutoCloseable {
     private val loadersByJar = LinkedHashMap<String, Pair<URLClassLoader, Set<String>>>()
+    private val skippedByJar = LinkedHashMap<String, List<SkippedSource>>()
     private val sources = mutableMapOf<String, HttpSource>()
     override fun close() {
         sources.clear()
+        skippedByJar.clear()
         loadersByJar.values.toList().asReversed().forEach { (loader, _) ->
             runCatching { loader.close() }
         }
         loadersByJar.clear()
     }
-    private fun load(file: File, pkg: String?, code: String?): JsonArray {
+    internal fun loadWithReport(file: File, pkg: String? = null, code: String? = null): JsonObject {
         val key = file.absolutePath
         loadersByJar[key]?.let { (_, ids) ->
-            return buildJsonArray {
+            val accepted = buildJsonArray {
                 ids.forEach { id ->
                     val s = sources[id] ?: return@forEach
                     addJsonObject {
@@ -1052,36 +1098,40 @@ internal class Session(private val app: App) : AutoCloseable {
                     }
                 }
             }
+            return buildLoadReport(accepted, skippedByJar[key].orEmpty())
         }
         val name = entry(file, pkg, code)
         val loader = ChildFirstURLClassLoader(arrayOf(file.toURI().toURL()), javaClass.classLoader)
         try {
             val main = loader.loadClass(name).getDeclaredConstructor().newInstance()
             val all = if (main is SourceFactory) main.createSources() else listOf(main)
-            val found = partitionHttpSources(all, allowEmpty = name == "keiyoushi.runtime.host.RuntimeFactory")
+            val partitioned = partitionSources(all, allowEmpty = name == "keiyoushi.runtime.host.RuntimeFactory")
+            val found = partitioned.accepted
             val keyed = found.associateBy { it.id.toString() }
             require(keyed.size == found.size && keyed.keys.none { it in sources }) { "Duplicate source ID" }
-            val result = buildJsonArray {
+            val accepted = buildJsonArray {
                 keyed.forEach { (id, s) -> addJsonObject {
                     put("id", id); put("name", s.name); put("lang", s.lang)
                 } }
             }
             sources.putAll(keyed)
             loadersByJar[key] = loader to keyed.keys
-            return result
+            skippedByJar[key] = partitioned.skipped
+            return buildLoadReport(accepted, partitioned.skipped)
         } catch (e: Throwable) {
             runCatching { loader.close() }
             throw e
         }
     }
-    private fun reload(file: File): JsonArray {
+    internal fun reloadWithReport(file: File): JsonObject {
         val key = file.absolutePath
+        skippedByJar.remove(key)
         val existing = loadersByJar.remove(key)
         if (existing != null) {
             existing.second.forEach { sources.remove(it) }
             runCatching { existing.first.close() }
         }
-        return load(file, null, null)
+        return loadWithReport(file, null, null)
     }
 
     suspend fun handle(q: JsonObject): JsonElement {
@@ -1102,8 +1152,15 @@ internal class Session(private val app: App) : AutoCloseable {
             convert(File(field("apk")), File(field("jar")))
             return JsonPrimitive(true)
         }
-        if (action == "load") return load(File(field("jar")), q["pkg"]?.jsonPrimitive?.contentOrNull, q["code"]?.jsonPrimitive?.contentOrNull)
-        if (action == "reload") return reload(File(field("jar")))
+        val detailed = q["detailed"]?.jsonPrimitive?.booleanOrNull == true
+        if (action == "load") {
+            val report = loadWithReport(File(field("jar")), q["pkg"]?.jsonPrimitive?.contentOrNull, q["code"]?.jsonPrimitive?.contentOrNull)
+            return if (detailed) report else report.getValue("sources")
+        }
+        if (action == "reload") {
+            val report = reloadWithReport(File(field("jar")))
+            return if (detailed) report else report.getValue("sources")
+        }
         val source = sources.getValue(field("source"))
         return when (action) {
             "site" -> buildJsonObject {

@@ -311,4 +311,196 @@ void main() {
       lib.dispose();
     }
   });
+
+  testWidgets('A08: number preference edits via stepper/slider, saves, and reads back',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var savedValue = 15;
+    final recordedWrites = <dynamic>[];
+    final host = _GapFakeHost(root, onRequest: (source, cmd) async {
+      if (cmd['op'] != 'settings') return const [];
+      final edit = cmd['edit'];
+      if (edit is Map) {
+        recordedWrites.add(edit['value']);
+        savedValue = (edit['value'] as num).toInt();
+        return true;
+      }
+      return <JsonMap>[
+        {
+          'key': 'page_limit',
+          'name': '页数限制',
+          'title': '页数限制',
+          'class': 'androidx.preference.SeekBarPreference',
+          'type': 'number',
+          'min': 10,
+          'max': 30,
+          'step': 5,
+          'default': 15,
+          'value': savedValue,
+          'summary': '每次加载 %s 页',
+          'enabled': true,
+        },
+        {
+          'key': 'fixed_val',
+          'name': '固定范围',
+          'class': 'androidx.preference.SeekBarPreference',
+          'type': 'number',
+          'min': 5,
+          'max': 3,
+          'step': 0,
+          'value': 99,
+          'enabled': true,
+        },
+      ];
+    });
+    final lib = Library(root, host: host);
+    try {
+      _registerSource(lib, '9103', 'NumberGapSource');
+      await tester.pumpWidget(MaterialApp(home: Bookshelf(library: lib, tab: 3)));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('图源设置'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('页数限制'), findsOneWidget);
+      expect(find.text('15'), findsOneWidget);
+      expect(find.text('每次加载 15 页'), findsOneWidget);
+      expect(find.text('固定值：5'), findsOneWidget);
+      expect(find.byType(Slider), findsOneWidget);
+
+      // Stepper + increases 15 -> 20.
+      await tester.tap(find.byTooltip('增加').first);
+      await tester.pumpAndSettle();
+      expect(find.text('20'), findsOneWidget);
+      expect(find.text('每次加载 20 页'), findsOneWidget);
+      expect(find.text('保存此项'), findsOneWidget);
+
+      // Slider snaps unaligned 26 -> 25.
+      final slider = tester.widget<Slider>(find.byType(Slider));
+      slider.onChanged!(26.0);
+      await tester.pumpAndSettle();
+      expect(find.text('25'), findsOneWidget);
+      expect(find.text('每次加载 25 页'), findsOneWidget);
+
+      // Save and verify write.
+      await tester.tap(find.text('保存此项'));
+      await tester.pumpAndSettle();
+      expect(recordedWrites, [25]);
+      expect(savedValue, 25);
+      expect(find.text('保存此项'), findsNothing);
+
+      // Close and reopen panel to confirm persisted read-back.
+      await tester.tap(find.byIcon(Icons.close).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('图源设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('25'), findsOneWidget);
+      expect(find.text('每次加载 25 页'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      lib.dispose();
+    }
+  });
+
+  testWidgets('A08: button-like preferences without supported action render read-only',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final host = _GapFakeHost(root, onRequest: (source, cmd) async {
+      if (cmd['op'] != 'settings') return const [];
+      return <JsonMap>[
+        {
+          'key': 'btn_native',
+          'name': '原生按钮',
+          'type': 'readonly',
+          'readOnly': true,
+          'unsupported': true,
+          'clickable': false,
+          'preferenceClass': 'CustomButtonPreference',
+          'reason': '该按钮依赖原生界面事件，当前内置版暂不支持触发',
+          'enabled': true,
+        },
+        {
+          'key': 'btn_no_action',
+          'name': '无协议按钮',
+          'type': 'button',
+          'enabled': true,
+        },
+      ];
+    });
+    final lib = Library(root, host: host);
+    try {
+      _registerSource(lib, '9104', 'ButtonGapSource');
+      await tester.pumpWidget(MaterialApp(home: Bookshelf(library: lib, tab: 3)));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('图源设置'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('原生按钮'), findsOneWidget);
+      expect(find.text('该按钮依赖原生界面事件，当前内置版暂不支持触发'), findsOneWidget);
+      expect(find.text('无协议按钮'), findsOneWidget);
+      expect(find.text('暂不支持此按钮操作'), findsOneWidget);
+      expect(find.text('只读 / 暂不支持'), findsNWidgets(2));
+      expect(find.text('保存此项'), findsNothing);
+
+      final ignoreAncestor = find.ancestor(
+        of: find.text('原生按钮'),
+        matching: find.byType(IgnorePointer),
+      );
+      expect(ignoreAncestor, findsWidgets);
+      expect(tester.widget<IgnorePointer>(ignoreAncestor.first).ignoring, isTrue);
+
+      await tester.tap(find.text('原生按钮'), warnIfMissed: false);
+      await tester.tap(find.text('无协议按钮'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      lib.dispose();
+    }
+  });
+
+  test('A09: skipped-source notice helpers format structured entries cleanly', () {
+    expect(formatSkippedSourcesNotice(null), isNull);
+    expect(formatSkippedSourcesNotice(const {'sources': []}), isNull);
+    expect(formatSkippedSourcesNotice(const {'skipped': []}), isNull);
+    expect(
+      formatInstallResultNotice('已安装 Demo', const {'skipped': []}),
+      '已安装 Demo',
+    );
+
+    final report = <String, dynamic>{
+      'sources': [
+        {'id': '1', 'name': 'Demo', 'lang': 'zh'},
+      ],
+      'skipped': [
+        {
+          'className': 'com.example.LocalOnlySource',
+          'reason': '不是 HttpSource，当前内置版仅支持 HTTP 图源',
+        },
+        {
+          'className': 'null',
+          'reason': '图源实例为空（null），无法加载',
+        },
+      ],
+    };
+    final notice = formatSkippedSourcesNotice(report);
+    expect(
+      notice,
+      '已跳过 2 个不支持的图源：com.example.LocalOnlySource（不是 HttpSource，当前内置版仅支持 HTTP 图源）；null（图源实例为空（null），无法加载）',
+    );
+    expect(
+      formatInstallResultNotice('已安装 Demo', report),
+      '已安装 Demo\n$notice',
+    );
+  });
 }

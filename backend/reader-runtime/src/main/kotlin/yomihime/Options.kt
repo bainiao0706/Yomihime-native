@@ -9,6 +9,9 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.serialization.json.*
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import kotlin.math.roundToInt
+
+private const val UNSUPPORTED_BUTTON_REASON = "该按钮依赖原生界面事件，当前内置版暂不支持触发"
 
 private fun isSeekBarPreference(pref: Preference): Boolean {
     var cls: Class<*>? = pref.javaClass
@@ -17,6 +20,27 @@ private fun isSeekBarPreference(pref: Preference): Boolean {
         cls = cls.superclass
     }
     return false
+}
+
+private fun isButtonLikePreference(pref: Preference): Boolean {
+    if (pref.onClickListener != null) return true
+    var cls: Class<*>? = pref.javaClass
+    while (cls != null && cls != Any::class.java) {
+        if (cls.simpleName.contains("Button", ignoreCase = true)) return true
+        cls = cls.superclass
+    }
+    return false
+}
+
+internal fun clampAndSnapNumber(raw: Int, min: Int, max: Int, step: Int): Int {
+    val safeMax = if (max < min) min else max
+    val safeStep = if (step <= 0) 1 else step
+    val clamped = raw.coerceIn(min, safeMax)
+    if (safeStep <= 1 || safeMax == min) return clamped
+    val offset = (clamped - min).toLong()
+    val stepL = safeStep.toLong()
+    val snappedOffset = ((offset + stepL / 2L) / stepL) * stepL
+    return (min.toLong() + snappedOffset).coerceIn(min.toLong(), safeMax.toLong()).toInt()
 }
 
 private fun reflectInt(target: Any, methodName: String): Int? = runCatching {
@@ -104,9 +128,15 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
             is ListPreference -> raw.jsonPrimitive.content.also { v -> require(p.entryValues.orEmpty().any { it.toString() == v }) }
             is EditTextPreference -> raw.jsonPrimitive.content
             else -> if (isSeekBarPreference(p)) {
-                val min = reflectInt(p, "getMin") ?: 0
-                val max = reflectInt(p, "getMax") ?: 100
-                raw.jsonPrimitive.int.also { require(it in min..max) }
+                val rawMin = reflectInt(p, "getMin") ?: 0
+                val rawMax = reflectInt(p, "getMax") ?: 100
+                val max = if (rawMax < rawMin) rawMin else rawMax
+                val rawStep = reflectInt(p, "getSeekBarIncrement") ?: 1
+                val step = if (rawStep <= 0) 1 else rawStep
+                val rawInt = raw.jsonPrimitive.intOrNull
+                    ?: raw.jsonPrimitive.doubleOrNull?.roundToInt()
+                    ?: error("Invalid number preference value")
+                clampAndSnapNumber(rawInt, rawMin, max, step)
             } else {
                 error("Unsupported preference")
             }
@@ -131,7 +161,9 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
     return buildJsonArray {
         screen.preferences.forEach { pref ->
             addJsonObject {
-                put("name", (pref.title ?: pref.key ?: "").toString())
+                val displayTitle = (pref.title ?: pref.key ?: "").toString()
+                put("name", displayTitle)
+                put("title", displayTitle)
                 put("class", pref.javaClass.name)
                 put("key", pref.key.orEmpty())
                 put("enabled", pref.isEnabled && !pref.key.isNullOrEmpty())
@@ -157,22 +189,47 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                     }
                     else -> {
                         if (isSeekBarPreference(pref)) {
-                            val min = reflectInt(pref, "getMin") ?: 0
-                            val max = reflectInt(pref, "getMax") ?: 100
-                            val step = reflectInt(pref, "getSeekBarIncrement") ?: 1
-                            val current = reflectInt(pref, "getValue") ?: (value as? Number)?.toInt() ?: min
+                            val rawMin = reflectInt(pref, "getMin") ?: 0
+                            val rawMax = reflectInt(pref, "getMax") ?: 100
+                            val max = if (rawMax < rawMin) rawMin else rawMax
+                            val rawStep = reflectInt(pref, "getSeekBarIncrement") ?: 1
+                            val step = if (rawStep <= 0) 1 else rawStep
+                            val rawDefault = (pref.defaultValue as? Number)?.toInt() ?: rawMin
+                            val defaultVal = clampAndSnapNumber(rawDefault, rawMin, max, step)
+                            val persisted = runCatching {
+                                val prefs = pref.sharedPreferences
+                                val k = pref.key
+                                if (prefs != null && !k.isNullOrEmpty() && prefs.contains(k)) {
+                                    prefs.getInt(k, defaultVal)
+                                } else {
+                                    null
+                                }
+                            }.getOrNull() ?: (value as? Number)?.toInt()
+                            val reflectedVal = reflectInt(pref, "getValue")
+                            val current = clampAndSnapNumber(persisted ?: reflectedVal ?: defaultVal, rawMin, max, step)
                             put("type", "number")
-                            put("min", min)
+                            put("min", rawMin)
                             put("max", max)
                             put("step", step)
+                            put("default", defaultVal)
                             put("value", current)
                         } else if (pref.javaClass.name == "androidx.preference.PreferenceCategory") {
                             put("type", "heading")
-                        } else {
+                        } else if (isButtonLikePreference(pref)) {
+                            val prefClass = pref.javaClass.simpleName.ifEmpty { pref.javaClass.name }
                             put("type", "readonly")
                             put("readOnly", true)
                             put("unsupported", true)
-                            put("preferenceClass", pref.javaClass.simpleName.ifEmpty { pref.javaClass.name })
+                            put("clickable", false)
+                            put("preferenceClass", prefClass)
+                            put("reason", UNSUPPORTED_BUTTON_REASON)
+                        } else {
+                            val prefClass = pref.javaClass.simpleName.ifEmpty { pref.javaClass.name }
+                            put("type", "readonly")
+                            put("readOnly", true)
+                            put("unsupported", true)
+                            put("preferenceClass", prefClass)
+                            put("reason", "当前内置版暂不支持编辑此设置项类型（$prefClass）")
                         }
                     }
                 }

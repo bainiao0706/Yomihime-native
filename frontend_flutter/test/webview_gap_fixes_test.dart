@@ -160,6 +160,250 @@ void main() {
       await expectLater(future, throwsA(isA<StateError>()));
       await ipc.close();
     });
+
+    test('correlates out-of-order numbered replies and discards stale requestId', () async {
+      final inbound = StreamController<String>();
+      final sent = <JsonMap>[];
+      final ipc = WorkerIpcChannel(
+        lines: inbound.stream,
+        writeMessage: (msg) async {
+          sent.add(msg);
+          if (sent.length == 2) {
+            final firstReqId = sent[0]['requestId'];
+            final secondReqId = sent[1]['requestId'];
+            final sessionId = sent[0]['sessionId'];
+            scheduleMicrotask(() {
+              // Stale / unknown requestId must be dropped without touching waiters or outer queue.
+              inbound.add(jsonEncode({
+                'jsResult': 'stale',
+                'requestId': 9999,
+                'sessionId': sessionId,
+                'type': 'jsCall',
+              }));
+              // Out-of-order: reply 2 arrives before reply 1.
+              inbound.add(jsonEncode({
+                'jsResult': 'second',
+                'requestId': secondReqId,
+                'sessionId': sessionId,
+                'viewId': 1,
+                'navigationId': 3,
+                'type': 'jsCall',
+              }));
+              inbound.add(jsonEncode({
+                'jsResult': 'first',
+                'requestId': firstReqId,
+                'sessionId': sessionId,
+                'viewId': 1,
+                'navigationId': 3,
+                'type': 'jsCall',
+              }));
+            });
+          }
+        },
+      );
+
+      ipc.beginWebAction();
+      final results = await Future.wait([
+        ipc.sendSubRequest(
+          {'jsCall': true, 'id': 1, 'navigationId': 3},
+          timeout: const Duration(seconds: 2),
+        ),
+        ipc.sendSubRequest(
+          {'jsCall': true, 'id': 1, 'navigationId': 3},
+          timeout: const Duration(seconds: 2),
+        ),
+      ]);
+      expect(results[0]['jsResult'], 'first');
+      expect(results[1]['jsResult'], 'second');
+
+      await ipc.endWebAction();
+      inbound.add(jsonEncode({'data': 'outer-ok'}));
+      final outer = await ipc.readNext(timeout: const Duration(seconds: 1));
+      expect(outer['data'], 'outer-ok');
+
+      await ipc.close();
+      await inbound.close();
+    });
+
+    test('discards late unnumbered reply after timeout so next waiter gets fresh reply', () async {
+      final input = StreamController<String>();
+      var sent = 0;
+      final channel = WorkerIpcChannel(
+        lines: input.stream,
+        writeMessage: (message) async {
+          if (++sent == 2) {
+            input.add('{"jsResult":"old"}');
+            input.add('{"jsResult":"new"}');
+          }
+        },
+      );
+      channel.beginWebAction();
+      await expectLater(
+        channel.sendSubRequest(
+          {'jsCall': true},
+          timeout: const Duration(milliseconds: 10),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      final r = await channel.sendSubRequest(
+        {'jsCall': true},
+        timeout: const Duration(seconds: 1),
+      );
+      expect(r['jsResult'], 'new');
+
+      await channel.close();
+      await input.close();
+    });
+
+    test('endWebAction fails hanging sub-requests after drainTimeout and close cleans up', () async {
+      final input = StreamController<String>();
+      final channel = WorkerIpcChannel(
+        lines: input.stream,
+        writeMessage: (_) async {},
+      );
+      channel.beginWebAction();
+      final pending = channel.sendSubRequest(
+        {'jsCall': true},
+        timeout: const Duration(seconds: 5),
+      );
+      await channel.endWebAction(drainTimeout: const Duration(milliseconds: 20));
+      await expectLater(pending, throwsA(isA<StateError>()));
+      await channel.close();
+      await input.close();
+    });
+  });
+
+  group('SourceBrowser A07 controller reuse & intercept metadata', () {
+    test('canReuseControllerForLoad reuses compatible controller and recreates when required', () {
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isTrue,
+      );
+
+      // No existing controller -> must create.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: false,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isFalse,
+      );
+
+      // Synthetic document mode -> must recreate.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: true,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isFalse,
+      );
+
+      // Exiting synthetic document mode -> must recreate.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: true,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isFalse,
+      );
+
+      // Switching intercept from false -> true -> must recreate.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: false,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isFalse,
+      );
+
+      // Proxy changed -> must recreate.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: '127.0.0.1:7890',
+          desiredProxy: '127.0.0.1:7891',
+          controllerMobile: false,
+          desiredMobile: false,
+        ),
+        isFalse,
+      );
+
+      // Viewport profile changed (desktop <-> mobile) -> must recreate.
+      expect(
+        SourceBrowser.canReuseControllerForLoad(
+          hasController: true,
+          hasSyntheticDocument: false,
+          controllerSyntheticDocumentMode: false,
+          controllerUsesIntercept: true,
+          needsIntercept: true,
+          controllerProxy: null,
+          desiredProxy: null,
+          controllerMobile: false,
+          desiredMobile: true,
+        ),
+        isFalse,
+      );
+    });
+
+    test('intercept metadata explicitly reports mainFrameReliable: false and strips fragments', () {
+      expect(SourceBrowser.interceptMainFrameReliable, isFalse);
+      final meta = SourceBrowser.buildInterceptMetadata(
+        url: 'https://example.com/app.js',
+        method: 'GET',
+        headers: const {'Accept': '*/*'},
+        isForMainFrame: true,
+        navigationId: 4,
+      );
+      expect(meta['mainFrameReliable'], isFalse);
+      expect(meta['navigationId'], 4);
+      expect(meta['isForMainFrame'], isTrue);
+      expect(
+        SourceBrowser.normalizeUrlForDedup('https://example.com/page#top'),
+        'https://example.com/page',
+      );
+    });
   });
 
   group('ExtensionHost A04 conservative settings wiring', () {

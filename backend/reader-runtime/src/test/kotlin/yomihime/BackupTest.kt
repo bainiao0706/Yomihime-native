@@ -94,7 +94,7 @@ class BackupTest {
                 listOf("mal", "anilist", "kitsu", "shikimori", "bangumi", "mangaupdates", "mangabaka"),
                 tracking.map { it["service"]!!.jsonPrimitive.content },
             )
-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7), tracking.map { it["syncId"]!!.jsonPrimitive.int })
+            assertEquals(listOf(1, 2, 3, 4, 5, 7, 11), tracking.map { it["syncId"]!!.jsonPrimitive.int })
 
             val mal = tracking[0]
             assertEquals(101L, mal["libraryId"]!!.jsonPrimitive.long)

@@ -1,5 +1,59 @@
 part of 'bookshelf.dart';
 
+/// Formats any skipped non-HTTP source entries from an install/import/reload
+/// result map into a human-readable notice, or `null` when none exist.
+String? formatSkippedSourcesNotice(Object? result) {
+  if (result is! Map) return null;
+  final rawSkipped = result['skipped'];
+  if (rawSkipped is! List || rawSkipped.isEmpty) return null;
+  final entries = <String>[];
+  for (final item in rawSkipped) {
+    if (item is Map) {
+      final className =
+          (item['className'] ?? item['class'] ?? '').toString().trim();
+      final reason = (item['reason'] ?? '').toString().trim();
+      final label = className.isEmpty ? '未知图源类' : className;
+      entries.add(reason.isEmpty ? label : '$label（$reason）');
+    } else if (item != null) {
+      final text = item.toString().trim();
+      if (text.isNotEmpty) entries.add(text);
+    }
+  }
+  if (entries.isEmpty) return null;
+  return '已跳过 ${entries.length} 个不支持的图源：${entries.join('；')}';
+}
+
+/// Combines a base install/import/reload status message with any skipped
+/// non-HTTP source details carried in [result].
+String formatInstallResultNotice(String baseMessage, Object? result) {
+  final skippedNotice = formatSkippedSourcesNotice(result);
+  if (skippedNotice == null) return baseMessage;
+  return '$baseMessage\n$skippedNotice';
+}
+
+int _parseSafePrefInt(dynamic raw, int fallback) {
+  if (raw is int) return raw;
+  if (raw is num && raw.isFinite) return raw.round();
+  if (raw is String) {
+    final trimmed = raw.trim();
+    final asInt = int.tryParse(trimmed);
+    if (asInt != null) return asInt;
+    final asDouble = double.tryParse(trimmed);
+    if (asDouble != null && asDouble.isFinite) return asDouble.round();
+  }
+  return fallback;
+}
+
+int _clampAndSnapPrefInt(int raw, int min, int max, int step) {
+  final safeMax = max < min ? min : max;
+  final safeStep = step <= 0 ? 1 : step;
+  final clamped = raw < min ? min : (raw > safeMax ? safeMax : raw);
+  if (safeStep <= 1 || safeMax == min) return clamped;
+  final offset = clamped - min;
+  final snapped = min + (((offset + (safeStep ~/ 2)) ~/ safeStep) * safeStep);
+  return snapped < min ? min : (snapped > safeMax ? safeMax : snapped);
+}
+
 extension _SourceControls on _Shelf {
   static List<String> _entryLanguages(JsonMap entry) {
     final raw = (entry['lang'] ?? '').toString();
@@ -29,7 +83,23 @@ extension _SourceControls on _Shelf {
     return '';
   }
 
+  static const _supportedButtonActions = <String>{};
+
+  static bool _isButtonPreference(JsonMap item) {
+    final type = (item['type'] ?? '').toString().toLowerCase();
+    return type == 'button' || item['clickable'] == false;
+  }
+
+  static bool _hasSupportedButtonAction(JsonMap item) {
+    if (item['clickable'] != true) return false;
+    final action = (item['action'] ?? '').toString().trim();
+    return action.isNotEmpty && _supportedButtonActions.contains(action);
+  }
+
   static bool _isReadOnlyPreference(JsonMap item) {
+    if (_isButtonPreference(item)) {
+      return !_hasSupportedButtonAction(item);
+    }
     if (item['unsupported'] == true ||
         item['readOnly'] == true ||
         item['readonly'] == true) {
@@ -565,7 +635,7 @@ extension _SourceControls on _Shelf {
   Widget optionControl(
       JsonMap item, dynamic value, void Function(dynamic) change,
       {bool hideEcho = false}) {
-    final String name = (item['name'] ?? '').toString();
+    final String name = (item['name'] ?? item['title'] ?? '').toString();
     final labels = (item['labels'] as List? ?? []).map((e) => '$e').toList();
     final values =
         item['values'] as List? ?? List.generate(labels.length, (i) => i);
@@ -584,14 +654,22 @@ extension _SourceControls on _Shelf {
 
     if (_isReadOnlyPreference(item)) {
       final valueText = value?.toString().trim() ?? '';
-      final isUnsupported = item['unsupported'] == true;
+      final isButton = _isButtonPreference(item);
+      final isUnsupported = item['unsupported'] == true || isButton;
       final prefClass =
           (item['preferenceClass'] ?? item['class'] ?? '').toString().trim();
+      final reason = (item['reason'] ?? '').toString().trim();
       final details = <String>[
-        if (isUnsupported)
+        if (isButton)
+          reason.isNotEmpty ? reason : '暂不支持此按钮操作'
+        else if (isUnsupported) ...[
           prefClass.isNotEmpty
               ? '暂不支持此设置项类型（$prefClass）'
               : '暂不支持此设置项类型',
+          if (reason.isNotEmpty &&
+              (prefClass.isEmpty || !reason.contains(prefClass)))
+            reason,
+        ],
         if (summary != null) summary,
         if (valueText.isNotEmpty && valueText != summary) valueText,
       ];
@@ -673,6 +751,146 @@ extension _SourceControls on _Shelf {
                 ),
           value: value == true,
           onChanged: change,
+        );
+      case 'number':
+        final min = _parseSafePrefInt(item['min'], 0);
+        final rawMax = _parseSafePrefInt(item['max'], 100);
+        final max = rawMax < min ? min : rawMax;
+        final rawStep = _parseSafePrefInt(item['step'], 1);
+        final step = rawStep <= 0 ? 1 : rawStep;
+        final defaultVal = _clampAndSnapPrefInt(
+            _parseSafePrefInt(item['default'], min), min, max, step);
+        final current = _clampAndSnapPrefInt(
+            _parseSafePrefInt(value, defaultVal), min, max, step);
+        final range = max - min;
+        final canSlide = range > 0;
+        final exactDivisions =
+            canSlide && range % step == 0 ? range ~/ step : null;
+        final int? divisions = exactDivisions != null && exactDivisions <= 500
+            ? exactDivisions
+            : (canSlide && step == 1 && range <= 500 ? range : null);
+        final cs = Theme.of(context).colorScheme;
+        final nextDown = _clampAndSnapPrefInt(current - step, min, max, step);
+        final nextUp = _clampAndSnapPrefInt(current + step, min, max, step);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    name,
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    '$current',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                          color: cs.onPrimaryContainer,
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+            if (summary != null) _preferenceSummaryText(summary),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '减少',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: canSlide && current > min
+                      ? () => change(nextDown == current ? min : nextDown)
+                      : null,
+                ),
+                Expanded(
+                  child: canSlide
+                      ? Slider(
+                          key: ValueKey(('num-slider', item['key'])),
+                          min: min.toDouble(),
+                          max: max.toDouble(),
+                          divisions: divisions,
+                          value: current.toDouble(),
+                          label: '$current',
+                          onChanged: (v) {
+                            final snapped =
+                                _clampAndSnapPrefInt(v.round(), min, max, step);
+                            change(snapped);
+                          },
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(
+                            '固定值：$min',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(color: cs.onSurfaceVariant),
+                          ),
+                        ),
+                ),
+                IconButton(
+                  tooltip: '增加',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: canSlide && current < max
+                      ? () => change(nextUp == current ? max : nextUp)
+                      : null,
+                ),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  '$min',
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                if (step > 1)
+                  Text(
+                    '步长 $step',
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                Text(
+                  '$max',
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ],
+        );
+      case 'button':
+        final action = (item['action'] ?? '').toString().trim();
+        return ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(name),
+          subtitle: summary == null ? null : Text(summary),
+          trailing: OutlinedButton(
+            onPressed: _hasSupportedButtonAction(item)
+                ? () => change(action)
+                : null,
+            child: const Text('执行'),
+          ),
         );
       case 'choice':
         final n = values.indexOf(value);

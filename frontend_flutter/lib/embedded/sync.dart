@@ -408,6 +408,14 @@ String _normalizeStatus(dynamic raw) {
   return 'reading';
 }
 
+String _normalizeOptionalStatus(dynamic raw) {
+  if (raw is String) {
+    final s = raw.trim().toLowerCase();
+    if (_trackerStatuses.contains(s)) return s;
+  }
+  return '';
+}
+
 String _normalizeDate(dynamic raw) {
   if (raw is String) {
     final s = raw.trim();
@@ -666,10 +674,38 @@ extension LocalSync on Library {
     for (final svc in kTrackerServices) {
       final binding = serviceTrack(bookId, svc);
       if (binding == null) continue;
-      result[svc] = {
-        ...binding,
-        'hasMeta': _hasStoredMeta(bookId, svc),
+      final hasMeta = _hasStoredMeta(bookId, svc);
+      final progress = serviceTrackProgress(bookId, svc);
+      final synced = progress.floor().clamp(0, 1 << 30);
+      final entry = <String, dynamic>{
+        'media': binding['media'],
+        'synced': synced,
+        'syncedProgress': progress,
+        'title': binding['title'] ?? '',
+        'hasMeta': hasMeta,
       };
+      if (hasMeta) {
+        final rawMeta = svc == 'anilist'
+            ? _readJsonOption('track.anilist.meta.$bookId')
+            : _readJsonOption('track.$svc.$bookId');
+        if (rawMeta.containsKey('status')) {
+          final st = _normalizeOptionalStatus(rawMeta['status']);
+          if (st.isNotEmpty) entry['status'] = st;
+        }
+        if (rawMeta.containsKey('score')) {
+          entry['score'] = _asScore(rawMeta['score']);
+        }
+        if (rawMeta.containsKey('startDate')) {
+          entry['startDate'] = _normalizeDate(rawMeta['startDate']);
+        }
+        if (rawMeta.containsKey('finishDate')) {
+          entry['finishDate'] = _normalizeDate(rawMeta['finishDate']);
+        }
+        if (rawMeta.containsKey('private')) {
+          entry['private'] = rawMeta['private'] == true;
+        }
+      }
+      result[svc] = entry;
     }
     return result;
   }
@@ -922,15 +958,21 @@ extension LocalSync on Library {
           if (val is! Map) continue;
           final remoteMedia = _asPositiveInt(val['media']);
           if (remoteMedia == null) continue;
+          final rawProgress = _asDouble(val['syncedProgress']);
           final parsedSynced = _asInt(val['synced']) ?? 0;
-          final remoteSynced = parsedSynced < 0 ? 0 : parsedSynced;
+          final remoteProgress = (rawProgress != null && rawProgress >= 0)
+              ? rawProgress
+              : (parsedSynced < 0 ? 0.0 : parsedSynced.toDouble());
+          final remoteSynced = remoteProgress.floor().clamp(0, 1 << 30);
           final remoteTitle = val['title'] is String ? val['title'] as String : '';
-          final remoteHasMeta = val['hasMeta'] == true ||
-              val.containsKey('status') ||
-              val.containsKey('score') ||
-              val.containsKey('startDate') ||
-              val.containsKey('finishDate') ||
-              val.containsKey('private');
+          final remoteHasMeta = val.containsKey('hasMeta')
+              ? val['hasMeta'] == true
+              : (val.containsKey('status') ||
+                  val.containsKey('score') ||
+                  val.containsKey('startDate') ||
+                  val.containsKey('finishDate') ||
+                  val.containsKey('private'));
+          final remoteIsFractional = remoteProgress != remoteSynced.toDouble();
           final localTrack = serviceTrack(id, svc);
           if (localTrack == null) {
             if (svc == 'anilist') {
@@ -938,15 +980,21 @@ extension LocalSync on Library {
                 'INSERT OR REPLACE INTO tracks(book,media,synced) VALUES(?,?,?)',
                 [id, remoteMedia, remoteSynced],
               );
-              if (remoteHasMeta || remoteTitle.isNotEmpty) {
+              if (remoteHasMeta || remoteTitle.isNotEmpty || remoteIsFractional) {
                 final meta = <String, dynamic>{
                   if (remoteTitle.isNotEmpty) 'title': remoteTitle,
+                  if (remoteIsFractional) 'syncedProgress': remoteProgress,
                   if (remoteHasMeta) ...{
-                    'status': _normalizeStatus(val['status']),
-                    'score': _asScore(val['score']),
-                    'startDate': _normalizeDate(val['startDate']),
-                    'finishDate': _normalizeDate(val['finishDate']),
-                    'private': val['private'] == true,
+                    if (val.containsKey('status') &&
+                        _normalizeOptionalStatus(val['status']).isNotEmpty)
+                      'status': _normalizeOptionalStatus(val['status']),
+                    if (val.containsKey('score')) 'score': _asScore(val['score']),
+                    if (val.containsKey('startDate'))
+                      'startDate': _normalizeDate(val['startDate']),
+                    if (val.containsKey('finishDate'))
+                      'finishDate': _normalizeDate(val['finishDate']),
+                    if (val.containsKey('private'))
+                      'private': val['private'] == true,
                   },
                 };
                 setOption('track.anilist.meta.$id', jsonEncode(meta));
@@ -955,13 +1003,20 @@ extension LocalSync on Library {
               final payload = <String, dynamic>{
                 'media': remoteMedia,
                 'synced': remoteSynced,
+                if (svc == 'mangabaka' || remoteIsFractional)
+                  'syncedProgress': remoteProgress,
                 'title': remoteTitle,
                 if (remoteHasMeta) ...{
-                  'status': _normalizeStatus(val['status']),
-                  'score': _asScore(val['score']),
-                  'startDate': _normalizeDate(val['startDate']),
-                  'finishDate': _normalizeDate(val['finishDate']),
-                  'private': val['private'] == true,
+                  if (val.containsKey('status') &&
+                      _normalizeOptionalStatus(val['status']).isNotEmpty)
+                    'status': _normalizeOptionalStatus(val['status']),
+                  if (val.containsKey('score')) 'score': _asScore(val['score']),
+                  if (val.containsKey('startDate'))
+                    'startDate': _normalizeDate(val['startDate']),
+                  if (val.containsKey('finishDate'))
+                    'finishDate': _normalizeDate(val['finishDate']),
+                  if (val.containsKey('private'))
+                    'private': val['private'] == true,
                 },
               };
               setOption('track.$svc.$id', jsonEncode(payload));
@@ -969,8 +1024,15 @@ extension LocalSync on Library {
             restoredFields.add('tracks');
           } else if (localTrack['media'] == remoteMedia) {
             final localSynced = localTrack['synced'] as int;
-            final mergedSynced =
-                remoteSynced > localSynced ? remoteSynced : localSynced;
+            final localProgress = serviceTrackProgress(id, svc);
+            final mergedProgress =
+                remoteProgress > localProgress ? remoteProgress : localProgress;
+            final mergedSynced = max(
+              localSynced,
+              mergedProgress.floor().clamp(0, 1 << 30),
+            );
+            final mergedIsFractional =
+                mergedProgress != mergedSynced.toDouble();
             final localTitle = localTrack['title'] as String;
             final mergedTitle =
                 (localTitle.isEmpty && remoteTitle.isNotEmpty)
@@ -979,6 +1041,7 @@ extension LocalSync on Library {
             final localHasMeta = _hasStoredMeta(id, svc);
             final fillMeta = !localHasMeta && remoteHasMeta;
             final trackChanged = mergedSynced != localSynced ||
+                mergedProgress != localProgress ||
                 mergedTitle != localTitle ||
                 fillMeta;
             if (trackChanged) {
@@ -992,36 +1055,70 @@ extension LocalSync on Library {
                     'track.anilist.meta.$id',
                     jsonEncode({
                       'title': mergedTitle,
-                      'status': _normalizeStatus(val['status']),
-                      'score': _asScore(val['score']),
-                      'startDate': _normalizeDate(val['startDate']),
-                      'finishDate': _normalizeDate(val['finishDate']),
-                      'private': val['private'] == true,
+                      if (mergedIsFractional) 'syncedProgress': mergedProgress,
+                      if (val.containsKey('status') &&
+                          _normalizeOptionalStatus(val['status']).isNotEmpty)
+                        'status': _normalizeOptionalStatus(val['status']),
+                      if (val.containsKey('score'))
+                        'score': _asScore(val['score']),
+                      if (val.containsKey('startDate'))
+                        'startDate': _normalizeDate(val['startDate']),
+                      if (val.containsKey('finishDate'))
+                        'finishDate': _normalizeDate(val['finishDate']),
+                      if (val.containsKey('private'))
+                        'private': val['private'] == true,
                     }),
                   );
-                } else if (mergedTitle != localTitle) {
+                } else if (mergedTitle != localTitle || mergedIsFractional) {
                   final meta = _readJsonOption('track.anilist.meta.$id');
-                  meta['title'] = mergedTitle;
+                  if (mergedTitle.isNotEmpty) meta['title'] = mergedTitle;
+                  if (mergedIsFractional) {
+                    meta['syncedProgress'] = mergedProgress;
+                  }
                   setOption('track.anilist.meta.$id', jsonEncode(meta));
                 }
               } else {
+                final prevRaw = _readJsonOption('track.$svc.$id');
                 final payload = <String, dynamic>{
                   'media': remoteMedia,
                   'synced': mergedSynced,
+                  if (svc == 'mangabaka' || mergedIsFractional)
+                    'syncedProgress': mergedProgress,
                   'title': mergedTitle,
                 };
                 if (fillMeta) {
-                  payload['status'] = _normalizeStatus(val['status']);
-                  payload['score'] = _asScore(val['score']);
-                  payload['startDate'] = _normalizeDate(val['startDate']);
-                  payload['finishDate'] = _normalizeDate(val['finishDate']);
-                  payload['private'] = val['private'] == true;
+                  if (val.containsKey('status') &&
+                      _normalizeOptionalStatus(val['status']).isNotEmpty) {
+                    payload['status'] = _normalizeOptionalStatus(val['status']);
+                  }
+                  if (val.containsKey('score')) {
+                    payload['score'] = _asScore(val['score']);
+                  }
+                  if (val.containsKey('startDate')) {
+                    payload['startDate'] = _normalizeDate(val['startDate']);
+                  }
+                  if (val.containsKey('finishDate')) {
+                    payload['finishDate'] = _normalizeDate(val['finishDate']);
+                  }
+                  if (val.containsKey('private')) {
+                    payload['private'] = val['private'] == true;
+                  }
                 } else if (localHasMeta) {
-                  payload['status'] = localTrack['status'];
-                  payload['score'] = localTrack['score'];
-                  payload['startDate'] = localTrack['startDate'];
-                  payload['finishDate'] = localTrack['finishDate'];
-                  payload['private'] = localTrack['private'];
+                  if (prevRaw.containsKey('status')) {
+                    payload['status'] = prevRaw['status'];
+                  }
+                  if (prevRaw.containsKey('score')) {
+                    payload['score'] = prevRaw['score'];
+                  }
+                  if (prevRaw.containsKey('startDate')) {
+                    payload['startDate'] = prevRaw['startDate'];
+                  }
+                  if (prevRaw.containsKey('finishDate')) {
+                    payload['finishDate'] = prevRaw['finishDate'];
+                  }
+                  if (prevRaw.containsKey('private')) {
+                    payload['private'] = prevRaw['private'];
+                  }
                 }
                 setOption('track.$svc.$id', jsonEncode(payload));
               }
@@ -1520,7 +1617,7 @@ extension LocalSync on Library {
     };
   }
 
-  Future<({Reply reply, JsonMap data})> _downloadAndReadLegacyDav() async {
+  Future<Reply> _downloadLegacyDavBytes() async {
     final target = _legacyDavTarget();
     final Reply remote;
     try {
@@ -1544,44 +1641,60 @@ extension LocalSync on Library {
     if (remote.status != 200) {
       throw StateError('读取旧版 WebDAV 同步文件失败 HTTP ${remote.status}');
     }
+    return remote;
+  }
+
+  Future<({Reply reply, JsonMap data, File snapshotFile, String sha256})>
+      _downloadAndReadLegacyDavSnapshot() async {
+    final remote = await _downloadLegacyDavBytes();
+    await _backupTmpDir.create(recursive: true);
     final stamp = DateTime.now().microsecondsSinceEpoch;
+    final nonce = Random().nextInt(1 << 20);
     final tmp = File(
-      p.join(Directory.systemTemp.path, 'yomihime_legacy_dav_$stamp.tachibk'),
+      p.join(_backupTmpDir.path, 'legacy_dav_plan_${stamp}_$nonce.tachibk'),
     );
     try {
       await tmp.writeAsBytes(remote.bytes, flush: true);
+      final hash = sha256.convert(remote.bytes).toString();
       final data = await host.readBackup(tmp.path);
       final total = data['total'];
       final rawBooks = data['books'];
       if (total is! int || total < 0 || rawBooks is! List) {
         throw const FormatException('备份数据格式无效');
       }
-      return (reply: remote, data: data);
-    } finally {
+      return (reply: remote, data: data, snapshotFile: tmp, sha256: hash);
+    } catch (_) {
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {}
+      rethrow;
     }
   }
 
   Future<JsonMap> previewLegacyDavMigration() async {
-    final fetched = await _downloadAndReadLegacyDav();
-    final preview = _previewBackupData(fetched.data);
-    final total = preview['total'] as int;
-    final rawBooks = fetched.data['books'] as List;
-    final skippedFields = <String>[
-      if (total > rawBooks.length) 'nonOnlineBooks',
-    ];
+    final fetched = await _downloadAndReadLegacyDavSnapshot();
+    final preview = _previewBackupData(fetched.data, sha256Hex: fetched.sha256);
+    final etag = fetched.reply.etag?.trim();
+    final plan = BackupImportPlan(
+      originalPath: 'webdav:yomihime_sync.tachibk',
+      snapshotFile: fetched.snapshotFile,
+      sha256: fetched.sha256,
+      etag: etag,
+      preview: preview,
+      isLegacyDav: true,
+    );
     return {
       ...preview,
-      'skippedFields': skippedFields,
-      'etag': fetched.reply.etag?.trim(),
+      'etag': etag,
+      'sha256': fetched.sha256,
       'backupFile': 'yomihime_sync.tachibk',
+      'plan': plan,
     };
   }
 
   Future<JsonMap> migrateLegacyDavSync({
     required bool confirmed,
+    BackupImportPlan? plan,
     bool mergeExisting = false,
     bool importNotes = true,
     bool importTracks = true,
@@ -1590,20 +1703,69 @@ extension LocalSync on Library {
         if (!confirmed) {
           throw StateError('请先确认迁移');
         }
-        final backupFile = await backup(prune: true);
-        final fetched = await _downloadAndReadLegacyDav();
-        final result = _transaction(() => _applyBackupDataInTx(
-              fetched.data,
-              mergeExisting: mergeExisting,
-              importNotes: importNotes,
-              importTracks: importTracks,
-            ));
-        return {
-          'backupPath': backupFile.path,
-          ...result,
-          'etag': fetched.reply.etag?.trim(),
-          'backupFile': 'yomihime_sync.tachibk',
-        };
+        if (plan != null) {
+          if (!await plan.snapshotFile.exists()) {
+            throw StateError('预览快照已失效，请重新预览后再迁移');
+          }
+          final snapHash = await _sha256File(plan.snapshotFile);
+          if (snapHash != plan.sha256) {
+            throw StateError('预览快照校验失败（SHA-256 不匹配），请重新预览后再迁移');
+          }
+          final remote = await _downloadLegacyDavBytes();
+          final remoteEtag = remote.etag?.trim();
+          if (plan.etag != null &&
+              plan.etag!.isNotEmpty &&
+              remoteEtag != null &&
+              remoteEtag.isNotEmpty &&
+              remoteEtag != plan.etag) {
+            throw StateError(
+                '远端 yomihime_sync.tachibk 在预览后已发生变化（ETag 不匹配），请重新预览后再迁移');
+          }
+          final remoteHash = sha256.convert(remote.bytes).toString();
+          if (remoteHash != plan.sha256) {
+            throw StateError(
+                '远端 yomihime_sync.tachibk 在预览后已发生变化（SHA-256 不匹配），请重新预览后再迁移');
+          }
+          final result = await commitBackupImportPlan(
+            plan,
+            mergeExisting: mergeExisting,
+            importNotes: importNotes,
+            importTracks: importTracks,
+            verifyOriginalUnchanged: false,
+          );
+          return {
+            ...result,
+            'etag': remoteEtag ?? plan.etag,
+            'sha256': plan.sha256,
+            'backupFile': 'yomihime_sync.tachibk',
+          };
+        }
+        final fetched = await _downloadAndReadLegacyDavSnapshot();
+        final tempPlan = BackupImportPlan(
+          originalPath: 'webdav:yomihime_sync.tachibk',
+          snapshotFile: fetched.snapshotFile,
+          sha256: fetched.sha256,
+          etag: fetched.reply.etag?.trim(),
+          preview: _previewBackupData(fetched.data, sha256Hex: fetched.sha256),
+          isLegacyDav: true,
+        );
+        try {
+          final result = await commitBackupImportPlan(
+            tempPlan,
+            mergeExisting: mergeExisting,
+            importNotes: importNotes,
+            importTracks: importTracks,
+            verifyOriginalUnchanged: false,
+          );
+          return {
+            ...result,
+            'etag': fetched.reply.etag?.trim(),
+            'sha256': fetched.sha256,
+            'backupFile': 'yomihime_sync.tachibk',
+          };
+        } finally {
+          await tempPlan.dispose();
+        }
       });
 
   Future<JsonMap> _ani(String query, JsonMap variables) async {
@@ -1708,27 +1870,42 @@ extension LocalSync on Library {
                 r'mutation ($id:Int,$p:Int){SaveMediaListEntry(mediaId:$id,progress:$p){progress}}',
                 {'id': media, 'p': desired});
           } else {
+            final rawMeta = _readJsonOption('track.anilist.meta.$id');
+            final storedStatus = rawMeta.containsKey('status')
+                ? _normalizeOptionalStatus(rawMeta['status'])
+                : '';
+            final hasStatus = storedStatus.isNotEmpty;
+            final hasScore = rawMeta.containsKey('score');
+            final hasPrivate = rawMeta.containsKey('private');
+            final startFuzzy = rawMeta.containsKey('startDate')
+                ? _parseFuzzyDate(meta['startDate'] as String)
+                : null;
+            final finishFuzzy = rawMeta.containsKey('finishDate')
+                ? _parseFuzzyDate(meta['finishDate'] as String)
+                : null;
             final vars = <String, dynamic>{
               'id': media,
               'p': desired,
-              'status': _toAniListStatus(meta['status'] as String),
-              'score': meta['score'] as double,
-              'private': meta['private'] as bool,
+              if (hasStatus) 'status': _toAniListStatus(storedStatus),
+              if (hasScore) 'score': meta['score'] as double,
+              if (hasPrivate) 'private': meta['private'] as bool,
+              if (startFuzzy != null) 'startedAt': startFuzzy,
+              if (finishFuzzy != null) 'completedAt': finishFuzzy,
             };
-            final startFuzzy = _parseFuzzyDate(meta['startDate'] as String);
-            final finishFuzzy = _parseFuzzyDate(meta['finishDate'] as String);
-            if (startFuzzy != null) vars['startedAt'] = startFuzzy;
-            if (finishFuzzy != null) vars['completedAt'] = finishFuzzy;
-            final mutation = StringBuffer(
-                r'mutation ($id:Int,$p:Int,$status:MediaListStatus,$score:Float,$private:Boolean');
+            final mutation = StringBuffer(r'mutation ($id:Int,$p:Int');
+            if (hasStatus) mutation.write(r',$status:MediaListStatus');
+            if (hasScore) mutation.write(r',$score:Float');
+            if (hasPrivate) mutation.write(r',$private:Boolean');
             if (startFuzzy != null) {
               mutation.write(r',$startedAt:FuzzyDateInput');
             }
             if (finishFuzzy != null) {
               mutation.write(r',$completedAt:FuzzyDateInput');
             }
-            mutation.write(
-                r'){SaveMediaListEntry(mediaId:$id,progress:$p,status:$status,score:$score,private:$private');
+            mutation.write(r'){SaveMediaListEntry(mediaId:$id,progress:$p');
+            if (hasStatus) mutation.write(r',status:$status');
+            if (hasScore) mutation.write(r',score:$score');
+            if (hasPrivate) mutation.write(r',private:$private');
             if (startFuzzy != null) mutation.write(r',startedAt:$startedAt');
             if (finishFuzzy != null) {
               mutation.write(r',completedAt:$completedAt');
@@ -2033,11 +2210,11 @@ extension LocalSync on Library {
     _validateTrackerService(service);
     final binding = serviceTrack(bookId, service);
     if (binding == null) return 0.0;
-    if (service == 'mangabaka') {
-      final raw = _readJsonOption('track.$service.$bookId');
-      final dec = _asDouble(raw['syncedProgress']);
-      if (dec != null && dec >= 0) return dec;
-    }
+    final raw = service == 'anilist'
+        ? _readJsonOption('track.anilist.meta.$bookId')
+        : _readJsonOption('track.$service.$bookId');
+    final dec = _asDouble(raw['syncedProgress']);
+    if (dec != null && dec >= 0) return dec;
     return (binding['synced'] as int).toDouble();
   }
 
@@ -3581,7 +3758,18 @@ extension LocalSync on Library {
           throw StateError('请先配置 ${trackerLabel(service)} 访问令牌');
         }
         final hasMeta = _hasStoredMeta(bookId, service);
-        final statusStr = binding['status'] as String;
+        final rawMeta = _readJsonOption('track.$service.$bookId');
+        final storedStatus = rawMeta.containsKey('status')
+            ? _normalizeOptionalStatus(rawMeta['status'])
+            : '';
+        final hasStatus = storedStatus.isNotEmpty;
+        final hasScore = rawMeta.containsKey('score');
+        final hasPrivate = rawMeta.containsKey('private');
+        final hasStart =
+            rawMeta.containsKey('startDate') && (binding['startDate'] as String).isNotEmpty;
+        final hasFinish =
+            rawMeta.containsKey('finishDate') && (binding['finishDate'] as String).isNotEmpty;
+        final statusStr = hasStatus ? storedStatus : binding['status'] as String;
         final scoreVal = binding['score'] as double;
         final startDate = binding['startDate'] as String;
         final finishDate = binding['finishDate'] as String;
@@ -3624,12 +3812,15 @@ extension LocalSync on Library {
                     : {'type': 3, 'ep_status': desired};
               } else {
                 bodyMap = {
-                  'type': _toBangumiType(statusStr),
+                  if (hasStatus)
+                    'type': _toBangumiType(storedStatus)
+                  else if (!exists)
+                    'type': 3,
                   'ep_status': desired,
-                  'private': isPrivate,
+                  if (hasPrivate) 'private': isPrivate,
                 };
                 final rate = scoreVal.round().clamp(0, 10);
-                if (rate > 0) bodyMap['rate'] = rate;
+                if (hasScore && rate > 0) bodyMap['rate'] = rate;
               }
               final writeRes = await _trackerSend(
                 service,
@@ -3677,12 +3868,12 @@ extension LocalSync on Library {
               } else {
                 final params = <String, String>{
                   'num_chapters_read': '$desired',
-                  'status': statusStr,
+                  if (hasStatus) 'status': storedStatus,
                 };
                 final malScore = scoreVal.round().clamp(0, 10);
-                if (malScore > 0) params['score'] = '$malScore';
-                if (startDate.isNotEmpty) params['start_date'] = startDate;
-                if (finishDate.isNotEmpty) params['finish_date'] = finishDate;
+                if (hasScore && malScore > 0) params['score'] = '$malScore';
+                if (hasStart) params['start_date'] = startDate;
+                if (hasFinish) params['finish_date'] = finishDate;
                 bodyStr = Uri(queryParameters: params).query;
               }
               final writeRes = await _trackerSend(
@@ -3762,16 +3953,18 @@ extension LocalSync on Library {
                 throw StateError('追踪绑定已变更');
               }
               final attrs = <String, dynamic>{'progress': desired};
-              if (entryId == null || hasMeta) {
+              if (hasMeta && hasStatus) {
+                attrs['status'] = _toKitsuStatus(storedStatus);
+              } else if (entryId == null) {
                 attrs['status'] = _toKitsuStatus(statusStr);
               }
               if (hasMeta) {
-                if (scoreVal > 0) {
+                if (hasScore && scoreVal > 0) {
                   attrs['ratingTwenty'] = (scoreVal * 2).round().clamp(2, 20);
                 }
-                attrs['private'] = isPrivate;
-                if (startDate.isNotEmpty) attrs['startedAt'] = startDate;
-                if (finishDate.isNotEmpty) attrs['finishedAt'] = finishDate;
+                if (hasPrivate) attrs['private'] = isPrivate;
+                if (hasStart) attrs['startedAt'] = startDate;
+                if (hasFinish) attrs['finishedAt'] = finishDate;
               }
               final writeRes = await _trackerSend(
                 service,
@@ -3841,6 +4034,14 @@ extension LocalSync on Library {
               if (serviceTrack(bookId, service)?['media'] != mediaId) {
                 throw StateError('追踪绑定已变更');
               }
+              final muItem = <String, dynamic>{
+                'series': {'id': mediaId},
+                if (hasMeta && hasStatus)
+                  'list_id': _toMangaUpdatesListId(storedStatus)
+                else if (!exists)
+                  'list_id': 0,
+                'status': {'chapter': desired},
+              };
               await _trackerSend(
                 service,
                 Uri.parse(exists
@@ -3848,13 +4049,7 @@ extension LocalSync on Library {
                     : 'https://api.mangaupdates.com/v1/lists/series'),
                 method: 'POST',
                 headers: headers,
-                body: utf8.encode(jsonEncode([
-                  {
-                    'series': {'id': mediaId},
-                    'list_id': hasMeta ? _toMangaUpdatesListId(statusStr) : 0,
-                    'status': {'chapter': desired},
-                  }
-                ])),
+                body: utf8.encode(jsonEncode([muItem])),
               );
               actual = desired;
             }
@@ -3910,9 +4105,9 @@ extension LocalSync on Library {
                 'chapters': desired,
               };
               if (hasMeta) {
-                rateMap['status'] = _toShikimoriStatus(statusStr);
+                if (hasStatus) rateMap['status'] = _toShikimoriStatus(storedStatus);
                 final shikiScore = scoreVal.round().clamp(0, 10);
-                if (shikiScore > 0) rateMap['score'] = shikiScore;
+                if (hasScore && shikiScore > 0) rateMap['score'] = shikiScore;
               }
               final writeRes = await _trackerSend(
                 service,
@@ -3972,11 +4167,11 @@ extension LocalSync on Library {
                 'progress_chapter': _jsonProgressValue(service, desired),
               };
               if (hasMeta) {
-                bodyMap['state'] = _toMangaBakaStatus(statusStr);
-                if (scoreVal > 0) bodyMap['rating'] = scoreVal;
-                bodyMap['is_private'] = isPrivate;
-                if (startDate.isNotEmpty) bodyMap['start_date'] = startDate;
-                if (finishDate.isNotEmpty) bodyMap['finish_date'] = finishDate;
+                if (hasStatus) bodyMap['state'] = _toMangaBakaStatus(storedStatus);
+                if (hasScore && scoreVal > 0) bodyMap['rating'] = scoreVal;
+                if (hasPrivate) bodyMap['is_private'] = isPrivate;
+                if (hasStart) bodyMap['start_date'] = startDate;
+                if (hasFinish) bodyMap['finish_date'] = finishDate;
               }
               final writeRes = await _trackerSend(
                 service,
@@ -4028,11 +4223,22 @@ extension LocalSync on Library {
           'title': latest['title'] as String? ?? '',
         };
         if (_hasStoredMeta(bookId, service)) {
-          savedPayload['status'] = latest['status'];
-          savedPayload['score'] = latest['score'];
-          savedPayload['startDate'] = latest['startDate'];
-          savedPayload['finishDate'] = latest['finishDate'];
-          savedPayload['private'] = latest['private'];
+          final prevRaw = _readJsonOption('track.$service.$bookId');
+          if (prevRaw.containsKey('status')) {
+            savedPayload['status'] = prevRaw['status'];
+          }
+          if (prevRaw.containsKey('score')) {
+            savedPayload['score'] = prevRaw['score'];
+          }
+          if (prevRaw.containsKey('startDate')) {
+            savedPayload['startDate'] = prevRaw['startDate'];
+          }
+          if (prevRaw.containsKey('finishDate')) {
+            savedPayload['finishDate'] = prevRaw['finishDate'];
+          }
+          if (prevRaw.containsKey('private')) {
+            savedPayload['private'] = prevRaw['private'];
+          }
         }
         setOption('track.$service.$bookId', jsonEncode(savedPayload));
         _changed();

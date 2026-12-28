@@ -3148,141 +3148,294 @@ class _Shelf extends State<Bookshelf> {
                                         .firstOrNull
                                         ?.path;
                                 if (path == null || !mounted) return;
-                                final preview = await lib.previewBackup(path);
-                                if (!mounted) return;
-                                final total =
-                                    (preview['total'] as num?)?.toInt() ?? 0;
-                                final newBooks =
-                                    (preview['newBooks'] as num?)?.toInt() ?? 0;
-                                final existingBooks =
-                                    (preview['existingBooks'] as num?)
-                                            ?.toInt() ??
-                                        0;
-                                final notesCount =
-                                    (preview['notesCount'] as num?)?.toInt() ??
-                                        0;
-                                final tracksCount =
-                                    (preview['tracksCount'] as num?)?.toInt() ??
-                                        0;
-                                var mergeExisting = false;
-                                var importNotes = true;
-                                var importTracks = true;
-                                final opts = await showDialog<
-                                    ({
-                                      bool mergeExisting,
-                                      bool importNotes,
-                                      bool importTracks,
-                                    })>(
-                                  context: context,
-                                  builder: (ctx) => StatefulBuilder(
-                                    builder: (ctx, setDialogState) =>
-                                        AlertDialog(
-                                      title: const Text('预览旧书架备份'),
-                                      content: SizedBox(
-                                        width: 480,
-                                        child: SingleChildScrollView(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Wrap(
-                                                spacing: 8,
-                                                runSpacing: 8,
-                                                children: [
-                                                  Chip(
-                                                      label:
-                                                          Text('总计：$total')),
-                                                  Chip(
-                                                      label: Text(
-                                                          '将新增：$newBooks')),
-                                                  Chip(
-                                                      label: Text(
-                                                          '本地已存在：$existingBooks')),
-                                                  Chip(
-                                                      label: Text(
-                                                          '含备注：$notesCount')),
-                                                  Chip(
-                                                      label: Text(
-                                                          '含追踪：$tracksCount')),
+                                final plan =
+                                    await lib.createBackupImportPlan(path);
+                                try {
+                                  if (!mounted) return;
+                                  final preview = plan.preview;
+                                  final total =
+                                      (preview['total'] as num?)?.toInt() ?? 0;
+                                  final newBooks =
+                                      (preview['newBooks'] as num?)?.toInt() ??
+                                          0;
+                                  final existingBooks =
+                                      (preview['existingBooks'] as num?)
+                                              ?.toInt() ??
+                                          0;
+                                  final notesCount =
+                                      (preview['notesCount'] as num?)
+                                              ?.toInt() ??
+                                          0;
+                                  final tracksCount =
+                                      (preview['tracksCount'] as num?)
+                                              ?.toInt() ??
+                                          0;
+                                  final previewSkippedReasons =
+                                      (preview['skippedReasons'] as List? ??
+                                              const [])
+                                          .map((e) => e.toString())
+                                          .toList();
+                                  var mergeExisting = false;
+                                  var importNotes = true;
+                                  var importTracks = true;
+                                  final opts = await showDialog<
+                                      ({
+                                        bool mergeExisting,
+                                        bool importNotes,
+                                        bool importTracks,
+                                      })>(
+                                    context: context,
+                                    builder: (ctx) => StatefulBuilder(
+                                      builder: (ctx, setDialogState) =>
+                                          AlertDialog(
+                                        title: const Text('预览旧书架备份'),
+                                        content: SizedBox(
+                                          width: 480,
+                                          child: SingleChildScrollView(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Wrap(
+                                                  spacing: 8,
+                                                  runSpacing: 8,
+                                                  children: [
+                                                    Chip(
+                                                        label: Text(
+                                                            '总计：$total')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '将新增：$newBooks')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '本地已存在：$existingBooks')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '含备注：$notesCount')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '含追踪：$tracksCount')),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 8),
+                                                CheckboxListTile(
+                                                  contentPadding:
+                                                      EdgeInsets.zero,
+                                                  controlAffinity:
+                                                      ListTileControlAffinity
+                                                          .leading,
+                                                  title: const Text(
+                                                      '合并已有作品（不覆盖现有备注/追踪）'),
+                                                  value: mergeExisting,
+                                                  onChanged: (v) =>
+                                                      setDialogState(() =>
+                                                          mergeExisting =
+                                                              v ?? false),
+                                                ),
+                                                CheckboxListTile(
+                                                  contentPadding:
+                                                      EdgeInsets.zero,
+                                                  controlAffinity:
+                                                      ListTileControlAffinity
+                                                          .leading,
+                                                  title: const Text('导入备注'),
+                                                  value: importNotes,
+                                                  onChanged: (v) =>
+                                                      setDialogState(() =>
+                                                          importNotes =
+                                                              v ?? true),
+                                                ),
+                                                CheckboxListTile(
+                                                  contentPadding:
+                                                      EdgeInsets.zero,
+                                                  controlAffinity:
+                                                      ListTileControlAffinity
+                                                          .leading,
+                                                  title: const Text('导入追踪绑定'),
+                                                  value: importTracks,
+                                                  onChanged: (v) =>
+                                                      setDialogState(() =>
+                                                          importTracks =
+                                                              v ?? true),
+                                                ),
+                                                if (previewSkippedReasons
+                                                    .isNotEmpty) ...[
+                                                  const SizedBox(height: 8),
+                                                  Text(
+                                                    '预计跳过项（${previewSkippedReasons.length}）',
+                                                    style: const TextStyle(
+                                                        fontWeight:
+                                                            FontWeight.w600),
+                                                  ),
+                                                  const SizedBox(height: 4),
+                                                  ConstrainedBox(
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                            maxHeight: 160),
+                                                    child:
+                                                        SingleChildScrollView(
+                                                      child: Column(
+                                                        crossAxisAlignment:
+                                                            CrossAxisAlignment
+                                                                .start,
+                                                        children: [
+                                                          for (final reason
+                                                              in previewSkippedReasons)
+                                                            Padding(
+                                                              padding:
+                                                                  const EdgeInsets
+                                                                      .only(
+                                                                      bottom:
+                                                                          4),
+                                                              child: Text(
+                                                                '• $reason',
+                                                                style: Theme.of(
+                                                                        ctx)
+                                                                    .textTheme
+                                                                    .bodySmall,
+                                                              ),
+                                                            ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
                                                 ],
-                                              ),
-                                              const SizedBox(height: 8),
-                                              CheckboxListTile(
-                                                contentPadding: EdgeInsets.zero,
-                                                controlAffinity:
-                                                    ListTileControlAffinity
-                                                        .leading,
-                                                title: const Text(
-                                                    '合并已有作品（不覆盖现有备注/追踪）'),
-                                                value: mergeExisting,
-                                                onChanged: (v) =>
-                                                    setDialogState(() =>
-                                                        mergeExisting =
-                                                            v ?? false),
-                                              ),
-                                              CheckboxListTile(
-                                                contentPadding: EdgeInsets.zero,
-                                                controlAffinity:
-                                                    ListTileControlAffinity
-                                                        .leading,
-                                                title: const Text('导入备注'),
-                                                value: importNotes,
-                                                onChanged: (v) =>
-                                                    setDialogState(() =>
-                                                        importNotes =
-                                                            v ?? true),
-                                              ),
-                                              CheckboxListTile(
-                                                contentPadding: EdgeInsets.zero,
-                                                controlAffinity:
-                                                    ListTileControlAffinity
-                                                        .leading,
-                                                title: const Text('导入追踪绑定'),
-                                                value: importTracks,
-                                                onChanged: (v) =>
-                                                    setDialogState(() =>
-                                                        importTracks =
-                                                            v ?? true),
-                                              ),
-                                              const SizedBox(height: 4),
-                                              Text(
-                                                '插件、本地文件和账号需要另行配置。',
-                                                style: Theme.of(ctx)
-                                                    .textTheme
-                                                    .bodySmall,
-                                              ),
-                                            ],
+                                                const SizedBox(height: 4),
+                                                Text(
+                                                  '插件、本地文件和账号需要另行配置。',
+                                                  style: Theme.of(ctx)
+                                                      .textTheme
+                                                      .bodySmall,
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                         ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx),
+                                            child: const Text('取消'),
+                                          ),
+                                          FilledButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx, (
+                                              mergeExisting: mergeExisting,
+                                              importNotes: importNotes,
+                                              importTracks: importTracks,
+                                            )),
+                                            child: const Text('确认导入'),
+                                          ),
+                                        ],
                                       ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx),
-                                          child: const Text('取消'),
-                                        ),
-                                        FilledButton(
-                                          onPressed: () => Navigator.pop(ctx, (
-                                            mergeExisting: mergeExisting,
-                                            importNotes: importNotes,
-                                            importTracks: importTracks,
-                                          )),
-                                          child: const Text('确认导入'),
-                                        ),
-                                      ],
                                     ),
-                                  ),
-                                );
-                                if (opts == null) return;
-                                final result = await lib.importBackupDetailed(
-                                  path,
-                                  mergeExisting: opts.mergeExisting,
-                                  importNotes: opts.importNotes,
-                                  importTracks: opts.importTracks,
-                                );
-                                notice(
-                                  '新增 ${result['added']} 本，合并 ${result['merged']} 本，跳过 ${result['skipped']} 本（恢复备注 ${result['notesRestored']} 条，追踪 ${result['tracksRestored']} 条）',
-                                );
+                                  );
+                                  if (opts == null) return;
+                                  final result =
+                                      await lib.commitBackupImportPlan(
+                                    plan,
+                                    mergeExisting: opts.mergeExisting,
+                                    importNotes: opts.importNotes,
+                                    importTracks: opts.importTracks,
+                                  );
+                                  final resultSkippedReasons =
+                                      (result['skippedReasons'] as List? ??
+                                              const [])
+                                          .map((e) => e.toString())
+                                          .toList();
+                                  if (mounted &&
+                                      resultSkippedReasons.isNotEmpty) {
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder: (ctx) => AlertDialog(
+                                        title: const Text('旧书架备份导入结果'),
+                                        content: SizedBox(
+                                          width: 480,
+                                          child: SingleChildScrollView(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Wrap(
+                                                  spacing: 8,
+                                                  runSpacing: 8,
+                                                  children: [
+                                                    Chip(
+                                                        label: Text(
+                                                            '新增：${result['added']}')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '合并：${result['merged']}')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '跳过：${result['skipped']}')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '恢复备注：${result['notesRestored']}')),
+                                                    Chip(
+                                                        label: Text(
+                                                            '恢复追踪：${result['tracksRestored']}')),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 12),
+                                                Text(
+                                                  '跳过 / 保留说明（${resultSkippedReasons.length}）',
+                                                  style: const TextStyle(
+                                                      fontWeight:
+                                                          FontWeight.w600),
+                                                ),
+                                                const SizedBox(height: 6),
+                                                ConstrainedBox(
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          maxHeight: 220),
+                                                  child: SingleChildScrollView(
+                                                    child: Column(
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .start,
+                                                      children: [
+                                                        for (final reason
+                                                            in resultSkippedReasons)
+                                                          Padding(
+                                                            padding:
+                                                                const EdgeInsets
+                                                                    .only(
+                                                                    bottom: 4),
+                                                            child: Text(
+                                                              '• $reason',
+                                                              style:
+                                                                  Theme.of(ctx)
+                                                                      .textTheme
+                                                                      .bodySmall,
+                                                            ),
+                                                          ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        actions: [
+                                          FilledButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx),
+                                            child: const Text('确定'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  }
+                                  notice(
+                                    '新增 ${result['added']} 本，合并 ${result['merged']} 本，跳过 ${result['skipped']} 本（恢复备注 ${result['notesRestored']} 条，追踪 ${result['tracksRestored']} 条）',
+                                  );
+                                } finally {
+                                  await plan.dispose();
+                                }
                               }),
                     ),
                     link(Icons.cleaning_services_outlined, '清除章节图片缓存',

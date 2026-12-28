@@ -57,6 +57,32 @@ String _detectImageExt(Uint8List bytes) {
 String _cleanExtensionName(String raw) =>
     raw.trim().replaceFirst(RegExp(r'^Tachiyomi:\s*', caseSensitive: false), '').trim();
 
+class BackupImportPlan {
+  BackupImportPlan({
+    required this.originalPath,
+    required this.snapshotFile,
+    required this.sha256,
+    required this.preview,
+    this.etag,
+    this.isLegacyDav = false,
+  });
+
+  final String? originalPath;
+  final File snapshotFile;
+  final String sha256;
+  final String? etag;
+  final JsonMap preview;
+  final bool isLegacyDav;
+
+  Future<void> dispose() async {
+    try {
+      if (await snapshotFile.exists()) {
+        await snapshotFile.delete();
+      }
+    } catch (_) {}
+  }
+}
+
 const _images = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp'};
 const _archives = {'.cbz', '.zip'};
 bool _image(String name) =>
@@ -2854,8 +2880,9 @@ class Library extends ChangeNotifier {
     3: 'kitsu',
     4: 'shikimori',
     5: 'bangumi',
-    6: 'mangaupdates',
-    7: 'mangabaka',
+    6: 'komga',
+    7: 'mangaupdates',
+    11: 'mangabaka',
   };
 
   static String _backupStatusToCanonical(dynamic raw) {
@@ -2867,7 +2894,7 @@ class Library extends ChangeNotifier {
         4 => 'dropped',
         5 => 'plan_to_read',
         6 => 'reading',
-        _ => 'reading',
+        _ => '',
       };
     }
     if (raw is String) {
@@ -2877,10 +2904,10 @@ class Library extends ChangeNotifier {
         'dropped' => 'dropped',
         'planning' || 'plan_to_read' || 'planned' => 'plan_to_read',
         'reading' || 'current' || 'repeating' || 'rereading' => 'reading',
-        _ => 'reading',
+        _ => '',
       };
     }
-    return 'reading';
+    return '';
   }
 
   static String _backupEpochMsToIsoDate(dynamic raw) {
@@ -2894,52 +2921,106 @@ class Library extends ChangeNotifier {
     return '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
   }
 
-  static String? _resolveBackupTrackService(JsonMap tr) {
+  static ({String? service, String? skipReason}) _resolveBackupTrackService(
+    JsonMap tr,
+  ) {
     final rawSvc = tr['service'];
-    if (rawSvc is String) {
+    if (rawSvc is String && rawSvc.trim().isNotEmpty) {
       final normalized = rawSvc.trim().toLowerCase();
-      if (kTrackerServices.contains(normalized)) return normalized;
+      if (kTrackerServices.contains(normalized)) {
+        return (service: normalized, skipReason: null);
+      }
+      final detail = tr['reason'] is String &&
+              (tr['reason'] as String).trim().isNotEmpty
+          ? (tr['reason'] as String).trim()
+          : normalized;
+      return (service: null, skipReason: detail);
+    }
+    if (tr['ambiguous'] == true) {
+      final detail = tr['reason'] is String &&
+              (tr['reason'] as String).trim().isNotEmpty
+          ? (tr['reason'] as String).trim()
+          : 'ambiguous';
+      return (service: null, skipReason: detail);
     }
     final syncId = _asPositiveInt(tr['syncId']);
     if (syncId != null) {
       final mapped = _backupSyncIdToService[syncId];
-      if (mapped != null && kTrackerServices.contains(mapped)) return mapped;
+      if (mapped != null && kTrackerServices.contains(mapped)) {
+        return (service: mapped, skipReason: null);
+      }
+      return (
+        service: null,
+        skipReason: mapped != null
+            ? '不支持的追踪平台 $mapped (syncId=$syncId)'
+            : '未知追踪平台 syncId=$syncId',
+      );
     }
-    return null;
+    return (service: null, skipReason: '缺少追踪平台标识');
   }
 
   static ({String service, JsonMap data})? _parseBackupTrackingEntry(
-    dynamic raw,
-  ) {
-    if (raw is! Map) return null;
+    dynamic raw, {
+    String bookTitle = '',
+    List<String>? skippedReasons,
+  }) {
+    if (raw is! Map) {
+      skippedReasons?.add('跳过追踪（记录格式无效）：$bookTitle');
+      return null;
+    }
     final tr = raw is JsonMap ? raw : Map<String, dynamic>.from(raw);
-    final service = _resolveBackupTrackService(tr);
-    if (service == null) return null;
+    final label = bookTitle.isNotEmpty
+        ? bookTitle
+        : (tr['title'] is String ? tr['title'] as String : '');
+    final resolved = _resolveBackupTrackService(tr);
+    final service = resolved.service;
+    if (service == null) {
+      skippedReasons?.add(
+        '跳过追踪（歧义/未知平台）：$label — ${resolved.skipReason ?? 'unsupported'}',
+      );
+      return null;
+    }
     final mediaId = _asPositiveInt(tr['mediaId']) ?? _asPositiveInt(tr['media']);
-    if (mediaId == null) return null;
-    final rawLast = tr['lastChapterRead'] ?? tr['synced'];
-    final synced = (rawLast is num && rawLast.isFinite)
-        ? rawLast.round().clamp(0, 1 << 30)
-        : 0;
-    final startDate = tr['startedReadingDate'] is String
-        ? _normalizeDate(tr['startedReadingDate'])
-        : _backupEpochMsToIsoDate(tr['startedReadingDate']);
-    final finishDate = tr['finishedReadingDate'] is String
-        ? _normalizeDate(tr['finishedReadingDate'])
-        : _backupEpochMsToIsoDate(tr['finishedReadingDate']);
-    return (
-      service: service,
-      data: <String, dynamic>{
-        'media': mediaId,
-        'synced': synced,
-        'title': tr['title'] is String ? tr['title'] as String : '',
-        'status': _backupStatusToCanonical(tr['status']),
-        'score': _asScore(tr['score']),
-        'startDate': startDate,
-        'finishDate': finishDate,
-        'private': tr['private'] == true,
-      },
-    );
+    if (mediaId == null) {
+      skippedReasons?.add('跳过追踪（无效媒体编号，$service）：$label');
+      return null;
+    }
+    final rawLast = tr['lastChapterRead'] ?? tr['syncedProgress'] ?? tr['synced'];
+    final double syncedProgress = (rawLast is num && rawLast.isFinite && rawLast > 0)
+        ? rawLast.toDouble()
+        : 0.0;
+    final synced = syncedProgress.floor().clamp(0, 1 << 30);
+    final hasMeta = tr['hasMeta'] != false;
+    final data = <String, dynamic>{
+      'media': mediaId,
+      'synced': synced,
+      'syncedProgress': syncedProgress,
+      'title': tr['title'] is String ? tr['title'] as String : '',
+      'hasMeta': hasMeta,
+    };
+    if (hasMeta) {
+      final canonicalStatus = _backupStatusToCanonical(tr['status']);
+      if (canonicalStatus.isNotEmpty) {
+        data['status'] = canonicalStatus;
+      }
+      if (tr.containsKey('score') && tr['score'] != null) {
+        data['score'] = _asScore(tr['score']);
+      }
+      if (tr.containsKey('startedReadingDate')) {
+        data['startDate'] = tr['startedReadingDate'] is String
+            ? _normalizeDate(tr['startedReadingDate'])
+            : _backupEpochMsToIsoDate(tr['startedReadingDate']);
+      }
+      if (tr.containsKey('finishedReadingDate')) {
+        data['finishDate'] = tr['finishedReadingDate'] is String
+            ? _normalizeDate(tr['finishedReadingDate'])
+            : _backupEpochMsToIsoDate(tr['finishedReadingDate']);
+      }
+      if (tr.containsKey('private') && tr['private'] != null) {
+        data['private'] = tr['private'] == true;
+      }
+    }
+    return (service: service, data: data);
   }
 
   static String _extractBackupNote(JsonMap book) {
@@ -2948,7 +3029,14 @@ class Library extends ChangeNotifier {
     return '';
   }
 
-  JsonMap _previewBackupData(JsonMap data) {
+  Future<String> _sha256File(File file) async {
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString();
+  }
+
+  Directory get _backupTmpDir => Directory(p.join(home.path, 'tmp'));
+
+  JsonMap _previewBackupData(JsonMap data, {String? sha256Hex}) {
     final total = data['total'];
     final rawBooks = data['books'];
     if (total is! int || total < 0 || rawBooks is! List) {
@@ -2958,7 +3046,9 @@ class Library extends ChangeNotifier {
     var existingBooks = 0;
     var notesCount = 0;
     var tracksCount = 0;
+    var skippedTrackers = 0;
     final conflicts = <JsonMap>[];
+    final skippedReasons = <String>[];
     for (final b in rawBooks.cast<JsonMap>()) {
       final source = b['source'];
       final url = b['url'];
@@ -2975,7 +3065,16 @@ class Library extends ChangeNotifier {
       final rawTracking = b['tracking'];
       if (rawTracking is List) {
         for (final entry in rawTracking) {
-          if (_parseBackupTrackingEntry(entry) != null) tracksCount++;
+          final parsed = _parseBackupTrackingEntry(
+            entry,
+            bookTitle: title,
+            skippedReasons: skippedReasons,
+          );
+          if (parsed != null) {
+            tracksCount++;
+          } else {
+            skippedTrackers++;
+          }
         }
       }
       final existing = rows(
@@ -2995,6 +3094,14 @@ class Library extends ChangeNotifier {
         newBooks++;
       }
     }
+    final skippedFields = <String>[
+      if (total > rawBooks.length) 'nonOnlineBooks',
+      if (skippedTrackers > 0) 'unsupportedTrackers',
+    ];
+    if (total > rawBooks.length) {
+      final nonOnline = total - rawBooks.length;
+      skippedReasons.add('跳过 $nonOnline 本本地或不支持的漫画');
+    }
     return {
       'total': total,
       'newBooks': newBooks,
@@ -3002,6 +3109,10 @@ class Library extends ChangeNotifier {
       'notesCount': notesCount,
       'tracksCount': tracksCount,
       'conflicts': conflicts,
+      'skippedFields': skippedFields,
+      'skippedReasons': skippedReasons,
+      if (sha256Hex != null) 'sha256': sha256Hex,
+      if (data['format'] != null) 'format': data['format'],
     };
   }
 
@@ -3040,7 +3151,11 @@ class Library extends ChangeNotifier {
       final parsedTracks = <({String service, JsonMap data})>[];
       if (rawTracking is List) {
         for (final entry in rawTracking) {
-          final parsed = _parseBackupTrackingEntry(entry);
+          final parsed = _parseBackupTrackingEntry(
+            entry,
+            bookTitle: title,
+            skippedReasons: skippedReasons,
+          );
           if (parsed != null) parsedTracks.add(parsed);
         }
       }
@@ -3170,7 +3285,12 @@ class Library extends ChangeNotifier {
             skippedReasons.add('保留本地 ${tr.service} 追踪绑定：$title');
             continue;
           }
-          _writeServiceTrackInTx(bookId, tr.service, tr.data);
+          _writeServiceTrackInTx(
+            bookId,
+            tr.service,
+            tr.data,
+            writeMeta: tr.data['hasMeta'] != false,
+          );
           tracksRestored++;
         }
       }
@@ -3196,7 +3316,86 @@ class Library extends ChangeNotifier {
     };
   }
 
+  Future<BackupImportPlan> createBackupImportPlan(String path) async {
+    final src = File(path);
+    if (!await src.exists()) {
+      throw FileSystemException('备份文件不存在', path);
+    }
+    await _backupTmpDir.create(recursive: true);
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final nonce = Random().nextInt(1 << 20);
+    final snapshotFile = File(
+      p.join(_backupTmpDir.path, 'backup_plan_${stamp}_$nonce.tachibk'),
+    );
+    try {
+      await src.copy(snapshotFile.path);
+      final hash = await _sha256File(snapshotFile);
+      final data = await host.readBackup(snapshotFile.path);
+      final preview = _previewBackupData(data, sha256Hex: hash);
+      return BackupImportPlan(
+        originalPath: path,
+        snapshotFile: snapshotFile,
+        sha256: hash,
+        preview: preview,
+      );
+    } catch (_) {
+      try {
+        if (await snapshotFile.exists()) await snapshotFile.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<JsonMap> commitBackupImportPlan(
+    BackupImportPlan plan, {
+    bool mergeExisting = false,
+    bool importNotes = true,
+    bool importTracks = true,
+    bool verifyOriginalUnchanged = true,
+  }) async {
+    if (!await plan.snapshotFile.exists()) {
+      throw StateError('预览快照已失效，请重新预览后再导入');
+    }
+    final snapHash = await _sha256File(plan.snapshotFile);
+    if (snapHash != plan.sha256) {
+      throw StateError('预览快照校验失败（SHA-256 不匹配），请重新预览后再导入');
+    }
+    if (verifyOriginalUnchanged &&
+        plan.originalPath != null &&
+        !plan.isLegacyDav) {
+      final orig = File(plan.originalPath!);
+      if (!await orig.exists()) {
+        throw StateError('备份文件在预览后已不存在，请重新预览后再导入');
+      }
+      final origHash = await _sha256File(orig);
+      if (origHash != plan.sha256) {
+        throw StateError('备份文件在预览后已发生变化，请重新预览后再导入');
+      }
+    }
+    final localBackup = await backup(prune: true);
+    final data = await host.readBackup(plan.snapshotFile.path);
+    final result = _transaction(() => _applyBackupDataInTx(
+          data,
+          mergeExisting: mergeExisting,
+          importNotes: importNotes,
+          importTracks: importTracks,
+        ));
+    return {
+      'backupPath': localBackup.path,
+      ...result,
+      'sha256': plan.sha256,
+    };
+  }
+
   Future<JsonMap> previewBackup(String path) async {
+    if (await File(path).exists()) {
+      final plan = await createBackupImportPlan(path);
+      try {
+        return plan.preview;
+      } finally {
+        await plan.dispose();
+      }
+    }
     final data = await host.readBackup(path);
     return _previewBackupData(data);
   }
@@ -3207,6 +3406,20 @@ class Library extends ChangeNotifier {
     bool importNotes = true,
     bool importTracks = true,
   }) async {
+    if (await File(path).exists()) {
+      final plan = await createBackupImportPlan(path);
+      try {
+        return await commitBackupImportPlan(
+          plan,
+          mergeExisting: mergeExisting,
+          importNotes: importNotes,
+          importTracks: importTracks,
+          verifyOriginalUnchanged: true,
+        );
+      } finally {
+        await plan.dispose();
+      }
+    }
     final data = await host.readBackup(path);
     return _transaction(() => _applyBackupDataInTx(
           data,

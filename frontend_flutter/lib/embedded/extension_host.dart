@@ -98,11 +98,30 @@ Stream<String> _boundedLines(
   }
 }
 
+class _PendingSubRequest {
+  _PendingSubRequest({
+    required this.requestId,
+    required this.sessionId,
+    required this.type,
+    required this.viewId,
+    required this.navigationId,
+    required this.completer,
+  });
+
+  final int requestId;
+  final int sessionId;
+  final String type;
+  final int? viewId;
+  final int? navigationId;
+  final Completer<JsonMap> completer;
+}
+
 /// Single-reader, serialized-writer IPC channel for an extension worker process.
 ///
 /// Ensures `stdout` is read sequentially by a single listener while routing
-/// nested `jsCall` / `intercept` sub-replies during active `web` actions without
-/// interleaving or deadlocking against the outer command loop.
+/// nested `jsCall` / `intercept` sub-replies during active `web` actions via
+/// unified correlation metadata (`sessionId`, `viewId`, `navigationId`,
+/// `requestId`, `type`) without interleaving or leaking stale replies.
 class WorkerIpcChannel {
   WorkerIpcChannel({
     required Stream<String> lines,
@@ -121,22 +140,108 @@ class WorkerIpcChannel {
   final Future<void> Function(JsonMap message) _writeMessage;
   final String Function()? _diagnosticProvider;
   final _writeLock = Lock();
-  final _subLock = Lock();
   final _outerQueue = Queue<JsonMap>();
+  final LinkedHashMap<int, _PendingSubRequest> _pendingSubs =
+      LinkedHashMap<int, _PendingSubRequest>();
   Completer<JsonMap>? _outerWaiter;
-  Completer<JsonMap>? _pendingSub;
   StreamSubscription<String>? _sub;
   Object? _streamError;
   bool _streamDone = false;
   bool _acceptingSubRequests = false;
   bool _closed = false;
+  int _sessionId = 0;
+  int _nextRequestId = 0;
+  int _orphanUnnumberedReplies = 0;
+
+  int get currentSessionId => _sessionId;
 
   static bool _isSubReply(JsonMap message) =>
       message.containsKey('jsResult') ||
       message.containsKey('jsError') ||
       message.containsKey('interceptResult');
 
+  static String? _replyType(JsonMap message) {
+    if (message.containsKey('jsResult') || message.containsKey('jsError')) {
+      return 'jsCall';
+    }
+    if (message.containsKey('interceptResult')) {
+      return 'intercept';
+    }
+    return null;
+  }
+
+  static String _requestType(JsonMap message) {
+    final explicit = message['type'];
+    if (explicit is String && explicit.isNotEmpty) return explicit;
+    if (message['jsCall'] == true) return 'jsCall';
+    if (message['intercept'] == true) return 'intercept';
+    return 'unknown';
+  }
+
   String _diag() => _diagnosticProvider?.call() ?? '';
+
+  void _routeSubReply(JsonMap decoded) {
+    final replyType = _replyType(decoded);
+    if (replyType == null) return;
+    final explicitType = decoded['type'];
+    if (explicitType is String && explicitType != replyType) {
+      return;
+    }
+
+    final rawRequestId = decoded['requestId'];
+    if (rawRequestId != null) {
+      if (rawRequestId is! int) return;
+      final pending = _pendingSubs[rawRequestId];
+      if (pending == null || pending.completer.isCompleted) {
+        return;
+      }
+      if (pending.type != replyType) return;
+      final replySession = decoded['sessionId'];
+      if (replySession != null && replySession != pending.sessionId) {
+        return;
+      }
+      final replyViewId = decoded['viewId'];
+      if (replyViewId != null &&
+          pending.viewId != null &&
+          replyViewId != pending.viewId) {
+        return;
+      }
+      final replyNavId = decoded['navigationId'];
+      if (replyNavId != null &&
+          pending.navigationId != null &&
+          replyNavId != pending.navigationId) {
+        return;
+      }
+      _pendingSubs.remove(rawRequestId);
+      pending.completer.complete(decoded);
+      return;
+    }
+
+    // Legacy unnumbered sub-reply (e.g. from unit-test mocks without requestId):
+    // drop stale replies corresponding to timed-out or cancelled requests.
+    if (_orphanUnnumberedReplies > 0) {
+      _orphanUnnumberedReplies--;
+      return;
+    }
+    int? matchedKey;
+    for (final entry in _pendingSubs.entries) {
+      final p = entry.value;
+      if (p.completer.isCompleted) continue;
+      if (p.type != replyType) continue;
+      final replySession = decoded['sessionId'];
+      if (replySession != null && replySession != p.sessionId) continue;
+      final replyViewId = decoded['viewId'];
+      if (replyViewId != null && p.viewId != null && replyViewId != p.viewId) {
+        continue;
+      }
+      matchedKey = entry.key;
+      break;
+    }
+    if (matchedKey != null) {
+      final pending = _pendingSubs.remove(matchedKey)!;
+      pending.completer.complete(decoded);
+    }
+  }
 
   void _onLine(String raw) {
     if (_closed) return;
@@ -151,9 +256,8 @@ class WorkerIpcChannel {
       _failAll(StateError('图源运行时返回了无效响应。${_diag()}'));
       return;
     }
-    final pendingSub = _pendingSub;
-    if (pendingSub != null && !pendingSub.isCompleted && _isSubReply(decoded)) {
-      pendingSub.complete(decoded);
+    if (_isSubReply(decoded)) {
+      _routeSubReply(decoded);
       return;
     }
     final waiter = _outerWaiter;
@@ -176,12 +280,20 @@ class WorkerIpcChannel {
     _failAll(StateError('图源运行时超时或已退出。${_diag()}'));
   }
 
+  void _failPendingSubs(Object error) {
+    if (_pendingSubs.isEmpty) return;
+    final snapshot = _pendingSubs.values.toList(growable: false);
+    _pendingSubs.clear();
+    for (final pending in snapshot) {
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(error);
+      }
+    }
+  }
+
   void _failAll(Object error) {
     _streamError ??= error;
-    final pendingSub = _pendingSub;
-    if (pendingSub != null && !pendingSub.isCompleted) {
-      pendingSub.completeError(error);
-    }
+    _failPendingSubs(error);
     final waiter = _outerWaiter;
     if (waiter != null && !waiter.isCompleted) {
       _outerWaiter = null;
@@ -220,52 +332,85 @@ class WorkerIpcChannel {
   }
 
   void beginWebAction() {
+    _sessionId++;
+    _orphanUnnumberedReplies = 0;
     _acceptingSubRequests = true;
   }
 
-  Future<void> endWebAction({Duration drainTimeout = const Duration(seconds: 2)}) async {
+  Future<void> endWebAction(
+      {Duration drainTimeout = const Duration(seconds: 2)}) async {
     _acceptingSubRequests = false;
-    try {
-      await _subLock.synchronized(() async {}).timeout(drainTimeout);
-    } on TimeoutException {
-      final pendingSub = _pendingSub;
-      if (pendingSub != null && !pendingSub.isCompleted) {
-        pendingSub.completeError(StateError('WebView 子请求等待超时'));
+    if (_pendingSubs.isNotEmpty) {
+      final futures = _pendingSubs.values
+          .map((p) => p.completer.future.catchError((_) => <String, dynamic>{}))
+          .toList(growable: false);
+      try {
+        await Future.wait(futures).timeout(drainTimeout);
+      } on TimeoutException {
+        _failPendingSubs(StateError('WebView 子请求等待超时'));
       }
     }
+    _orphanUnnumberedReplies = 0;
   }
 
   Future<JsonMap> sendSubRequest(
     JsonMap message, {
     required Duration timeout,
-  }) {
+  }) async {
     if (!_acceptingSubRequests || _closed || _streamDone || _streamError != null) {
-      return Future<JsonMap>.error(StateError('当前没有活动的网页请求'));
+      throw StateError('当前没有活动的网页请求');
     }
-    return _subLock.synchronized(() async {
-      if (!_acceptingSubRequests || _closed || _streamDone || _streamError != null) {
-        throw StateError('当前没有活动的网页请求');
+    if (timeout <= Duration.zero) {
+      throw StateError('图源运行时超时或已退出。${_diag()}');
+    }
+    final requestId = ++_nextRequestId;
+    final sessionId = _sessionId;
+    final type = _requestType(message);
+    final rawViewId = message['viewId'] ?? message['id'];
+    final viewId = rawViewId is int ? rawViewId : null;
+    final rawNavId = message['navigationId'];
+    final navigationId = rawNavId is int ? rawNavId : null;
+
+    final wireMessage = <String, dynamic>{
+      ...message,
+      'requestId': requestId,
+      'sessionId': sessionId,
+      'type': type,
+      if (viewId != null) 'viewId': viewId,
+      if (navigationId != null) 'navigationId': navigationId,
+    };
+
+    final completer = Completer<JsonMap>();
+    _pendingSubs[requestId] = _PendingSubRequest(
+      requestId: requestId,
+      sessionId: sessionId,
+      type: type,
+      viewId: viewId,
+      navigationId: navigationId,
+      completer: completer,
+    );
+
+    var writeCompleted = false;
+    try {
+      await write(wireMessage, timeout: timeout);
+      writeCompleted = true;
+      return await completer.future.timeout(timeout);
+    } catch (_) {
+      final removed = _pendingSubs.remove(requestId);
+      if (removed != null && writeCompleted && !_closed && !_streamDone) {
+        _orphanUnnumberedReplies++;
       }
-      if (timeout <= Duration.zero) {
-        throw StateError('图源运行时超时或已退出。${_diag()}');
-      }
-      final completer = Completer<JsonMap>();
-      _pendingSub = completer;
-      try {
-        await write(message, timeout: timeout);
-        return await completer.future.timeout(timeout);
-      } finally {
-        if (identical(_pendingSub, completer)) {
-          _pendingSub = null;
-        }
-      }
-    });
+      rethrow;
+    } finally {
+      _pendingSubs.remove(requestId);
+    }
   }
 
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
     _acceptingSubRequests = false;
+    _orphanUnnumberedReplies = 0;
     _failAll(StateError('图源运行时超时或已退出。${_diag()}'));
     final sub = _sub;
     _sub = null;
@@ -520,6 +665,8 @@ class ExtensionHost {
           throw StateError('网页请求与图源不匹配');
         }
         final viewId = reply['id'];
+        final rawNavId = reply['navigationId'];
+        final navigationId = rawNavId is int ? rawNavId : null;
         final webValue = reply['value'];
         final ua = reply['ua'];
         final rawHeaders = reply['headers'];
@@ -537,15 +684,28 @@ class ExtensionHost {
             () => SourceBrowser(
               p.join(home.path, 'webview', '$src-$activeProfile'),
               proxy: desired,
-              onJsCall: (iface, method, args, origin) async {
+              onJsCall: (
+                iface,
+                method,
+                args,
+                origin, {
+                required requestUrl,
+                required isMainFrame,
+                required navigationId,
+              }) async {
                 final subReply = await ipc.sendSubRequest(
                   {
                     'jsCall': true,
+                    'type': 'jsCall',
                     'id': viewId,
+                    'viewId': viewId,
+                    'navigationId': navigationId,
                     'interface': iface,
                     'method': method,
                     'args': args,
                     'origin': origin,
+                    'requestUrl': requestUrl,
+                    'isMainFrame': isMainFrame,
                   },
                   timeout: subRequestTimeout(),
                 );
@@ -554,17 +714,27 @@ class ExtensionHost {
                 }
                 return subReply['jsResult'];
               },
-              onInterceptRequest:
-                  (url, method, headers, isForMainFrame) async {
+              onInterceptRequest: (
+                url,
+                method,
+                headers,
+                isForMainFrame, {
+                required navigationId,
+                required mainFrameReliable,
+              }) async {
                 try {
                   final subReply = await ipc.sendSubRequest(
                     {
                       'intercept': true,
+                      'type': 'intercept',
                       'id': viewId,
+                      'viewId': viewId,
+                      'navigationId': navigationId,
                       'url': url,
                       'method': method,
                       'headers': headers,
                       'isForMainFrame': isForMainFrame,
+                      'mainFrameReliable': mainFrameReliable,
                     },
                     timeout: subRequestTimeout(),
                   );
@@ -586,17 +756,20 @@ class ExtensionHost {
             switch (reply['web']) {
               case 'load':
                 return view.load(
-                    Uri.parse(webValue),
-                    effectiveUa,
-                    rawHeaders == null
-                        ? const <String, String>{}
-                        : Map<String, String>.from(rawHeaders as Map));
+                  Uri.parse(webValue),
+                  effectiveUa,
+                  rawHeaders == null
+                      ? const <String, String>{}
+                      : Map<String, String>.from(rawHeaders as Map),
+                  navigationId: navigationId,
+                  mainDocumentAlreadyIntercepted: true,
+                );
               case 'eval':
                 return view.evaluate(webValue);
               case 'stop':
                 return view.stopLoading();
               case 'reload':
-                return view.reload();
+                return view.reload(navigationId: navigationId);
               case 'loadData':
                 final payload = jsonDecode(webValue);
                 if (payload is! Map) {
@@ -620,6 +793,7 @@ class ExtensionHost {
                   encoding: encoding is String && encoding.isNotEmpty
                       ? encoding
                       : 'utf-8',
+                  navigationId: navigationId,
                 );
               case 'postUrl':
                 final payload = jsonDecode(webValue);
@@ -638,11 +812,12 @@ class ExtensionHost {
                   Uri.parse(rawUrl),
                   postBytes,
                   ua: effectiveUa,
+                  navigationId: navigationId,
                 );
               case 'goBack':
-                return view.goBack();
+                return view.goBack(navigationId: navigationId);
               case 'goForward':
-                return view.goForward();
+                return view.goForward(navigationId: navigationId);
               case 'injectScript':
                 return view.injectScript(webValue);
               default:
