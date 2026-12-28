@@ -58,7 +58,7 @@ void main() {
           '自动检测',
           '阅读偏好',
           '下一步',
-          '内置引擎与数据',
+          '外观与主题',
           '迁移与开始',
           '设置'
         ]) {
@@ -95,7 +95,7 @@ void main() {
         await tester.pumpWidget(
             MaterialApp(key: ValueKey(code), home: const WelcomePage()));
         await tester.pumpAndSettle();
-        for (var step = 0; step < 4; step++) {
+        for (var step = 0; step < 3; step++) {
           await tester.tap(find.text('下一步'.tl));
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull, reason: '$code step $step');
@@ -104,5 +104,50 @@ void main() {
       }
     }
     await tester.binding.setSurfaceSize(null);
+  });
+
+  testWidgets(
+      'welcome uses centered progress and edge actions across resize and scaling',
+      (tester) async {
+    appdata.settings[50] = 'cn';
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final pair in [
+      (const Size(793, 985), 1.0),
+      (const Size(380, 600), 1.3),
+      (const Size(620, 480), 1.5),
+      (const Size(820, 580), 1.0),
+      (const Size(1366, 720), 1.0)
+    ]) {
+      final size = pair.$1;
+      await tester.binding.setSurfaceSize(size);
+      await tester.pumpWidget(MaterialApp(
+          key: ValueKey(size),
+          home: Builder(
+              builder: (context) => MediaQuery(
+                  data: MediaQuery.of(context)
+                      .copyWith(textScaler: TextScaler.linear(pair.$2)),
+                  child: const WelcomePage()))));
+      await tester.pumpAndSettle();
+      expect(find.text('内置引擎'), findsNothing);
+      final mid = size.width / 2;
+      expect(tester.getCenter(find.text('跳过')).dx,
+          greaterThan(mid + size.width * .19));
+      expect(tester.getCenter(find.text('下一步')).dx,
+          greaterThan(mid + size.width * .19));
+      if (find.text('1 / 4').evaluate().isNotEmpty) {
+        expect(tester.getCenter(find.text('1 / 4')).dx, closeTo(mid, 1));
+      }
+      final first = tester.getRect(find.text('原生阅读'));
+      final second = tester.getRect(find.text('自由扩展'));
+      if ((first.top - second.top).abs() > 1) {
+        expect(first.left, closeTo(second.left, 1));
+      }
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.text('下一步'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$size step $i');
+      }
+      expect(find.text('开始使用 Yomihime'), findsOneWidget);
+    }
   });
 }

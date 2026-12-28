@@ -585,7 +585,7 @@ class _SuwayomiAppearanceExtraSectionState
           leading: const _SettingsIconBadge(icon: Icons.rocket_launch_outlined),
           title: const Text('重新查看首次引导'),
           subtitle: Text(
-            isEmbedded ? '重新打开外观、引擎与阅读偏好引导向导' : '重新打开外观、连接与阅读偏好引导向导',
+            isEmbedded ? '重新打开语言、外观与阅读偏好引导' : '重新打开外观、连接与阅读偏好引导向导',
           ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(context, rootNavigator: true).push(

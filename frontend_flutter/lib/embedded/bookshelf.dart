@@ -1875,7 +1875,7 @@ class _Shelf extends State<Bookshelf> {
             : () => _quickRead(b, lib.chapters(b['id'])));
   }
 
-  Widget grid(List<JsonMap> items) {
+  Widget grid(List<JsonMap> items, double width) {
     if (items.isEmpty) return bookList(items);
 
     final snap = _makeShelfSnapshot();
@@ -1885,9 +1885,12 @@ class _Shelf extends State<Bookshelf> {
       _ => 204,
     };
     final double aspectRatio = panoramaCover ? 1.18 : 0.63;
+    // Constrain only the rendered count. Widening the pane restores the preference.
+    final minimum = MediaQuery.textScalerOf(context).scale(panoramaCover ? 146 : 108);
+    final fittingColumns = ((width + 14) / (minimum + 14)).floor().clamp(1, 10);
     final SliverGridDelegate delegate = gridColumns >= 1 && gridColumns <= 10
         ? SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: gridColumns,
+            crossAxisCount: gridColumns.clamp(1, fittingColumns),
             mainAxisSpacing: 14,
             crossAxisSpacing: 14,
             childAspectRatio: aspectRatio)
@@ -3491,7 +3494,7 @@ class _Shelf extends State<Bookshelf> {
                         }))));
   }
 
-  PreferredSizeWidget _appBar(List<JsonMap> visibleBooks) {
+  PreferredSizeWidget _appBar(List<JsonMap> visibleBooks, double width) {
     final cs = Theme.of(context).colorScheme;
     final selecting = _selectMode || _selectHistory;
     final list = lib.option('ui.viewMode') == 'list';
@@ -3745,24 +3748,15 @@ class _Shelf extends State<Bookshelf> {
                     }))
             : null,
         title: Row(children: [
-          Text(selecting
+          Flexible(child: Text(selecting
               ? '已选 ${_selectMode ? _selectedBooks.length : _historyIds.length}'
-              : titles[tab].tl),
-          if (!selecting)
+              : titles[tab].tl, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          if (!selecting && (lib.downloadedOnly || prefs.incognitoMode))
             Flexible(
                 child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(children: [
                       const SizedBox(width: 8),
-                      classicMetaPill(
-                        context,
-                        '内置引擎',
-                        bg: const Color(0xFF1F4E29).withValues(alpha: 0.7),
-                        fg: const Color(0xFF81C784),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 2.5),
-                      ),
-                      const SizedBox(width: 6),
                       if (lib.downloadedOnly)
                         InkWell(
                             onTap: () => lib.setDownloadedOnly(false),
@@ -3770,6 +3764,8 @@ class _Shelf extends State<Bookshelf> {
                                 message: '关闭仅限已下载',
                                 child: classicMetaPill(context, '仅已下载',
                                     icon: Icons.offline_pin_outlined))),
+                      if (lib.downloadedOnly && prefs.incognitoMode)
+                        const SizedBox(width: 6),
                       if (prefs.incognitoMode)
                         classicMetaPill(context, '无痕',
                             icon: Icons.visibility_off_outlined),
@@ -3778,8 +3774,8 @@ class _Shelf extends State<Bookshelf> {
         actions: [
           ConstrainedBox(
               constraints: BoxConstraints(
-                  maxWidth: (MediaQuery.sizeOf(context).width - 230)
-                      .clamp(120, 760)
+                  maxWidth: (width - (selecting ? 260 : 210))
+                      .clamp(64, 760)
                       .toDouble()),
               child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
@@ -3819,8 +3815,8 @@ class _Shelf extends State<Bookshelf> {
                     ? lib.recent(
                         history: true, deduplicateBooks: true, limit: 8)
                     : const <JsonMap>[];
-                return Scaffold(
-                    appBar: _appBar(books),
+                return LayoutBuilder(builder: (_, bounds) => Scaffold(
+                    appBar: _appBar(books, bounds.maxWidth),
                     body: SafeArea(
                         child: Padding(
                             padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
@@ -3842,13 +3838,13 @@ class _Shelf extends State<Bookshelf> {
                                   child: switch (tab) {
                                 0 => lib.option('ui.viewMode') == 'list'
                                     ? bookList(books)
-                                    : grid(books),
+                                    : grid(books, bounds.maxWidth - 32),
                                 1 => _updatesView(),
                                 2 => _historyView(),
                                 3 => browse(),
                                 _ => _morePage(),
                               }),
-                            ]))));
+                            ])))));
               })));
 }
 

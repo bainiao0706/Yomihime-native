@@ -667,6 +667,25 @@ void main() {
     }
   });
 
+  testWidgets('bookshelf uses its pane width for header and fixed column grids', (tester) async {
+    seedSampleLibrary();
+    lib.setGridColumns(10);
+    await setViewport(tester, const Size(1450, 840));
+    for (final width in [420.0, 790.0, 1400.0]) {
+      await tester.pumpWidget(MaterialApp(home: Center(child: SizedBox(
+        width: width, child: Bookshelf(tab: 0, library: lib)))));
+      await pumpRealIo(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('内置引擎'), findsNothing);
+      expect(tester.getSize(find.text('书架').first).width, greaterThan(30));
+      final grid = tester.widget<GridView>(find.byType(GridView).first);
+      final columns = (grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount).crossAxisCount;
+      expect(columns, width == 1400 ? 10 : lessThan(10));
+      expect(lib.gridColumns, 10);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('updates and history open detail routes, without opening reader',
       (tester) async {
     seedSampleLibrary();
