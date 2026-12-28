@@ -30,9 +30,19 @@ extension _SourceControls on _Shelf {
   }
 
   static bool _isReadOnlyPreference(JsonMap item) {
-    if (item['readOnly'] == true || item['readonly'] == true) return true;
+    if (item['unsupported'] == true ||
+        item['readOnly'] == true ||
+        item['readonly'] == true) {
+      return true;
+    }
     final type = (item['type'] ?? '').toString().toLowerCase();
     return type == 'info' || type == 'readonly' || type == 'readonlyinfo';
+  }
+
+  static bool _isUnsupportedFilter(JsonMap item) {
+    if (item['unsupported'] == true) return true;
+    final type = (item['type'] ?? '').toString().toLowerCase();
+    return type == 'unsupported';
   }
 
   static bool _isGroupFilter(JsonMap item) {
@@ -200,32 +210,54 @@ extension _SourceControls on _Shelf {
                   }
                   return '已检查 ${result.checked} 个，更新 ${result.updated} 个，失败 ${result.errors.length} 个：${result.errors.first}';
                 })),
-        for (final r in lib.repos)
-          ListTile(
-              selected: selected == r['url'],
-              title:
-                  Text(r['url'], maxLines: 2, overflow: TextOverflow.ellipsis),
-              subtitle: Text(r['automatic'] == 1 ? '允许自动更新' : '手动更新'),
-              onTap: () => s.work(() => open(r['url'])),
-              trailing: Wrap(children: [
-                Switch(
-                    value: r['automatic'] == 1,
-                    onChanged: (v) => s.work(() async {
-                          lib.autoUpdate(r['url'], v);
-                          return null;
-                        })),
-                IconButton(
-                    tooltip: '移除仓库',
-                    icon: const Icon(Icons.remove_circle_outline),
-                    onPressed: () {
-                      if (selected == r['url']) {
-                        items = [];
-                        selected = null;
-                        langFilter = '全部';
-                      }
-                      lib.removeRepo(r['url']);
-                    })
-              ])),
+        for (final r in lib.repos) ...[
+          () {
+            final repoUrl = r['url'] as String;
+            final pinnedCount = lib.repoPinnedSigners(repoUrl).length;
+            final baseSubtitle = r['automatic'] == 1 ? '允许自动更新' : '手动更新';
+            return ListTile(
+                selected: selected == repoUrl,
+                title: Text(repoUrl,
+                    maxLines: 2, overflow: TextOverflow.ellipsis),
+                subtitle: Text(pinnedCount > 0
+                    ? '$baseSubtitle · 已固定 $pinnedCount 个签名'
+                    : baseSubtitle),
+                onTap: () => s.work(() => open(repoUrl)),
+                trailing: Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: '可信签名指纹',
+                          icon: Icon(
+                            Icons.verified_user_outlined,
+                            color: pinnedCount > 0 ? errorScheme.primary : null,
+                          ),
+                          onPressed: () async {
+                            final changed =
+                                await _showRepoSignerPinDialog(repoUrl);
+                            if (changed && s.mounted) s.update();
+                          }),
+                      Switch(
+                          value: r['automatic'] == 1,
+                          onChanged: (v) => s.work(() async {
+                                lib.autoUpdate(repoUrl, v);
+                                return null;
+                              })),
+                      IconButton(
+                          tooltip: '移除仓库',
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: () {
+                            if (selected == repoUrl) {
+                              items = [];
+                              selected = null;
+                              langFilter = '全部';
+                            }
+                            lib.removeRepo(repoUrl);
+                          })
+                    ]));
+          }(),
+        ],
         if (selected != null) ...[
           const Divider(),
           TextFormField(
@@ -422,6 +454,114 @@ extension _SourceControls on _Shelf {
         ),
       );
 
+  Widget _statusTag(String label) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: cs.onSurfaceVariant,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  Widget _unsupportedFilterRow(JsonMap item) {
+    final cs = Theme.of(context).colorScheme;
+    final name = (item['name'] ?? '').toString().trim();
+    final filterClass =
+        (item['filterClass'] ?? item['class'] ?? '').toString().trim();
+    final summary = (item['summary'] ?? '').toString().trim();
+    final details = <String>[
+      if (filterClass.isNotEmpty) filterClass,
+      if (summary.isNotEmpty) summary,
+    ];
+    return IgnorePointer(
+      child: Container(
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.6)),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.block_outlined, size: 18, color: cs.onSurfaceVariant),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        name.isEmpty ? '未命名筛选项' : name,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                      ),
+                      _statusTag('暂不支持此筛选类型'),
+                    ],
+                  ),
+                  if (details.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        details.join('\n'),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              height: 1.35,
+                            ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _showRepoSignerPinDialog(String repo) async {
+    final initialPins = lib.repoPinnedSigners(repo);
+    final pkgRows = lib.rows(
+      'SELECT pkg FROM packages WHERE repo=? ORDER BY pkg',
+      [repo],
+    );
+    final seen = <String>{};
+    final suggestions = <({String label, String fingerprint})>[];
+    for (final row in pkgRows) {
+      final pkg = (row['pkg'] ?? '').toString().trim();
+      if (pkg.isEmpty) continue;
+      for (final fp in lib.packagePinnedSigners(repo, pkg)) {
+        if (fp.isEmpty || !seen.add(fp)) continue;
+        suggestions.add((label: pkg, fingerprint: fp));
+      }
+    }
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _RepoSignerPinDialog(
+        repo: repo,
+        initialPins: initialPins,
+        installedSuggestions: suggestions,
+        onSave: (pins) => lib.pinRepoSigners(repo, pins),
+      ),
+    );
+    return changed == true;
+  }
+
   Widget optionControl(
       JsonMap item, dynamic value, void Function(dynamic) change,
       {bool hideEcho = false}) {
@@ -444,10 +584,48 @@ extension _SourceControls on _Shelf {
 
     if (_isReadOnlyPreference(item)) {
       final valueText = value?.toString().trim() ?? '';
+      final isUnsupported = item['unsupported'] == true;
+      final prefClass =
+          (item['preferenceClass'] ?? item['class'] ?? '').toString().trim();
       final details = <String>[
+        if (isUnsupported)
+          prefClass.isNotEmpty
+              ? '暂不支持此设置项类型（$prefClass）'
+              : '暂不支持此设置项类型',
         if (summary != null) summary,
         if (valueText.isNotEmpty && valueText != summary) valueText,
       ];
+      if (isUnsupported) {
+        final cs = Theme.of(context).colorScheme;
+        return IgnorePointer(
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.block_outlined, color: cs.onSurfaceVariant),
+            title: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  name.isEmpty ? '未命名设置项' : name,
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+                _statusTag('只读 / 暂不支持'),
+              ],
+            ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                details.join('\n'),
+                style: TextStyle(
+                  color: cs.onSurfaceVariant,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
       return ListTile(
         contentPadding: EdgeInsets.zero,
         leading: const Icon(Icons.info_outline),
@@ -545,6 +723,8 @@ extension _SourceControls on _Shelf {
                   change(next);
                 })
         ]);
+      case 'unsupported':
+        return _unsupportedFilterRow(item);
       default:
         if (name.isEmpty && summary == null) return const Divider();
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -567,6 +747,9 @@ extension _SourceControls on _Shelf {
     _PanelState s,
   ) {
     Widget buildSingle(JsonMap item) {
+      if (_isUnsupportedFilter(item)) {
+        return _unsupportedFilterRow(item);
+      }
       if (_isGroupFilter(item)) {
         final children = _groupChildren(item);
         final changedCount =
@@ -2253,6 +2436,217 @@ extension _SourceControls on _Shelf {
           );
         },
       ),
+    );
+  }
+}
+
+class _RepoSignerPinDialog extends StatefulWidget {
+  const _RepoSignerPinDialog({
+    required this.repo,
+    required this.initialPins,
+    required this.installedSuggestions,
+    required this.onSave,
+  });
+
+  final String repo;
+  final List<String> initialPins;
+  final List<({String label, String fingerprint})> installedSuggestions;
+  final void Function(List<String> signers) onSave;
+
+  @override
+  State<_RepoSignerPinDialog> createState() => _RepoSignerPinDialogState();
+}
+
+class _RepoSignerPinDialogState extends State<_RepoSignerPinDialog> {
+  late final TextEditingController _controller;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialPins.join('\n'));
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  static ({List<String> pins, String? error}) _parseInput(String raw) {
+    final tokens = raw.split(RegExp(r'[,\uFF0C\r\n]+'));
+    final result = <String>{};
+    for (final token in tokens) {
+      final trimmed = token.trim();
+      if (trimmed.isEmpty) continue;
+      final normalized =
+          trimmed.replaceAll(RegExp(r'[:\s]+'), '').toLowerCase();
+      if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) {
+        return (
+          pins: const [],
+          error: '无效的 SHA-256 指纹（需为 64 位十六进制字符）：$trimmed',
+        );
+      }
+      result.add(normalized);
+    }
+    return (pins: result.toList()..sort(), error: null);
+  }
+
+  static String _shortFingerprint(String fp) =>
+      fp.length > 16 ? '${fp.substring(0, 8)}…${fp.substring(fp.length - 6)}' : fp;
+
+  void _appendSuggestion(String fp) {
+    final currentLines = _controller.text
+        .split(RegExp(r'[,\uFF0C\r\n]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final alreadyPresent = currentLines.any(
+      (line) =>
+          line.replaceAll(RegExp(r'[:\s]+'), '').toLowerCase() ==
+          fp.toLowerCase(),
+    );
+    if (!alreadyPresent) {
+      currentLines.add(fp);
+      _controller.text = currentLines.join('\n');
+      _controller.selection = TextSelection.collapsed(
+        offset: _controller.text.length,
+      );
+    }
+    if (_error != null) {
+      setState(() => _error = null);
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _save() {
+    final parsed = _parseInput(_controller.text);
+    if (parsed.error != null) {
+      setState(() => _error = parsed.error);
+      return;
+    }
+    try {
+      widget.onSave(parsed.pins);
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      setState(() => _error = '$e');
+    }
+  }
+
+  void _clear() {
+    try {
+      widget.onSave(const []);
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      setState(() => _error = '$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return AlertDialog(
+      title: const Text('可信签名指纹'),
+      content: SizedBox(
+        width: 500,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                widget.repo,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '可选安全设置：仅在自动更新时校验此处固定的 SHA-256 签名指纹；留空时不会阻止手动安装或更新。',
+                  style: textTheme.bodySmall?.copyWith(height: 1.4),
+                ),
+              ),
+              if (widget.initialPins.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text('当前已固定（${widget.initialPins.length}）',
+                    style: textTheme.labelMedium),
+                const SizedBox(height: 6),
+                for (final pin in widget.initialPins)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: SelectableText(
+                      pin,
+                      style: textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+              ],
+              if (widget.installedSuggestions.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text('来自此仓库已安装插件的签名（点击填入）',
+                    style: textTheme.labelMedium),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final item in widget.installedSuggestions)
+                      Tooltip(
+                        message: item.fingerprint,
+                        child: ActionChip(
+                          avatar: const Icon(Icons.add, size: 16),
+                          label: Text(
+                            '${item.label} (${_shortFingerprint(item.fingerprint)})',
+                          ),
+                          onPressed: () => _appendSuggestion(item.fingerprint),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                controller: _controller,
+                minLines: 2,
+                maxLines: 5,
+                decoration: InputDecoration(
+                  labelText: 'SHA-256 签名指纹（每行或逗号分隔）',
+                  hintText: '64 位十六进制，支持冒号或空格分隔',
+                  errorText: _error,
+                  border: const OutlineInputBorder(),
+                ),
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _clear,
+          child: const Text('清除固定'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _save,
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

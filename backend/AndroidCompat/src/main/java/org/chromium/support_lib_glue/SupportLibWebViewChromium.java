@@ -44,8 +44,25 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
     private final WeakReference<KcefWebViewProvider> mSharedWebViewChromium;
 
     public SupportLibWebViewChromium(WebView webView) {
+        ensureNotWebView2();
         var sharedWebViewChromium = (KcefWebViewProvider)webView.getWebViewProvider();
         mSharedWebViewChromium = new WeakReference<>(sharedWebViewChromium);
+    }
+
+    private static void ensureNotWebView2() {
+        if (SupportLibWebViewChromiumFactory.isUseWebView2()) {
+            throw new UnsupportedOperationException("Not supported on WebView2");
+        }
+    }
+
+    private KcefWebViewProvider requireProvider() {
+        ensureNotWebView2();
+        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
+        if (sharedWebViewChromium == null) {
+            throw new IllegalStateException(
+                    "Support lib method called on WebView that no longer exists.");
+        }
+        return sharedWebViewChromium;
     }
 
     @Override
@@ -54,11 +71,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
                 BoundaryInterfaceReflectionUtil.castToSuppLibClass(
                         VisualStateCallbackBoundaryInterface.class, callbackInvoHandler);
 
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         sharedWebViewChromium.insertVisualStateCallback(
                 requestId,
                 new WebView.VisualStateCallback() {
@@ -99,11 +112,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
             String[] allowedOriginRules,
             /* WebMessageListener */ InvocationHandler listener,
             String worldName) {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         sharedWebViewChromium.addWebMessageListener(
                 jsObjectName,
                 allowedOriginRules,
@@ -123,11 +132,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
             final String[] allowedOriginRules,
             @JavaScriptInjectionTime int injectionEvent,
             String worldName) {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return BoundaryInterfaceReflectionUtil.createInvocationHandlerFor(
                 SupportLibScriptHandlerAdapter.persistentJavascriptHandler(
                         sharedWebViewChromium.addJavaScriptOnEvent(
@@ -139,11 +144,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
 
     @Override
     public int getJavaScriptWorld(String worldName) {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return sharedWebViewChromium.getJavaScriptWorld(worldName);
     }
 
@@ -162,11 +163,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
     @Override
     public /* ScriptHandler */ InvocationHandler addDocumentStartJavaScript(
             final String script, final String[] allowedOriginRules) {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return BoundaryInterfaceReflectionUtil.createInvocationHandlerFor(
                 SupportLibScriptHandlerAdapter.documentStartHandler(
                         sharedWebViewChromium.addDocumentStartJavaScript(
@@ -175,21 +172,13 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
 
     @Override
     public WebViewClient getWebViewClient() {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return sharedWebViewChromium.getWebViewClient();
     }
 
     @Override
     public WebChromeClient getWebChromeClient() {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return sharedWebViewChromium.getWebChromeClient();
     }
 
@@ -216,11 +205,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
 
     @Override
     public /* Profile */ InvocationHandler getProfile() {
-        KcefWebViewProvider sharedWebViewChromium = mSharedWebViewChromium.get();
-        if (sharedWebViewChromium == null) {
-            throw new IllegalStateException(
-                    "Support lib method called on WebView that no longer exists.");
-        }
+        KcefWebViewProvider sharedWebViewChromium = requireProvider();
         return BoundaryInterfaceReflectionUtil.createInvocationHandlerFor(
                 new SupportLibProfile(sharedWebViewChromium.getProfile()));
     }

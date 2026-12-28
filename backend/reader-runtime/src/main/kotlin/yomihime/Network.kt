@@ -9,6 +9,7 @@ import okhttp3.CompressionInterceptor
 import okhttp3.Dispatcher
 import okhttp3.Gzip
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.brotli.Brotli
 import okhttp3.zstd.Zstd
 import java.io.EOFException
@@ -57,9 +58,42 @@ private fun parseProxy(raw: String?): Proxy? {
 
 private const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-private const val CONSERVATIVE_HOST_INTERVAL_MS = 600L
+internal const val DEFAULT_CONSERVATIVE_HOST_INTERVAL_MS = 800L
+internal const val MIN_CONSERVATIVE_HOST_INTERVAL_MS = 100L
+internal const val MAX_CONSERVATIVE_HOST_INTERVAL_MS = 10000L
 private const val RETRY_DELAY_MS = 250L
 private const val HTTP_CACHE_SIZE_BYTES = 5L * 1024L * 1024L
+private val IMAGE_PATH_EXTENSIONS = arrayOf(
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".jxl",
+)
+
+internal fun resolveConservativeIntervalMs(
+    raw: String? = System.getProperty("yomihime.conservativeIntervalMs"),
+): Long = raw?.trim()?.toLongOrNull()
+    ?.coerceIn(MIN_CONSERVATIVE_HOST_INTERVAL_MS, MAX_CONSERVATIVE_HOST_INTERVAL_MS)
+    ?: DEFAULT_CONSERVATIVE_HOST_INTERVAL_MS
+
+internal fun resolveConservativeThrottleImages(
+    raw: String? = System.getProperty("yomihime.conservativeThrottleImages"),
+): Boolean = raw == "true"
+
+internal fun isImageRequest(request: Request): Boolean {
+    if (request.headers("Accept").any { it.contains("image/", ignoreCase = true) }) {
+        return true
+    }
+    val path = request.url.encodedPath.lowercase()
+    return IMAGE_PATH_EXTENSIONS.any { path.endsWith(it) }
+}
+
+internal fun shouldThrottleRequest(
+    request: Request,
+    conservative: Boolean = System.getProperty("yomihime.conservative") == "true",
+    throttleImages: Boolean = resolveConservativeThrottleImages(),
+): Boolean {
+    if (!conservative) return false
+    if (isImageRequest(request) && !throttleImages) return false
+    return true
+}
 
 private fun resolveHttpCacheDir(): File {
     val rootDir = System.getProperty("suwayomi.tachidesk.config.server.rootDir")
@@ -92,10 +126,24 @@ class NetworkHelper(app: Application) {
     private val uaForce: Boolean = System.getProperty("yomihime.uaForce") == "true"
     private val hostScheduleLock = Any()
     private val hostNextAllowedNanos = HashMap<String, Long>()
-    private val minHostIntervalNanos = TimeUnit.MILLISECONDS.toNanos(CONSERVATIVE_HOST_INTERVAL_MS)
 
-    private fun awaitHostSlot(host: String) {
-        if (System.getProperty("yomihime.conservative") != "true") return
+    internal fun awaitHostSlotForRequest(
+        request: Request,
+        conservative: Boolean = System.getProperty("yomihime.conservative") == "true",
+        intervalMs: Long = resolveConservativeIntervalMs(),
+        throttleImages: Boolean = resolveConservativeThrottleImages(),
+    ) {
+        if (!shouldThrottleRequest(request, conservative, throttleImages)) return
+        awaitHostSlot(request.url.host, intervalMs)
+    }
+
+    internal fun awaitHostSlot(
+        host: String,
+        intervalMs: Long = resolveConservativeIntervalMs(),
+    ) {
+        val minIntervalNanos = TimeUnit.MILLISECONDS.toNanos(
+            intervalMs.coerceIn(MIN_CONSERVATIVE_HOST_INTERVAL_MS, MAX_CONSERVATIVE_HOST_INTERVAL_MS),
+        )
         val key = host.lowercase()
         val waitNanos = synchronized(hostScheduleLock) {
             val now = System.nanoTime()
@@ -104,7 +152,7 @@ class NetworkHelper(app: Application) {
             }
             val nextAllowed = hostNextAllowedNanos[key]
             val scheduled = if (nextAllowed == null || nextAllowed - now <= 0L) now else nextAllowed
-            hostNextAllowedNanos[key] = scheduled + minHostIntervalNanos
+            hostNextAllowedNanos[key] = scheduled + minIntervalNanos
             scheduled - now
         }
         if (waitNanos > 0L) {
@@ -143,7 +191,7 @@ class NetworkHelper(app: Application) {
         .addInterceptor(CompressionInterceptor(Zstd, Brotli, Gzip))
         .addInterceptor { chain ->
             val request = chain.request()
-            awaitHostSlot(request.url.host)
+            awaitHostSlotForRequest(request)
             chain.proceed(request)
         }
         .addInterceptor { chain ->

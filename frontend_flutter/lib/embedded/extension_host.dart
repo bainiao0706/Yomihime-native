@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -97,6 +98,183 @@ Stream<String> _boundedLines(
   }
 }
 
+/// Single-reader, serialized-writer IPC channel for an extension worker process.
+///
+/// Ensures `stdout` is read sequentially by a single listener while routing
+/// nested `jsCall` / `intercept` sub-replies during active `web` actions without
+/// interleaving or deadlocking against the outer command loop.
+class WorkerIpcChannel {
+  WorkerIpcChannel({
+    required Stream<String> lines,
+    required Future<void> Function(JsonMap message) writeMessage,
+    String Function()? diagnosticProvider,
+  })  : _writeMessage = writeMessage,
+        _diagnosticProvider = diagnosticProvider {
+    _sub = lines.listen(
+      _onLine,
+      onError: _onError,
+      onDone: _onDone,
+      cancelOnError: false,
+    );
+  }
+
+  final Future<void> Function(JsonMap message) _writeMessage;
+  final String Function()? _diagnosticProvider;
+  final _writeLock = Lock();
+  final _subLock = Lock();
+  final _outerQueue = Queue<JsonMap>();
+  Completer<JsonMap>? _outerWaiter;
+  Completer<JsonMap>? _pendingSub;
+  StreamSubscription<String>? _sub;
+  Object? _streamError;
+  bool _streamDone = false;
+  bool _acceptingSubRequests = false;
+  bool _closed = false;
+
+  static bool _isSubReply(JsonMap message) =>
+      message.containsKey('jsResult') ||
+      message.containsKey('jsError') ||
+      message.containsKey('interceptResult');
+
+  String _diag() => _diagnosticProvider?.call() ?? '';
+
+  void _onLine(String raw) {
+    if (_closed) return;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (e) {
+      _failAll(StateError('图源运行时返回了无效响应。${_diag()}'));
+      return;
+    }
+    if (decoded is! JsonMap) {
+      _failAll(StateError('图源运行时返回了无效响应。${_diag()}'));
+      return;
+    }
+    final pendingSub = _pendingSub;
+    if (pendingSub != null && !pendingSub.isCompleted && _isSubReply(decoded)) {
+      pendingSub.complete(decoded);
+      return;
+    }
+    final waiter = _outerWaiter;
+    if (waiter != null && !waiter.isCompleted) {
+      _outerWaiter = null;
+      waiter.complete(decoded);
+    } else {
+      _outerQueue.addLast(decoded);
+    }
+  }
+
+  void _onError(Object error) {
+    if (_closed) return;
+    _failAll(error);
+  }
+
+  void _onDone() {
+    if (_closed) return;
+    _streamDone = true;
+    _failAll(StateError('图源运行时超时或已退出。${_diag()}'));
+  }
+
+  void _failAll(Object error) {
+    _streamError ??= error;
+    final pendingSub = _pendingSub;
+    if (pendingSub != null && !pendingSub.isCompleted) {
+      pendingSub.completeError(error);
+    }
+    final waiter = _outerWaiter;
+    if (waiter != null && !waiter.isCompleted) {
+      _outerWaiter = null;
+      waiter.completeError(error);
+    }
+  }
+
+  Future<void> write(JsonMap message, {required Duration timeout}) =>
+      _writeLock.synchronized(() async {
+        if (_closed) {
+          throw StateError('图源运行时超时或已退出。${_diag()}');
+        }
+        await _writeMessage(message).timeout(timeout);
+      });
+
+  Future<JsonMap> readNext({required Duration timeout}) async {
+    if (_outerQueue.isNotEmpty) {
+      return _outerQueue.removeFirst();
+    }
+    final err = _streamError;
+    if (err != null) {
+      throw err;
+    }
+    if (_streamDone || _closed) {
+      throw StateError('图源运行时超时或已退出。${_diag()}');
+    }
+    final waiter = Completer<JsonMap>();
+    _outerWaiter = waiter;
+    try {
+      return await waiter.future.timeout(timeout);
+    } finally {
+      if (identical(_outerWaiter, waiter)) {
+        _outerWaiter = null;
+      }
+    }
+  }
+
+  void beginWebAction() {
+    _acceptingSubRequests = true;
+  }
+
+  Future<void> endWebAction({Duration drainTimeout = const Duration(seconds: 2)}) async {
+    _acceptingSubRequests = false;
+    try {
+      await _subLock.synchronized(() async {}).timeout(drainTimeout);
+    } on TimeoutException {
+      final pendingSub = _pendingSub;
+      if (pendingSub != null && !pendingSub.isCompleted) {
+        pendingSub.completeError(StateError('WebView 子请求等待超时'));
+      }
+    }
+  }
+
+  Future<JsonMap> sendSubRequest(
+    JsonMap message, {
+    required Duration timeout,
+  }) {
+    if (!_acceptingSubRequests || _closed || _streamDone || _streamError != null) {
+      return Future<JsonMap>.error(StateError('当前没有活动的网页请求'));
+    }
+    return _subLock.synchronized(() async {
+      if (!_acceptingSubRequests || _closed || _streamDone || _streamError != null) {
+        throw StateError('当前没有活动的网页请求');
+      }
+      if (timeout <= Duration.zero) {
+        throw StateError('图源运行时超时或已退出。${_diag()}');
+      }
+      final completer = Completer<JsonMap>();
+      _pendingSub = completer;
+      try {
+        await write(message, timeout: timeout);
+        return await completer.future.timeout(timeout);
+      } finally {
+        if (identical(_pendingSub, completer)) {
+          _pendingSub = null;
+        }
+      }
+    });
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _acceptingSubRequests = false;
+    _failAll(StateError('图源运行时超时或已退出。${_diag()}'));
+    final sub = _sub;
+    _sub = null;
+    if (sub != null) {
+      await sub.cancel().catchError((_) {});
+    }
+  }
+}
+
 /// A private pipe to a process that only hosts extension code. No listening port.
 class ExtensionHost {
   ExtensionHost(
@@ -106,6 +284,8 @@ class ExtensionHost {
     this.proxyProvider,
     this.userAgentProvider,
     this.conservativeProvider,
+    this.conservativeIntervalMsProvider,
+    this.conservativeThrottleImagesProvider,
     this.onDiagnostic,
   }) : bundle = bundle ??
             p.join(
@@ -116,6 +296,8 @@ class ExtensionHost {
   final String? Function()? proxyProvider;
   final ({String ua, bool force}) Function()? userAgentProvider;
   final bool Function()? conservativeProvider;
+  final int Function()? conservativeIntervalMsProvider;
+  final bool Function()? conservativeThrottleImagesProvider;
   final void Function(String line)? onDiagnostic;
   final _lock = Lock();
   final _loaded = <String, List<JsonMap>>{};
@@ -126,12 +308,84 @@ class ExtensionHost {
   String _activeUa = '';
   bool _activeUaForce = false;
   bool _activeConservative = false;
+  int _activeConservativeIntervalMs = 800;
+  bool _activeConservativeThrottleImages = false;
   bool _workerExited = false;
-  StreamIterator<String>? _lines;
+  WorkerIpcChannel? _ipc;
   StreamSubscription<String>? _stderrSub;
   String _diagnostic = '';
 
+  static int clampConservativeIntervalMs(int value) => value.clamp(100, 10000);
+
   bool _effectiveConservative() => conservativeProvider?.call() ?? false;
+  int _effectiveConservativeIntervalMs() =>
+      clampConservativeIntervalMs(conservativeIntervalMsProvider?.call() ?? 800);
+  bool _effectiveConservativeThrottleImages() =>
+      conservativeThrottleImagesProvider?.call() ?? false;
+
+  /// Builds JVM launch arguments for the worker process.
+  List<String> buildJvmArgs({
+    required String? proxy,
+    required ({String ua, bool force}) uaConfig,
+    required bool conservative,
+    required int conservativeIntervalMs,
+    required bool conservativeThrottleImages,
+  }) {
+    final clampedInterval = clampConservativeIntervalMs(conservativeIntervalMs);
+    return [
+      '-Dfile.encoding=UTF-8',
+      '-Dstdout.encoding=UTF-8',
+      '-XX:TieredStopAtLevel=1',
+      '-Xmx512m',
+      '-Dsuwayomi.tachidesk.config.server.rootDir=${home.path}',
+      if (proxy != null) '-Dyomihime.proxy=$proxy',
+      if (uaConfig.ua.isNotEmpty) '-Dyomihime.ua=${uaConfig.ua}',
+      if (uaConfig.ua.isNotEmpty && uaConfig.force) '-Dyomihime.uaForce=true',
+      if (conservative) '-Dyomihime.conservative=true',
+      '-Dyomihime.conservativeIntervalMs=$clampedInterval',
+      '-Dyomihime.conservativeThrottleImages=$conservativeThrottleImages',
+      '-cp',
+      p.join(bundle, 'lib', '*'),
+      'yomihime.WorkerKt',
+    ];
+  }
+
+  /// Returns the current clamped conservative-mode configuration from providers.
+  ({bool enabled, int intervalMs, bool throttleImages})
+      effectiveConservativeConfig() => (
+            enabled: _effectiveConservative(),
+            intervalMs: _effectiveConservativeIntervalMs(),
+            throttleImages: _effectiveConservativeThrottleImages(),
+          );
+
+  /// Returns `true` when the active worker must be restarted for the desired config.
+  bool shouldRestartWorker({
+    required String? desiredProxy,
+    required ({String ua, bool force}) uaConfig,
+    required bool conservative,
+    required int conservativeIntervalMs,
+    required bool conservativeThrottleImages,
+    String? profileId,
+    bool? hasActiveWorker,
+    String? activeProxy,
+    String? activeUa,
+    bool? activeUaForce,
+    bool? activeConservative,
+    int? activeConservativeIntervalMs,
+    bool? activeConservativeThrottleImages,
+  }) {
+    if (!(hasActiveWorker ?? (_worker != null))) return false;
+    return _workerExited ||
+        (profileId != null && profile != profileId) ||
+        (activeProxy ?? _activeProxy) != desiredProxy ||
+        (activeUa ?? _activeUa) != uaConfig.ua ||
+        (activeUaForce ?? _activeUaForce) != uaConfig.force ||
+        (activeConservative ?? _activeConservative) != conservative ||
+        (activeConservativeIntervalMs ?? _activeConservativeIntervalMs) !=
+            conservativeIntervalMs ||
+        (activeConservativeThrottleImages ?? _activeConservativeThrottleImages) !=
+            conservativeThrottleImages;
+  }
 
   ({String ua, bool force}) _effectiveUserAgentConfig() {
     final cfg = userAgentProvider?.call();
@@ -164,12 +418,15 @@ class ExtensionHost {
     final desired = sanitizeWebViewProxy(proxyProvider?.call());
     final uaCfg = _effectiveUserAgentConfig();
     final conservative = _effectiveConservative();
-    if (_worker != null &&
-        (_workerExited ||
-            _activeProxy != desired ||
-            _activeUa != uaCfg.ua ||
-            _activeUaForce != uaCfg.force ||
-            _activeConservative != conservative)) {
+    final conservativeIntervalMs = _effectiveConservativeIntervalMs();
+    final conservativeThrottleImages = _effectiveConservativeThrottleImages();
+    if (shouldRestartWorker(
+      desiredProxy: desired,
+      uaConfig: uaCfg,
+      conservative: conservative,
+      conservativeIntervalMs: conservativeIntervalMs,
+      conservativeThrottleImages: conservativeThrottleImages,
+    )) {
       await _stop();
     }
     if (_worker == null) {
@@ -181,20 +438,13 @@ class ExtensionHost {
       _diagnostic = '';
       final worker = await Process.start(
           java,
-          [
-            '-Dfile.encoding=UTF-8',
-            '-Dstdout.encoding=UTF-8',
-            '-XX:TieredStopAtLevel=1',
-            '-Xmx512m',
-            '-Dsuwayomi.tachidesk.config.server.rootDir=${home.path}',
-            if (desired != null) '-Dyomihime.proxy=$desired',
-            if (uaCfg.ua.isNotEmpty) '-Dyomihime.ua=${uaCfg.ua}',
-            if (uaCfg.ua.isNotEmpty && uaCfg.force) '-Dyomihime.uaForce=true',
-            if (conservative) '-Dyomihime.conservative=true',
-            '-cp',
-            p.join(bundle, 'lib', '*'),
-            'yomihime.WorkerKt',
-          ],
+          buildJvmArgs(
+            proxy: desired,
+            uaConfig: uaCfg,
+            conservative: conservative,
+            conservativeIntervalMs: conservativeIntervalMs,
+            conservativeThrottleImages: conservativeThrottleImages,
+          ),
           workingDirectory: home.path,
           mode: ProcessStartMode.normal);
       _worker = worker;
@@ -202,6 +452,8 @@ class ExtensionHost {
       _activeUa = uaCfg.ua;
       _activeUaForce = uaCfg.force;
       _activeConservative = conservative;
+      _activeConservativeIntervalMs = conservativeIntervalMs;
+      _activeConservativeThrottleImages = conservativeThrottleImages;
       _workerExited = false;
       unawaited(worker.exitCode.then((_) {
         if (identical(_worker, worker)) _workerExited = true;
@@ -221,12 +473,20 @@ class ExtensionHost {
         },
         onError: (_) {},
       );
-      _lines = StreamIterator(_boundedLines(
-        worker.stdout,
-        maxBytes: _maxStdoutLineBytes,
-        truncateOnOverflow: false,
-      ));
+      _ipc = WorkerIpcChannel(
+        lines: _boundedLines(
+          worker.stdout,
+          maxBytes: _maxStdoutLineBytes,
+          truncateOnOverflow: false,
+        ),
+        writeMessage: (message) async {
+          worker.stdin.add(utf8.encode('${jsonEncode(message)}\n'));
+          await worker.stdin.flush();
+        },
+        diagnosticProvider: () => _diagnostic,
+      );
     }
+    final ipc = _ipc!;
     final activeProfile = profileId ?? profile;
     late JsonMap reply;
     final views = <int, SourceBrowser>{};
@@ -241,17 +501,16 @@ class ExtensionHost {
         return remaining;
       }
 
-      _worker!.stdin.add(utf8.encode('${jsonEncode(request)}\n'));
-      await _worker!.stdin.flush().timeout(remainingTimeout());
-      while (true) {
+      Duration subRequestTimeout() {
         final remaining = remainingTimeout();
-        if (!await _lines!.moveNext().timeout(remaining)) {
-          throw StateError('图源运行时超时或已退出。$_diagnostic');
-        }
-        final decoded = jsonDecode(_lines!.current);
-        if (decoded is! JsonMap) {
-          throw StateError('图源运行时返回了无效响应。$_diagnostic');
-        }
+        return remaining < const Duration(seconds: 10)
+            ? remaining
+            : const Duration(seconds: 10);
+      }
+
+      await ipc.write(request, timeout: remainingTimeout());
+      while (true) {
+        final decoded = await ipc.readNext(timeout: remainingTimeout());
         reply = decoded;
         if (reply['web'] == null) break;
         final src = request['source'];
@@ -271,12 +530,54 @@ class ExtensionHost {
           throw StateError('网页请求参数无效');
         }
         final ack = <String, dynamic>{};
+        ipc.beginWebAction();
         try {
           final view = views.putIfAbsent(
-              viewId,
-              () => SourceBrowser(
-                  p.join(home.path, 'webview', '$src-$activeProfile'),
-                  proxy: desired));
+            viewId,
+            () => SourceBrowser(
+              p.join(home.path, 'webview', '$src-$activeProfile'),
+              proxy: desired,
+              onJsCall: (iface, method, args, origin) async {
+                final subReply = await ipc.sendSubRequest(
+                  {
+                    'jsCall': true,
+                    'id': viewId,
+                    'interface': iface,
+                    'method': method,
+                    'args': args,
+                    'origin': origin,
+                  },
+                  timeout: subRequestTimeout(),
+                );
+                if (subReply['jsError'] != null) {
+                  throw StateError(subReply['jsError'].toString());
+                }
+                return subReply['jsResult'];
+              },
+              onInterceptRequest:
+                  (url, method, headers, isForMainFrame) async {
+                try {
+                  final subReply = await ipc.sendSubRequest(
+                    {
+                      'intercept': true,
+                      'id': viewId,
+                      'url': url,
+                      'method': method,
+                      'headers': headers,
+                      'isForMainFrame': isForMainFrame,
+                    },
+                    timeout: subRequestTimeout(),
+                  );
+                  final result = subReply['interceptResult'];
+                  if (result is JsonMap) return result;
+                  if (result is Map) return Map<String, dynamic>.from(result);
+                  return null;
+                } catch (_) {
+                  return null;
+                }
+              },
+            ),
+          );
           final replyUa = _sanitizeUa((ua as String?) ?? '');
           final effectiveUa = (uaCfg.force && uaCfg.ua.isNotEmpty)
               ? uaCfg.ua
@@ -340,6 +641,8 @@ class ExtensionHost {
                 );
               case 'goBack':
                 return view.goBack();
+              case 'goForward':
+                return view.goForward();
               case 'injectScript':
                 return view.injectScript(webValue);
               default:
@@ -353,7 +656,8 @@ class ExtensionHost {
                   webAction == 'reload' ||
                   webAction == 'loadData' ||
                   webAction == 'postUrl' ||
-                  webAction == 'goBack') &&
+                  webAction == 'goBack' ||
+                  webAction == 'goForward') &&
               (effectiveTimeout - watch.elapsed) > const Duration(seconds: 3)) {
             try {
               final rawMeta = await view
@@ -378,9 +682,10 @@ class ExtensionHost {
           }
         } catch (e) {
           ack['error'] = e.toString();
+        } finally {
+          await ipc.endWebAction();
         }
-        _worker!.stdin.add(utf8.encode('${jsonEncode(ack)}\n'));
-        await _worker!.stdin.flush().timeout(remainingTimeout());
+        await ipc.write(ack, timeout: remainingTimeout());
       }
     } catch (_) {
       await _stop();
@@ -541,13 +846,16 @@ class ExtensionHost {
       final desired = sanitizeWebViewProxy(proxyProvider?.call());
       final uaCfg = _effectiveUserAgentConfig();
       final conservative = _effectiveConservative();
-      if (_worker != null &&
-          (_workerExited ||
-              profile != profileId ||
-              _activeProxy != desired ||
-              _activeUa != uaCfg.ua ||
-              _activeUaForce != uaCfg.force ||
-              _activeConservative != conservative)) {
+      final conservativeIntervalMs = _effectiveConservativeIntervalMs();
+      final conservativeThrottleImages = _effectiveConservativeThrottleImages();
+      if (shouldRestartWorker(
+        desiredProxy: desired,
+        uaConfig: uaCfg,
+        conservative: conservative,
+        conservativeIntervalMs: conservativeIntervalMs,
+        conservativeThrottleImages: conservativeThrottleImages,
+        profileId: profileId,
+      )) {
         await _stop();
       }
       profile = profileId;
@@ -575,11 +883,13 @@ class ExtensionHost {
     _activeUa = '';
     _activeUaForce = false;
     _activeConservative = false;
+    _activeConservativeIntervalMs = 800;
+    _activeConservativeThrottleImages = false;
     _workerExited = false;
     _loaded.clear();
     _sessions.clear();
-    final lines = _lines;
-    _lines = null;
+    final ipc = _ipc;
+    _ipc = null;
     final stderrSub = _stderrSub;
     _stderrSub = null;
     try {
@@ -598,7 +908,9 @@ class ExtensionHost {
         }
       }
     } finally {
-      unawaited(lines?.cancel().catchError((_) {}));
+      if (ipc != null) {
+        unawaited(ipc.close().catchError((_) {}));
+      }
       unawaited(stderrSub?.cancel().catchError((_) {}));
     }
   }

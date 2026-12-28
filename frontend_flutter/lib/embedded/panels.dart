@@ -1273,11 +1273,14 @@ extension _Controls on _Shelf {
     });
   }
 
-  Future<bool> _showLegacyDavPreviewDialog(JsonMap preview) async {
-    if (!mounted) return false;
+  Future<({bool mergeExisting, bool importNotes, bool importTracks})?>
+      _showLegacyDavPreviewDialog(JsonMap preview) async {
+    if (!mounted) return null;
     final total = (preview['total'] as num?)?.toInt() ?? 0;
     final newBooks = (preview['newBooks'] as num?)?.toInt() ?? 0;
     final existingBooks = (preview['existingBooks'] as num?)?.toInt() ?? 0;
+    final notesCount = (preview['notesCount'] as num?)?.toInt() ?? 0;
+    final tracksCount = (preview['tracksCount'] as num?)?.toInt() ?? 0;
     final conflicts = (preview['conflicts'] as List? ?? const [])
         .whereType<JsonMap>()
         .toList();
@@ -1285,95 +1288,141 @@ extension _Controls on _Shelf {
         .map((e) => e.toString())
         .toList();
     final scheme = Theme.of(context).colorScheme;
-    final confirmed = await showDialog<bool>(
+    var mergeExisting = false;
+    var importNotes = true;
+    var importTracks = true;
+    return showDialog<
+        ({bool mergeExisting, bool importNotes, bool importTracks})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('预览旧版 WebDAV 迁移'),
-        content: SizedBox(
-          width: 520,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: scheme.secondaryContainer,
-                    borderRadius: BorderRadius.circular(8),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('预览旧版 WebDAV 迁移'),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: scheme.secondaryContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '迁移前会自动创建本地备份，且不会修改或删除远端 yomihime_sync.tachibk',
+                      style: TextStyle(color: scheme.onSecondaryContainer),
+                    ),
                   ),
-                  child: Text(
-                    '迁移前会自动创建本地备份，且不会修改或删除远端 yomihime_sync.tachibk',
-                    style: TextStyle(color: scheme.onSecondaryContainer),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    Chip(label: Text('总计：$total')),
-                    Chip(label: Text('将新增：$newBooks')),
-                    Chip(label: Text('本地已存在：$existingBooks')),
-                    Chip(label: Text('冲突跳过：${conflicts.length}')),
-                  ],
-                ),
-                if (skippedFields.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  const Text('不迁移 / 跳过字段',
-                      style: TextStyle(fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
                   Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
-                      for (final field in skippedFields)
+                      Chip(label: Text('总计：$total')),
+                      Chip(label: Text('将新增：$newBooks')),
+                      Chip(label: Text('本地已存在：$existingBooks')),
+                      Chip(label: Text('含备注：$notesCount')),
+                      Chip(label: Text('含追踪：$tracksCount')),
+                      if (conflicts.isNotEmpty)
                         Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text(_syncFieldLabel(field)),
+                          label: Text(
+                            mergeExisting
+                                ? '将合并：${conflicts.length}'
+                                : '冲突跳过：${conflicts.length}',
+                          ),
                         ),
                     ],
                   ),
-                ],
-                if (conflicts.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('冲突列表（共 ${conflicts.length} 项）',
-                      style: const TextStyle(fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  for (final c in conflicts)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Text(
-                        '• ${c['title'] ?? ''}（图源 ${c['source'] ?? ''}）：${c['reason'] ?? '本地已存在，将跳过'}',
-                        style: Theme.of(ctx).textTheme.bodySmall,
-                      ),
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text('合并已有作品（不覆盖现有备注/追踪）'),
+                    value: mergeExisting,
+                    onChanged: (v) =>
+                        setDialogState(() => mergeExisting = v ?? false),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text('导入备注'),
+                    value: importNotes,
+                    onChanged: (v) =>
+                        setDialogState(() => importNotes = v ?? true),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text('导入追踪绑定'),
+                    value: importTracks,
+                    onChanged: (v) =>
+                        setDialogState(() => importTracks = v ?? true),
+                  ),
+                  if (skippedFields.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text('不迁移 / 跳过字段',
+                        style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final field in skippedFields)
+                          Chip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(_syncFieldLabel(field)),
+                          ),
+                      ],
                     ),
+                  ],
+                  if (conflicts.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text('冲突列表（共 ${conflicts.length} 项）',
+                        style: const TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    for (final c in conflicts)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Text(
+                          '• ${c['title'] ?? ''}（图源 ${c['source'] ?? ''}）：${c['reason'] ?? '本地已存在，可选择合并或跳过'}',
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                      ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, (
+                mergeExisting: mergeExisting,
+                importNotes: importNotes,
+                importTracks: importTracks,
+              )),
+              child: const Text('确认迁移'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认迁移'),
-          ),
-        ],
       ),
     );
-    return confirmed == true;
   }
 
   Future<void> _showLegacyDavResultDialog(JsonMap result) async {
     if (!mounted) return;
     final backupPath = (result['backupPath'] ?? '').toString();
     final added = (result['added'] as num?)?.toInt() ?? 0;
+    final merged = (result['merged'] as num?)?.toInt() ?? 0;
     final skipped = (result['skipped'] as num?)?.toInt() ?? 0;
+    final notesRestored = (result['notesRestored'] as num?)?.toInt() ?? 0;
+    final tracksRestored = (result['tracksRestored'] as num?)?.toInt() ?? 0;
     final skippedReasons = (result['skippedReasons'] as List? ?? const [])
         .map((e) => e.toString())
         .toList();
@@ -1393,7 +1442,10 @@ extension _Controls on _Shelf {
                   runSpacing: 8,
                   children: [
                     Chip(label: Text('新增：$added')),
+                    Chip(label: Text('合并：$merged')),
                     Chip(label: Text('跳过：$skipped')),
+                    Chip(label: Text('恢复备注：$notesRestored')),
+                    Chip(label: Text('恢复追踪：$tracksRestored')),
                   ],
                 ),
                 const SizedBox(height: 12),
@@ -1406,7 +1458,7 @@ extension _Controls on _Shelf {
                 ),
                 if (skippedReasons.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  Text('跳过原因（${skippedReasons.length}）',
+                  Text('跳过 / 保留说明（${skippedReasons.length}）',
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
                   for (final reason in skippedReasons)
@@ -1701,17 +1753,31 @@ extension _Controls on _Shelf {
                               onPressed: () => s.work(() async {
                                 final preview =
                                     await lib.previewLegacyDavMigration();
-                                final confirmed =
+                                final opts =
                                     await _showLegacyDavPreviewDialog(preview);
-                                if (!confirmed) return null;
+                                if (opts == null) return null;
                                 final result = await lib.migrateLegacyDavSync(
-                                    confirmed: true);
+                                  confirmed: true,
+                                  mergeExisting: opts.mergeExisting,
+                                  importNotes: opts.importNotes,
+                                  importTracks: opts.importTracks,
+                                );
                                 await _showLegacyDavResultDialog(result);
                                 final added =
                                     (result['added'] as num?)?.toInt() ?? 0;
+                                final merged =
+                                    (result['merged'] as num?)?.toInt() ?? 0;
                                 final skipped =
                                     (result['skipped'] as num?)?.toInt() ?? 0;
-                                return '旧版迁移完成：新增 $added 本，跳过 $skipped 项';
+                                final notesRestored =
+                                    (result['notesRestored'] as num?)
+                                            ?.toInt() ??
+                                        0;
+                                final tracksRestored =
+                                    (result['tracksRestored'] as num?)
+                                            ?.toInt() ??
+                                        0;
+                                return '旧版迁移完成：新增 $added 本，合并 $merged 本，跳过 $skipped 项（恢复备注 $notesRestored 条，追踪 $tracksRestored 条）';
                               }),
                             ),
                           ),
@@ -2671,7 +2737,8 @@ extension _Controls on _Shelf {
                 ]);
           }),
         ],
-        if (cbz.isNotEmpty) _heading('KOReader · 请确保压缩包文件名唯一'),
+        if (cbz.isNotEmpty)
+          _heading('KOReader · 支持文件名或内容哈希匹配（文件名模式需压缩包唯一）'),
         for (final c in cbz)
           ListTile(
               title: Text(c['name']),

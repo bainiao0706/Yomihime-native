@@ -10,6 +10,25 @@ import kotlinx.serialization.json.*
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+private fun isSeekBarPreference(pref: Preference): Boolean {
+    var cls: Class<*>? = pref.javaClass
+    while (cls != null && cls != Preference::class.java) {
+        if (cls.name == "androidx.preference.SeekBarPreference") return true
+        cls = cls.superclass
+    }
+    return false
+}
+
+private fun reflectInt(target: Any, methodName: String): Int? = runCatching {
+    (target.javaClass.getMethod(methodName).invoke(target) as? Number)?.toInt()
+}.getOrNull()
+
+private fun setReflectInt(target: Any, methodName: String, value: Int) {
+    runCatching {
+        target.javaClass.getMethod(methodName, Int::class.javaPrimitiveType).invoke(target, value)
+    }
+}
+
 private fun strings(values: Array<*>?) = buildJsonArray {
     values?.forEach { add(it.toString()) }
 }
@@ -55,7 +74,13 @@ fun filterOptions(filters: List<*>, changes: JsonObject? = null, prefix: String 
                     }
                     f.state?.let { put("value", it.index * 2 + if (it.ascending) 0 else 1) }
                 }
-                else -> put("type", "heading")
+                is Filter.Header, is Filter.Separator, is Filter.Group<*> -> put("type", "heading")
+                else -> {
+                    put("type", "unsupported")
+                    put("readOnly", true)
+                    put("unsupported", true)
+                    put("filterClass", f.javaClass.simpleName.ifEmpty { f.javaClass.name })
+                }
             }
         }
         if (f is Filter.Group<*>) filterOptions(f.state, changes, "$id.").forEach { add(it) }
@@ -78,7 +103,13 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
             }
             is ListPreference -> raw.jsonPrimitive.content.also { v -> require(p.entryValues.orEmpty().any { it.toString() == v }) }
             is EditTextPreference -> raw.jsonPrimitive.content
-            else -> error("Unsupported preference")
+            else -> if (isSeekBarPreference(p)) {
+                val min = reflectInt(p, "getMin") ?: 0
+                val max = reflectInt(p, "getMax") ?: 100
+                raw.jsonPrimitive.int.also { require(it in min..max) }
+            } else {
+                error("Unsupported preference")
+            }
         }
         require(p.callChangeListener(value)) { "图源没有接受该值，请重新打开设置检查" }
         // The caller restarts the worker immediately to rebuild cached source clients.
@@ -86,6 +117,10 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
         val editor = requireNotNull(p.sharedPreferences).edit()
         when (value) {
             is Boolean -> editor.putBoolean(p.key, value)
+            is Int -> {
+                editor.putInt(p.key, value)
+                if (isSeekBarPreference(p)) setReflectInt(p, "setValue", value)
+            }
             is String -> editor.putString(p.key, value)
             is Set<*> -> editor.putStringSet(p.key, value.filterIsInstance<String>().toSet())
             else -> error("Invalid preference type")
@@ -121,11 +156,23 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                         put("value", value?.toString().orEmpty())
                     }
                     else -> {
-                        if (pref.javaClass.name == "androidx.preference.PreferenceCategory") {
+                        if (isSeekBarPreference(pref)) {
+                            val min = reflectInt(pref, "getMin") ?: 0
+                            val max = reflectInt(pref, "getMax") ?: 100
+                            val step = reflectInt(pref, "getSeekBarIncrement") ?: 1
+                            val current = reflectInt(pref, "getValue") ?: (value as? Number)?.toInt() ?: min
+                            put("type", "number")
+                            put("min", min)
+                            put("max", max)
+                            put("step", step)
+                            put("value", current)
+                        } else if (pref.javaClass.name == "androidx.preference.PreferenceCategory") {
                             put("type", "heading")
                         } else {
                             put("type", "readonly")
                             put("readOnly", true)
+                            put("unsupported", true)
+                            put("preferenceClass", pref.javaClass.simpleName.ifEmpty { pref.javaClass.name })
                         }
                     }
                 }

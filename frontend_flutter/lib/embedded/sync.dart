@@ -1566,139 +1566,41 @@ extension LocalSync on Library {
 
   Future<JsonMap> previewLegacyDavMigration() async {
     final fetched = await _downloadAndReadLegacyDav();
-    final total = fetched.data['total'] as int;
-    final rawBooks = (fetched.data['books'] as List).cast<JsonMap>();
-    var newBooks = 0;
-    var existingBooks = 0;
-    final conflicts = <JsonMap>[];
-    for (final b in rawBooks) {
-      final source = b['source'];
-      final url = b['url'];
-      final title = b['title'];
-      if (source is! String ||
-          source.isEmpty ||
-          url is! String ||
-          url.isEmpty ||
-          title is! String ||
-          b['chapters'] is! List) {
-        throw const FormatException('备份中的漫画记录无效');
-      }
-      final existing = rows(
-        'SELECT id, title, favorite FROM books WHERE source=? AND url=?',
-        [source, url],
-      ).firstOrNull;
-      if (existing != null) {
-        existingBooks++;
-        conflicts.add({
-          'source': source,
-          'url': url,
-          'title': title,
-          'localTitle': existing['title'],
-          'reason': '本地已存在同源同路径漫画，迁移时将跳过以避免覆盖',
-        });
-      } else {
-        newBooks++;
-      }
-    }
+    final preview = _previewBackupData(fetched.data);
+    final total = preview['total'] as int;
+    final rawBooks = fetched.data['books'] as List;
     final skippedFields = <String>[
-      'notes',
-      'tracks',
       if (total > rawBooks.length) 'nonOnlineBooks',
     ];
     return {
-      'total': total,
-      'newBooks': newBooks,
-      'existingBooks': existingBooks,
-      'conflicts': conflicts,
+      ...preview,
       'skippedFields': skippedFields,
       'etag': fetched.reply.etag?.trim(),
       'backupFile': 'yomihime_sync.tachibk',
     };
   }
 
-  Future<JsonMap> migrateLegacyDavSync({required bool confirmed}) =>
+  Future<JsonMap> migrateLegacyDavSync({
+    required bool confirmed,
+    bool mergeExisting = false,
+    bool importNotes = true,
+    bool importTracks = true,
+  }) =>
       _syncLock.synchronized(() async {
         if (!confirmed) {
           throw StateError('请先确认迁移');
         }
         final backupFile = await backup(prune: true);
         final fetched = await _downloadAndReadLegacyDav();
-        final total = fetched.data['total'] as int;
-        final rawBooks = (fetched.data['books'] as List).cast<JsonMap>();
-        final skippedReasons = <String>[];
-        final result = _transaction(() {
-          var added = 0;
-          var skipped = 0;
-          for (final b in rawBooks) {
-            final source = b['source'];
-            final url = b['url'];
-            final title = b['title'];
-            final chapters = b['chapters'];
-            if (source is! String ||
-                source.isEmpty ||
-                url is! String ||
-                url.isEmpty ||
-                title is! String ||
-                chapters is! List) {
-              throw const FormatException('备份中的漫画记录无效');
-            }
-            final existing = rows(
-              'SELECT id FROM books WHERE source=? AND url=?',
-              [source, url],
-            );
-            if (existing.isNotEmpty) {
-              skipped++;
-              skippedReasons.add('已存在，跳过覆盖：$title ($source)');
-              continue;
-            }
-            db.execute(
-              'INSERT INTO books(source,url,title,cover) VALUES (?,?,?,?)',
-              [source, url, title, b['cover'] ?? ''],
-            );
-            final bookId = db.lastInsertRowId;
-            _mergeLabels(bookId, (b['labels'] as List?) ?? const []);
-            for (final (i, ch) in chapters.cast<JsonMap>().indexed) {
-              if (ch['url'] is! String ||
-                  (ch['url'] as String).isEmpty ||
-                  ch['name'] is! String ||
-                  ch['page'] is! int ||
-                  (ch['page'] as int) < 1 ||
-                  ch['visited'] is! int ||
-                  (ch['visited'] as int) < 0 ||
-                  ![0, 1].contains(ch['finished']) ||
-                  ![0, 1].contains(ch['bookmark'])) {
-                throw const FormatException('备份中的章节记录无效');
-              }
-              db.execute(
-                '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
-                   VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
-                [
-                  bookId,
-                  ch['url'],
-                  ch['name'],
-                  i,
-                  0,
-                  ch['page'],
-                  ch['visited'],
-                  ch['finished'],
-                  ch['bookmark'],
-                ],
-              );
-            }
-            added++;
-          }
-          if (total > rawBooks.length) {
-            final nonOnline = total - rawBooks.length;
-            skipped += nonOnline;
-            skippedReasons.add('跳过 $nonOnline 本本地或不支持的漫画');
-          }
-          return (added: added, skipped: skipped);
-        });
+        final result = _transaction(() => _applyBackupDataInTx(
+              fetched.data,
+              mergeExisting: mergeExisting,
+              importNotes: importNotes,
+              importTracks: importTracks,
+            ));
         return {
           'backupPath': backupFile.path,
-          'added': result.added,
-          'skipped': result.skipped,
-          'skippedReasons': skippedReasons,
+          ...result,
           'etag': fetched.reply.etag?.trim(),
           'backupFile': 'yomihime_sync.tachibk',
         };
@@ -4294,7 +4196,7 @@ extension LocalSync on Library {
         final path = chapter['url'] as String;
         if (book(chapter['book'])['source'] != 'local' ||
             !_archives.contains(p.extension(path).toLowerCase())) {
-          throw StateError('仅支持本地 CBZ / ZIP 的文件名模式');
+          throw StateError('KOReader 同步仅支持本地 CBZ / ZIP 压缩包（可在设置中切换文件名或内容哈希匹配）');
         }
         final mode = koChecksumMode;
         final baseName = p.basename(path);

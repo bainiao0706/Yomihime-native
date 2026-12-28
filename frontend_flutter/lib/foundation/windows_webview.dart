@@ -128,17 +128,177 @@ class _WindowsWebViewEnvironmentPool {
   }
 }
 
+/// Extracts canonical `scheme://host:port` origin for HTTP/HTTPS URLs, or `null` otherwise.
+String? extractHttpOrigin(String? rawUrl) {
+  final value = rawUrl?.trim();
+  if (value == null || value.isEmpty) return null;
+  final uri = Uri.tryParse(value);
+  if (uri == null) return null;
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') return null;
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty) return null;
+  final defaultPort = scheme == 'https' ? 443 : 80;
+  final port = uri.hasPort ? uri.port : defaultPort;
+  if (port < 1 || port > 65535) return null;
+  final formattedHost =
+      host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+  return '$scheme://$formattedHost:$port';
+}
+
+const _httpContentEncodings = {'gzip', 'deflate', 'br', 'zstd'};
+
+bool _isTextualMimeType(String mime) {
+  final lower = mime.toLowerCase();
+  return lower.startsWith('text/') ||
+      lower == 'application/javascript' ||
+      lower == 'application/x-javascript' ||
+      lower == 'application/json' ||
+      lower == 'application/xml' ||
+      lower == 'application/xhtml+xml' ||
+      lower.endsWith('+json') ||
+      lower.endsWith('+xml');
+}
+
+/// Converts a worker `interceptResult` map into a Windows-safe [WebResourceResponse].
+///
+/// `flutter_inappwebview_windows` (`web_resource_response.cpp`) writes
+/// `contentEncoding` directly to the HTTP `Content-Encoding` header, so charsets
+/// like `utf-8` are placed in `contentType` instead of `contentEncoding`.
+WebResourceResponse buildWebResourceResponseFromMap(Map<String, dynamic> map) {
+  final rawMime = (map['mimeType'] as String?)?.trim() ?? '';
+  final rawEnc = (map['encoding'] as String?)?.trim() ?? '';
+  final rawStatus = map['statusCode'];
+  var statusCode = rawStatus is int
+      ? rawStatus
+      : (rawStatus is num ? rawStatus.toInt() : 200);
+  if (statusCode < 100 || statusCode > 599 || (statusCode >= 300 && statusCode <= 399)) {
+    statusCode = 200;
+  }
+  final rawReason = (map['reasonPhrase'] as String?)?.trim() ?? '';
+  final reasonPhrase = rawReason.isNotEmpty ? rawReason : 'OK';
+  final rawHeaders = map['headers'];
+  final headers = <String, String>{};
+  String? headerContentType;
+  String? headerContentEncoding;
+  if (rawHeaders is Map) {
+    for (final entry in rawHeaders.entries) {
+      final k = entry.key?.toString();
+      final v = entry.value?.toString();
+      if (k == null || v == null || k.isEmpty) continue;
+      final lower = k.toLowerCase();
+      if (lower == 'content-type') {
+        headerContentType = v;
+      } else if (lower == 'content-encoding') {
+        headerContentEncoding = v;
+      } else {
+        headers[k] = v;
+      }
+    }
+  }
+  var contentType = rawMime.isNotEmpty ? rawMime : (headerContentType ?? '');
+  final encLower = rawEnc.toLowerCase();
+  String contentEncoding = headerContentEncoding ?? '';
+  if (encLower.isNotEmpty) {
+    if (_httpContentEncodings.contains(encLower)) {
+      contentEncoding = encLower;
+    } else if (contentType.isNotEmpty &&
+        !contentType.toLowerCase().contains('charset=') &&
+        _isTextualMimeType(contentType.split(';').first.trim())) {
+      contentType = '$contentType; charset=$rawEnc';
+    }
+  }
+  final rawData = map['dataBase64'];
+  final bytes = rawData is String && rawData.isNotEmpty
+      ? base64Decode(rawData)
+      : Uint8List(0);
+  return WebResourceResponse(
+    contentType: contentType,
+    contentEncoding: contentEncoding,
+    statusCode: statusCode,
+    reasonPhrase: reasonPhrase,
+    headers: headers,
+    data: bytes,
+  );
+}
+
+typedef SourceJsCallHandler = Future<dynamic> Function(
+  String iface,
+  String method,
+  List<dynamic> args,
+  String origin,
+);
+
+typedef SourceInterceptHandler = Future<Map<String, dynamic>?> Function(
+  String url,
+  String method,
+  Map<String, String> headers,
+  bool isForMainFrame,
+);
+
 /// Shares the per-source profile with the user's interactive sign-in window.
 class SourceBrowser {
-  SourceBrowser(this.folder, {this.proxy});
+  SourceBrowser(
+    this.folder, {
+    this.proxy,
+    this.onJsCall,
+    this.onInterceptRequest,
+  });
   final String folder;
   final String? proxy;
+  SourceJsCallHandler? onJsCall;
+  SourceInterceptHandler? onInterceptRequest;
   HeadlessInAppWebView? _view;
   InAppWebViewController? _controller;
   Completer<String>? _pendingLoad;
   final List<UserScript> _pendingScripts = [];
   bool _allowAboutBlank = false;
   bool _leased = false;
+
+  void _attachJsBridge(InAppWebViewController controller) {
+    _controller = controller;
+    controller.addJavaScriptHandler(
+      handlerName: 'yomihimeJsBridge',
+      callback: (List<dynamic> args) async {
+        final handler = onJsCall;
+        if (handler == null) {
+          throw StateError('JS bridge handler is not configured');
+        }
+        if (args.length < 2) {
+          throw const FormatException('Invalid JS bridge arguments');
+        }
+        final iface = args[0]?.toString() ?? '';
+        final method = args[1]?.toString() ?? '';
+        final rawCallArgs = args.length >= 3 ? args[2] : const <dynamic>[];
+        final callArgs = rawCallArgs is List
+            ? List<dynamic>.from(rawCallArgs)
+            : const <dynamic>[];
+        final currentUrl = (await controller.getUrl())?.toString() ?? '';
+        final origin = extractHttpOrigin(currentUrl) ?? currentUrl;
+        return handler(iface, method, callArgs, origin);
+      },
+    );
+  }
+
+  Future<WebResourceResponse?> _forwardInterceptRequest(
+    WebResourceRequest request,
+  ) async {
+    final handler = onInterceptRequest;
+    if (handler == null) return null;
+    final headers = <String, String>{
+      if (request.headers != null) ...request.headers!,
+    };
+    final result = await handler(
+      request.url.toString(),
+      request.method ?? 'GET',
+      headers,
+      // Note: flutter_inappwebview_windows hardcodes isForMainFrame = true in
+      // web_resource_request.cpp:47 even for subresource requests.
+      request.isForMainFrame ?? true,
+    );
+    if (result == null) return null;
+    return buildWebResourceResponseFromMap(result);
+  }
 
   UnmodifiableListView<UserScript>? _buildInitialUserScripts() {
     if (_pendingScripts.isEmpty) return null;
@@ -190,20 +350,27 @@ class SourceBrowser {
       webViewEnvironment: env,
       initialSettings: InAppWebViewSettings(
           javaScriptEnabled: true,
-          useShouldInterceptRequest: document != null,
+          useShouldInterceptRequest:
+              document != null || onInterceptRequest != null,
           isInspectable: false,
           userAgent: cleanUa.isEmpty ? null : cleanUa,
           javaScriptCanOpenWindowsAutomatically: false),
-      shouldInterceptRequest: document == null ? null : (_, request) async {
-        if (served || request.url.removeFragment() != documentUrl) return null;
-        served = true;
-        return WebResourceResponse(
-          contentType: '${mimeType.split(';').first}; charset=utf-8',
-          contentEncoding: '',
-          headers: const {'Cache-Control': 'no-store'},
-          data: utf8.encode(document),
-        );
-      },
+      shouldInterceptRequest: (document == null && onInterceptRequest == null)
+          ? null
+          : (_, request) async {
+              if (document != null &&
+                  !served &&
+                  request.url.removeFragment() == documentUrl) {
+                served = true;
+                return WebResourceResponse(
+                  contentType: '${mimeType.split(';').first}; charset=utf-8',
+                  contentEncoding: '',
+                  headers: const {'Cache-Control': 'no-store'},
+                  data: utf8.encode(document),
+                );
+              }
+              return _forwardInterceptRequest(request);
+            },
       initialUrlRequest: URLRequest(
           url: WebUri(url.toString()),
           headers: {
@@ -211,9 +378,7 @@ class SourceBrowser {
             if (cleanUa.isNotEmpty) 'User-Agent': cleanUa,
           }),
       initialUserScripts: _buildInitialUserScripts(),
-      onWebViewCreated: (controller) {
-        _controller = controller;
-      },
+      onWebViewCreated: _attachJsBridge,
       onLoadStop: (_, uri) => _handleLoadStop(uri),
     );
     _view = view;
@@ -286,9 +451,13 @@ class SourceBrowser {
       webViewEnvironment: env,
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
+        useShouldInterceptRequest: onInterceptRequest != null,
         isInspectable: false,
         javaScriptCanOpenWindowsAutomatically: false,
       ),
+      shouldInterceptRequest: onInterceptRequest == null
+          ? null
+          : (_, request) => _forwardInterceptRequest(request),
       initialData: InAppWebViewInitialData(
         data: data,
         mimeType: mimeType,
@@ -296,9 +465,7 @@ class SourceBrowser {
         baseUrl: parsedBase,
       ),
       initialUserScripts: _buildInitialUserScripts(),
-      onWebViewCreated: (created) {
-        _controller = created;
-      },
+      onWebViewCreated: _attachJsBridge,
       onLoadStop: (_, uri) => _handleLoadStop(uri),
     );
     _view = view;
@@ -384,15 +551,17 @@ class SourceBrowser {
       webViewEnvironment: env,
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
+        useShouldInterceptRequest: onInterceptRequest != null,
         isInspectable: false,
         userAgent: cleanUa.isEmpty ? null : cleanUa,
         javaScriptCanOpenWindowsAutomatically: false,
       ),
+      shouldInterceptRequest: onInterceptRequest == null
+          ? null
+          : (_, request) => _forwardInterceptRequest(request),
       initialUrlRequest: request,
       initialUserScripts: _buildInitialUserScripts(),
-      onWebViewCreated: (created) {
-        _controller = created;
-      },
+      onWebViewCreated: _attachJsBridge,
       onLoadStop: (_, uri) => _handleLoadStop(uri),
     );
     _view = view;
@@ -415,6 +584,27 @@ class SourceBrowser {
     _allowAboutBlank = true;
     try {
       await controller.goBack();
+      try {
+        return await ready.future.timeout(const Duration(seconds: 10));
+      } on TimeoutException {
+        return (await controller.getUrl())?.toString() ?? '';
+      }
+    } finally {
+      if (identical(_pendingLoad, ready)) _pendingLoad = null;
+    }
+  }
+
+  Future<String> goForward() async {
+    final controller = _controller;
+    if (controller == null) return '';
+    if (!await controller.canGoForward()) {
+      return (await controller.getUrl())?.toString() ?? '';
+    }
+    final ready = Completer<String>();
+    _pendingLoad = ready;
+    _allowAboutBlank = true;
+    try {
+      await controller.goForward();
       try {
         return await ready.future.timeout(const Duration(seconds: 10));
       } on TimeoutException {

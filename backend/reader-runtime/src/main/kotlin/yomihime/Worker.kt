@@ -1013,6 +1013,24 @@ internal fun inspectMeta(file: File): JsonObject {
     }
 }
 
+internal fun partitionHttpSources(
+    all: List<*>,
+    allowEmpty: Boolean = false,
+): List<HttpSource> {
+    val found = all.filterIsInstance<HttpSource>()
+    val skipped = all.filter { it !is HttpSource }.map { it?.javaClass?.name ?: "null" }
+    if (skipped.isNotEmpty()) {
+        System.err.println(
+            "Skipped ${skipped.size} unsupported non-HTTP source(s): ${skipped.joinToString(", ")}",
+        )
+    }
+    if (found.isEmpty() && !allowEmpty) {
+        val reason = if (skipped.isNotEmpty()) skipped.joinToString(", ") else "<none>"
+        error("Unsupported source $reason")
+    }
+    return found
+}
+
 internal class Session(private val app: App) : AutoCloseable {
     private val loadersByJar = LinkedHashMap<String, Pair<URLClassLoader, Set<String>>>()
     private val sources = mutableMapOf<String, HttpSource>()
@@ -1040,8 +1058,7 @@ internal class Session(private val app: App) : AutoCloseable {
         try {
             val main = loader.loadClass(name).getDeclaredConstructor().newInstance()
             val all = if (main is SourceFactory) main.createSources() else listOf(main)
-            val found = all.map { it as? HttpSource ?: error("Unsupported source " + it.javaClass.name) }
-            require(found.isNotEmpty() || name == "keiyoushi.runtime.host.RuntimeFactory")
+            val found = partitionHttpSources(all, allowEmpty = name == "keiyoushi.runtime.host.RuntimeFactory")
             val keyed = found.associateBy { it.id.toString() }
             require(keyed.size == found.size && keyed.keys.none { it in sources }) { "Duplicate source ID" }
             val result = buildJsonArray {

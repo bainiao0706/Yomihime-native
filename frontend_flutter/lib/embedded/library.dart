@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math' show Random;
+import 'dart:math' show Random, max;
 import 'dart:ui' as ui;
 import 'dart:typed_data' show BytesBuilder;
 
@@ -215,6 +215,10 @@ class Library extends ChangeNotifier {
           ),
           conservativeProvider: () =>
               !_disposed && option('net.conservative') == '1',
+          conservativeIntervalMsProvider: () =>
+              _disposed ? 800 : conservativeIntervalMs,
+          conservativeThrottleImagesProvider: () =>
+              !_disposed && conservativeThrottleImages,
           onDiagnostic: (line) =>
               LogManager.addLog(LogLevel.info, 'ExtensionWorker', line),
         );
@@ -326,6 +330,21 @@ class Library extends ChangeNotifier {
   void setConservativeRequests(bool value) {
     setOption('net.conservative', value ? '1' : '0');
     _changed();
+  }
+
+  int get conservativeIntervalMs =>
+      (int.tryParse(option('net.conservativeIntervalMs', '800')) ?? 800)
+          .clamp(100, 10000);
+  void setConservativeIntervalMs(int ms) {
+    setOption('net.conservativeIntervalMs', ms.clamp(100, 10000).toString());
+    notifyListeners();
+  }
+
+  bool get conservativeThrottleImages =>
+      option('net.conservativeThrottleImages') == '1';
+  void setConservativeThrottleImages(bool value) {
+    setOption('net.conservativeThrottleImages', value ? '1' : '0');
+    notifyListeners();
   }
 
   int get retentionMode => autoDeleteReadOffline
@@ -2829,66 +2848,382 @@ class Library extends ChangeNotifier {
     return results;
   }
 
-  Future<({int added, int skipped})> importBackup(String path) async {
-    final data = await host.readBackup(path);
+  static const _backupSyncIdToService = <int, String>{
+    1: 'mal',
+    2: 'anilist',
+    3: 'kitsu',
+    4: 'shikimori',
+    5: 'bangumi',
+    6: 'mangaupdates',
+    7: 'mangabaka',
+  };
+
+  static String _backupStatusToCanonical(dynamic raw) {
+    if (raw is int) {
+      return switch (raw) {
+        1 => 'reading',
+        2 => 'completed',
+        3 => 'on_hold',
+        4 => 'dropped',
+        5 => 'plan_to_read',
+        6 => 'reading',
+        _ => 'reading',
+      };
+    }
+    if (raw is String) {
+      return switch (raw.trim().toLowerCase()) {
+        'completed' => 'completed',
+        'paused' || 'on_hold' => 'on_hold',
+        'dropped' => 'dropped',
+        'planning' || 'plan_to_read' || 'planned' => 'plan_to_read',
+        'reading' || 'current' || 'repeating' || 'rereading' => 'reading',
+        _ => 'reading',
+      };
+    }
+    return 'reading';
+  }
+
+  static String _backupEpochMsToIsoDate(dynamic raw) {
+    final ms = raw is int
+        ? raw
+        : raw is num && raw.isFinite
+            ? raw.toInt()
+            : 0;
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+    return '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+  }
+
+  static String? _resolveBackupTrackService(JsonMap tr) {
+    final rawSvc = tr['service'];
+    if (rawSvc is String) {
+      final normalized = rawSvc.trim().toLowerCase();
+      if (kTrackerServices.contains(normalized)) return normalized;
+    }
+    final syncId = _asPositiveInt(tr['syncId']);
+    if (syncId != null) {
+      final mapped = _backupSyncIdToService[syncId];
+      if (mapped != null && kTrackerServices.contains(mapped)) return mapped;
+    }
+    return null;
+  }
+
+  static ({String service, JsonMap data})? _parseBackupTrackingEntry(
+    dynamic raw,
+  ) {
+    if (raw is! Map) return null;
+    final tr = raw is JsonMap ? raw : Map<String, dynamic>.from(raw);
+    final service = _resolveBackupTrackService(tr);
+    if (service == null) return null;
+    final mediaId = _asPositiveInt(tr['mediaId']) ?? _asPositiveInt(tr['media']);
+    if (mediaId == null) return null;
+    final rawLast = tr['lastChapterRead'] ?? tr['synced'];
+    final synced = (rawLast is num && rawLast.isFinite)
+        ? rawLast.round().clamp(0, 1 << 30)
+        : 0;
+    final startDate = tr['startedReadingDate'] is String
+        ? _normalizeDate(tr['startedReadingDate'])
+        : _backupEpochMsToIsoDate(tr['startedReadingDate']);
+    final finishDate = tr['finishedReadingDate'] is String
+        ? _normalizeDate(tr['finishedReadingDate'])
+        : _backupEpochMsToIsoDate(tr['finishedReadingDate']);
+    return (
+      service: service,
+      data: <String, dynamic>{
+        'media': mediaId,
+        'synced': synced,
+        'title': tr['title'] is String ? tr['title'] as String : '',
+        'status': _backupStatusToCanonical(tr['status']),
+        'score': _asScore(tr['score']),
+        'startDate': startDate,
+        'finishDate': finishDate,
+        'private': tr['private'] == true,
+      },
+    );
+  }
+
+  static String _extractBackupNote(JsonMap book) {
+    final raw = book['note'];
+    if (raw is String && raw.trim().isNotEmpty) return raw;
+    return '';
+  }
+
+  JsonMap _previewBackupData(JsonMap data) {
     final total = data['total'];
     final rawBooks = data['books'];
     if (total is! int || total < 0 || rawBooks is! List) {
       throw const FormatException('备份数据格式无效');
     }
-    return _transaction(() {
-      int added = 0;
-      for (final b in rawBooks.cast<JsonMap>()) {
-        final source = b['source'];
-        final url = b['url'];
-        final title = b['title'];
-        final chapters = b['chapters'];
-        if (source is! String ||
-            source.isEmpty ||
-            url is! String ||
-            url.isEmpty ||
-            title is! String ||
-            chapters is! List) {
-          throw const FormatException('备份中的漫画记录无效');
+    var newBooks = 0;
+    var existingBooks = 0;
+    var notesCount = 0;
+    var tracksCount = 0;
+    final conflicts = <JsonMap>[];
+    for (final b in rawBooks.cast<JsonMap>()) {
+      final source = b['source'];
+      final url = b['url'];
+      final title = b['title'];
+      if (source is! String ||
+          source.isEmpty ||
+          url is! String ||
+          url.isEmpty ||
+          title is! String ||
+          b['chapters'] is! List) {
+        throw const FormatException('备份中的漫画记录无效');
+      }
+      if (_extractBackupNote(b).isNotEmpty) notesCount++;
+      final rawTracking = b['tracking'];
+      if (rawTracking is List) {
+        for (final entry in rawTracking) {
+          if (_parseBackupTrackingEntry(entry) != null) tracksCount++;
         }
-        final existing = rows('SELECT id FROM books WHERE source=? AND url=?',
-            [source, url]);
-        if (existing.isNotEmpty) continue;
+      }
+      final existing = rows(
+        'SELECT id, title, favorite FROM books WHERE source=? AND url=?',
+        [source, url],
+      ).firstOrNull;
+      if (existing != null) {
+        existingBooks++;
+        conflicts.add({
+          'source': source,
+          'url': url,
+          'title': title,
+          'localTitle': existing['title'],
+          'reason': '本地已存在同源同路径漫画，可按选择合并（不覆盖现有备注/追踪）或跳过',
+        });
+      } else {
+        newBooks++;
+      }
+    }
+    return {
+      'total': total,
+      'newBooks': newBooks,
+      'existingBooks': existingBooks,
+      'notesCount': notesCount,
+      'tracksCount': tracksCount,
+      'conflicts': conflicts,
+    };
+  }
+
+  JsonMap _applyBackupDataInTx(
+    JsonMap data, {
+    required bool mergeExisting,
+    required bool importNotes,
+    required bool importTracks,
+  }) {
+    final total = data['total'];
+    final rawBooks = data['books'];
+    if (total is! int || total < 0 || rawBooks is! List) {
+      throw const FormatException('备份数据格式无效');
+    }
+    int added = 0;
+    int merged = 0;
+    int skipped = 0;
+    int notesRestored = 0;
+    int tracksRestored = 0;
+    final skippedReasons = <String>[];
+    for (final b in rawBooks.cast<JsonMap>()) {
+      final source = b['source'];
+      final url = b['url'];
+      final title = b['title'];
+      final chapters = b['chapters'];
+      if (source is! String ||
+          source.isEmpty ||
+          url is! String ||
+          url.isEmpty ||
+          title is! String ||
+          chapters is! List) {
+        throw const FormatException('备份中的漫画记录无效');
+      }
+      final note = _extractBackupNote(b);
+      final rawTracking = b['tracking'];
+      final parsedTracks = <({String service, JsonMap data})>[];
+      if (rawTracking is List) {
+        for (final entry in rawTracking) {
+          final parsed = _parseBackupTrackingEntry(entry);
+          if (parsed != null) parsedTracks.add(parsed);
+        }
+      }
+      final existing = rows(
+        'SELECT id FROM books WHERE source=? AND url=?',
+        [source, url],
+      );
+      final isExisting = existing.isNotEmpty;
+      if (isExisting && !mergeExisting) {
+        skipped++;
+        skippedReasons.add('已存在，跳过覆盖：$title ($source)');
+        continue;
+      }
+      final int bookId;
+      if (isExisting) {
+        bookId = existing.first['id'] as int;
+      } else {
         db.execute('INSERT INTO books(source,url,title,cover) VALUES (?,?,?,?)',
             [source, url, title, b['cover'] ?? '']);
-        final bookId = db.lastInsertRowId;
-        _mergeLabels(bookId, b['labels'] ?? []);
-        for (final (i, ch) in chapters.cast<JsonMap>().indexed) {
-          if (ch['url'] is! String ||
-              (ch['url'] as String).isEmpty ||
-              ch['name'] is! String ||
-              ch['page'] is! int ||
-              (ch['page'] as int) < 1 ||
-              ch['visited'] is! int ||
-              (ch['visited'] as int) < 0 ||
-              ![0, 1].contains(ch['finished']) ||
-              ![0, 1].contains(ch['bookmark'])) {
-            throw const FormatException('备份中的章节记录无效');
-          }
-          db.execute(
+        bookId = db.lastInsertRowId;
+      }
+      _mergeLabels(bookId, (b['labels'] as List?) ?? const []);
+      for (final (i, ch) in chapters.cast<JsonMap>().indexed) {
+        if (ch['url'] is! String ||
+            (ch['url'] as String).isEmpty ||
+            ch['name'] is! String ||
+            ch['page'] is! int ||
+            (ch['page'] as int) < 1 ||
+            ch['visited'] is! int ||
+            (ch['visited'] as int) < 0 ||
+            ![0, 1].contains(ch['finished']) ||
+            ![0, 1].contains(ch['bookmark'])) {
+          throw const FormatException('备份中的章节记录无效');
+        }
+        final chUrl = ch['url'] as String;
+        final chPage = ch['page'] as int;
+        final chVisited = ch['visited'] as int;
+        final chFinished = ch['finished'] as int;
+        final chBookmark = ch['bookmark'] as int;
+        if (isExisting) {
+          final localCh = rows(
+            'SELECT id, page, visited, finished, bookmark FROM chapters WHERE book=? AND url=?',
+            [bookId, chUrl],
+          ).firstOrNull;
+          if (localCh == null) {
+            db.execute(
               '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
-            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
+                 VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
               [
                 bookId,
-                ch['url'],
+                chUrl,
                 ch['name'],
                 i,
                 0,
-                ch['page'],
-                ch['visited'],
-                ch['finished'],
-                ch['bookmark']
-              ]);
+                chPage,
+                chVisited,
+                chFinished,
+                chBookmark,
+              ],
+            );
+          } else {
+            final localPage = (localCh['page'] as int?) ?? 1;
+            final localVisited = (localCh['visited'] as int?) ?? 0;
+            final localFinished = (localCh['finished'] as int?) ?? 0;
+            final localBookmark = (localCh['bookmark'] as int?) ?? 0;
+            final nextFinished = max(localFinished, chFinished);
+            final nextBookmark = max(localBookmark, chBookmark);
+            final nextVisited = max(localVisited, chVisited);
+            final nextPage = chVisited > localVisited ? chPage : localPage;
+            if (nextFinished != localFinished ||
+                nextBookmark != localBookmark ||
+                nextVisited != localVisited ||
+                nextPage != localPage) {
+              db.execute(
+                'UPDATE chapters SET page=?, visited=?, finished=?, bookmark=? WHERE id=?',
+                [nextPage, nextVisited, nextFinished, nextBookmark, localCh['id']],
+              );
+            }
+          }
+        } else {
+          db.execute(
+            '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
+               VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
+            [
+              bookId,
+              chUrl,
+              ch['name'],
+              i,
+              0,
+              chPage,
+              chVisited,
+              chFinished,
+              chBookmark,
+            ],
+          );
         }
+      }
+      if (importNotes && note.isNotEmpty) {
+        if (isExisting) {
+          final localNote = (rows(
+                    'SELECT note FROM book_meta WHERE book=?',
+                    [bookId],
+                  ).firstOrNull?['note'] as String?) ??
+              '';
+          if (localNote.trim().isEmpty) {
+            db.execute(
+              '''INSERT INTO book_meta(book,note) VALUES(?,?)
+                 ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
+              [bookId, note],
+            );
+            notesRestored++;
+          } else if (localNote.trim() != note.trim()) {
+            skippedReasons.add('保留本地备注（备份备注不同）：$title');
+          }
+        } else {
+          db.execute(
+            '''INSERT INTO book_meta(book,note) VALUES(?,?)
+               ON CONFLICT(book) DO UPDATE SET note=excluded.note''',
+            [bookId, note],
+          );
+          notesRestored++;
+        }
+      }
+      if (importTracks && parsedTracks.isNotEmpty) {
+        for (final tr in parsedTracks) {
+          if (isExisting && serviceTrack(bookId, tr.service) != null) {
+            skippedReasons.add('保留本地 ${tr.service} 追踪绑定：$title');
+            continue;
+          }
+          _writeServiceTrackInTx(bookId, tr.service, tr.data);
+          tracksRestored++;
+        }
+      }
+      if (isExisting) {
+        merged++;
+      } else {
         added++;
       }
-      return (added: added, skipped: total - added);
-    });
+    }
+    if (total > rawBooks.length) {
+      final nonOnline = total - rawBooks.length;
+      skipped += nonOnline;
+      skippedReasons.add('跳过 $nonOnline 本本地或不支持的漫画');
+    }
+    return {
+      'total': total,
+      'added': added,
+      'merged': merged,
+      'skipped': skipped,
+      'notesRestored': notesRestored,
+      'tracksRestored': tracksRestored,
+      'skippedReasons': skippedReasons,
+    };
+  }
+
+  Future<JsonMap> previewBackup(String path) async {
+    final data = await host.readBackup(path);
+    return _previewBackupData(data);
+  }
+
+  Future<JsonMap> importBackupDetailed(
+    String path, {
+    bool mergeExisting = false,
+    bool importNotes = true,
+    bool importTracks = true,
+  }) async {
+    final data = await host.readBackup(path);
+    return _transaction(() => _applyBackupDataInTx(
+          data,
+          mergeExisting: mergeExisting,
+          importNotes: importNotes,
+          importTracks: importTracks,
+        ));
+  }
+
+  Future<({int added, int skipped})> importBackup(String path) async {
+    final result = await importBackupDetailed(
+      path,
+      mergeExisting: false,
+      importNotes: true,
+      importTracks: true,
+    );
+    return (added: result['added'] as int, skipped: result['skipped'] as int);
   }
 
   bool updatePreference(String key) => option('updates.$key') == '1';

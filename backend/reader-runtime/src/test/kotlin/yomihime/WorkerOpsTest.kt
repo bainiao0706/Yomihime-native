@@ -42,7 +42,7 @@ class WorkerOpsTest {
     private fun ensureApp(): App {
         val existing = GlobalContext.getOrNull()
         if (existing != null) {
-            return existing.get()
+            return existing.get<android.app.Application>() as App
         }
         val app = App()
         startKoin { modules(createAppModule(app), androidCompatModule(), configManagerModule()) }

@@ -7,6 +7,8 @@ import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.time.LocalDate
+import java.time.ZoneOffset
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.serialization.Serializable
@@ -169,6 +171,50 @@ private fun JsonObject.floatOr(key: String, default: Float = 0f): Float =
 private fun JsonObject.boolOr(key: String, default: Boolean = false): Boolean =
     (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
 
+internal fun parseTrackStatus(el: JsonElement?): Int {
+    val prim = el as? JsonPrimitive ?: return 0
+    if (!prim.isString) return prim.intOrNull ?: 0
+    val raw = prim.content.trim()
+    if (raw.isEmpty()) return 0
+    raw.toIntOrNull()?.let { return it }
+    return when (raw.uppercase()) {
+        "READING" -> 1
+        "COMPLETED" -> 2
+        "PAUSED", "ON_HOLD" -> 3
+        "DROPPED" -> 4
+        "PLANNING", "PLAN_TO_READ" -> 5
+        "REPEATING" -> 6
+        else -> 0
+    }
+}
+
+internal fun parseTrackDateMs(el: JsonElement?): Long {
+    val prim = el as? JsonPrimitive ?: return 0L
+    if (!prim.isString) return (prim.longOrNull ?: 0L).coerceAtLeast(0L)
+    val raw = prim.content.trim()
+    if (raw.isEmpty()) return 0L
+    raw.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+    return runCatching {
+        LocalDate.parse(raw)
+            .atStartOfDay(ZoneOffset.UTC)
+            .toInstant()
+            .toEpochMilli()
+            .coerceAtLeast(0L)
+    }.getOrDefault(0L)
+}
+
+private fun extractTrackingEntries(obj: JsonObject): List<Pair<String, JsonObject>> {
+    val raw = obj["tracking"]?.takeUnless { it is JsonNull } ?: obj["tracks"] ?: return emptyList()
+    return when (raw) {
+        is JsonArray -> raw.mapNotNull { it as? JsonObject }.map { "" to it }
+        is JsonObject -> raw.entries.mapNotNull { (svc, value) ->
+            val trackObj = value as? JsonObject ?: return@mapNotNull null
+            svc to trackObj
+        }
+        else -> emptyList()
+    }
+}
+
 fun writeBackup(file: File, payload: JsonObject): Int {
     val rawBooks = payload["books"] as? JsonArray ?: JsonArray(emptyList())
     data class ParsedBook(
@@ -231,16 +277,20 @@ fun writeBackup(file: File, payload: JsonObject): Int {
                 }
             }
         }
-        val rawTracking = ((obj["tracking"] as? JsonArray) ?: (obj["tracks"] as? JsonArray))
-            ?.mapNotNull { it as? JsonObject }
-            .orEmpty()
-        val tracking = rawTracking.mapNotNull { tr ->
+        val tracking = extractTrackingEntries(obj).mapNotNull { (fallbackService, tr) ->
+            val serviceName = tr.str("service").trim().ifEmpty { fallbackService.trim() }.lowercase()
             val syncId = tr.intOr("syncId", 0).takeIf { it > 0 }
-                ?: SERVICE_TO_SYNC_ID[tr.str("service").trim().lowercase()]
+                ?: SERVICE_TO_SYNC_ID[serviceName]
                 ?: return@mapNotNull null
             val mediaId = tr.longOr("mediaId", 0L).takeIf { it > 0L }
                 ?: tr.longOr("media", 0L).takeIf { it > 0L }
                 ?: return@mapNotNull null
+            val startedReadingDate = parseTrackDateMs(tr["startedReadingDate"])
+                .takeIf { it > 0L }
+                ?: parseTrackDateMs(tr["startDate"])
+            val finishedReadingDate = parseTrackDateMs(tr["finishedReadingDate"])
+                .takeIf { it > 0L }
+                ?: parseTrackDateMs(tr["finishDate"])
             Tracking(
                 syncId = syncId,
                 libraryId = tr.longOr("libraryId", 0L),
@@ -248,9 +298,9 @@ fun writeBackup(file: File, payload: JsonObject): Int {
                 title = tr.str("title"),
                 lastChapterRead = tr.floatOr("lastChapterRead", tr.floatOr("synced", 0f)).coerceAtLeast(0f),
                 score = tr.floatOr("score", 0f).coerceAtLeast(0f),
-                status = tr.intOr("status", 0),
-                startedReadingDate = tr.longOr("startedReadingDate", 0L).coerceAtLeast(0L),
-                finishedReadingDate = tr.longOr("finishedReadingDate", 0L).coerceAtLeast(0L),
+                status = parseTrackStatus(tr["status"]),
+                startedReadingDate = startedReadingDate,
+                finishedReadingDate = finishedReadingDate,
                 private = tr.boolOr("private", false),
                 mediaId = mediaId,
             )

@@ -3147,15 +3147,142 @@ class _Shelf extends State<Bookshelf> {
                                         ?.files
                                         .firstOrNull
                                         ?.path;
-                                if (path == null ||
-                                    !mounted ||
-                                    !await confirm('导入旧书架？',
-                                        '仅添加缺失的在线收藏。同图源、同 URL 的已有漫画保持不变。插件、文件和账号需要另行配置。')) {
-                                  return;
-                                }
-                                final result = await lib.importBackup(path);
+                                if (path == null || !mounted) return;
+                                final preview = await lib.previewBackup(path);
+                                if (!mounted) return;
+                                final total =
+                                    (preview['total'] as num?)?.toInt() ?? 0;
+                                final newBooks =
+                                    (preview['newBooks'] as num?)?.toInt() ?? 0;
+                                final existingBooks =
+                                    (preview['existingBooks'] as num?)
+                                            ?.toInt() ??
+                                        0;
+                                final notesCount =
+                                    (preview['notesCount'] as num?)?.toInt() ??
+                                        0;
+                                final tracksCount =
+                                    (preview['tracksCount'] as num?)?.toInt() ??
+                                        0;
+                                var mergeExisting = false;
+                                var importNotes = true;
+                                var importTracks = true;
+                                final opts = await showDialog<
+                                    ({
+                                      bool mergeExisting,
+                                      bool importNotes,
+                                      bool importTracks,
+                                    })>(
+                                  context: context,
+                                  builder: (ctx) => StatefulBuilder(
+                                    builder: (ctx, setDialogState) =>
+                                        AlertDialog(
+                                      title: const Text('预览旧书架备份'),
+                                      content: SizedBox(
+                                        width: 480,
+                                        child: SingleChildScrollView(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Wrap(
+                                                spacing: 8,
+                                                runSpacing: 8,
+                                                children: [
+                                                  Chip(
+                                                      label:
+                                                          Text('总计：$total')),
+                                                  Chip(
+                                                      label: Text(
+                                                          '将新增：$newBooks')),
+                                                  Chip(
+                                                      label: Text(
+                                                          '本地已存在：$existingBooks')),
+                                                  Chip(
+                                                      label: Text(
+                                                          '含备注：$notesCount')),
+                                                  Chip(
+                                                      label: Text(
+                                                          '含追踪：$tracksCount')),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 8),
+                                              CheckboxListTile(
+                                                contentPadding: EdgeInsets.zero,
+                                                controlAffinity:
+                                                    ListTileControlAffinity
+                                                        .leading,
+                                                title: const Text(
+                                                    '合并已有作品（不覆盖现有备注/追踪）'),
+                                                value: mergeExisting,
+                                                onChanged: (v) =>
+                                                    setDialogState(() =>
+                                                        mergeExisting =
+                                                            v ?? false),
+                                              ),
+                                              CheckboxListTile(
+                                                contentPadding: EdgeInsets.zero,
+                                                controlAffinity:
+                                                    ListTileControlAffinity
+                                                        .leading,
+                                                title: const Text('导入备注'),
+                                                value: importNotes,
+                                                onChanged: (v) =>
+                                                    setDialogState(() =>
+                                                        importNotes =
+                                                            v ?? true),
+                                              ),
+                                              CheckboxListTile(
+                                                contentPadding: EdgeInsets.zero,
+                                                controlAffinity:
+                                                    ListTileControlAffinity
+                                                        .leading,
+                                                title: const Text('导入追踪绑定'),
+                                                value: importTracks,
+                                                onChanged: (v) =>
+                                                    setDialogState(() =>
+                                                        importTracks =
+                                                            v ?? true),
+                                              ),
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                '插件、本地文件和账号需要另行配置。',
+                                                style: Theme.of(ctx)
+                                                    .textTheme
+                                                    .bodySmall,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: const Text('取消'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () => Navigator.pop(ctx, (
+                                            mergeExisting: mergeExisting,
+                                            importNotes: importNotes,
+                                            importTracks: importTracks,
+                                          )),
+                                          child: const Text('确认导入'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                                if (opts == null) return;
+                                final result = await lib.importBackupDetailed(
+                                  path,
+                                  mergeExisting: opts.mergeExisting,
+                                  importNotes: opts.importNotes,
+                                  importTracks: opts.importTracks,
+                                );
                                 notice(
-                                    '新增 ${result.added} 本，跳过 ${result.skipped} 本');
+                                  '新增 ${result['added']} 本，合并 ${result['merged']} 本，跳过 ${result['skipped']} 本（恢复备注 ${result['notesRestored']} 条，追踪 ${result['tracksRestored']} 条）',
+                                );
                               }),
                     ),
                     link(Icons.cleaning_services_outlined, '清除章节图片缓存',

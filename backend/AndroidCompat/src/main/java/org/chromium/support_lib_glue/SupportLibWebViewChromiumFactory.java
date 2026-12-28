@@ -37,6 +37,10 @@ public class SupportLibWebViewChromiumFactory implements WebViewProviderFactoryB
         useWebView2 = enabled;
     }
 
+    public static boolean isUseWebView2() {
+        return useWebView2;
+    }
+
     private static final String[] sWebViewSupportedFeatures =
             new String[] {
                 Features.USER_AGENT_METADATA,
@@ -68,6 +72,9 @@ public class SupportLibWebViewChromiumFactory implements WebViewProviderFactoryB
 
     @Override
     public /* WebViewProvider */ InvocationHandler createWebView(WebView webView) {
+        if (useWebView2) {
+            throw new UnsupportedOperationException("Not supported on WebView2");
+        }
         return BoundaryInterfaceReflectionUtil.createInvocationHandlerFor(
                 new SupportLibWebViewChromium(webView));
     }

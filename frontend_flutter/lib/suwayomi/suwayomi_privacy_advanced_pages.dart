@@ -709,7 +709,7 @@ class _SuwayomiAdvancedSettingsPageState
     final modeText =
         '已开启（间隔 ${_service.cloudflareMinIntervalMs} ms${_service.cloudflareThrottleImages ? '，含图片' : '，仅文档/API'}）';
     if (_service.isEmbeddedMode) {
-      return '$modeText · 嵌入式模式：仅本地生效';
+      return '$modeText · 嵌入式模式：本地生效（UI 与 JVM 工作进程）';
     }
     if (!_service.status.connected) {
       return '$modeText · 后端未连接，连接后自动同步';
@@ -1005,6 +1005,10 @@ class _SuwayomiAdvancedSettingsPageState
               onChanged: _service.cloudflareConservativeMode
                   ? (value) {
                       if (value != null) {
+                        if (_service.isEmbeddedMode) {
+                          EmbeddedSettingsBridge.library
+                              ?.setConservativeIntervalMs(value);
+                        }
                         _service.setCloudflarePolicy(minIntervalMs: value);
                       }
                     }
@@ -1017,9 +1021,15 @@ class _SuwayomiAdvancedSettingsPageState
             subtitle: const Text('默认关闭；开启后翻页与下载速度会更慢，但对限流站点更保守'),
             value: _service.cloudflareThrottleImages,
             onChanged: _service.cloudflareConservativeMode
-                ? (value) => _service.setCloudflarePolicy(
+                ? (value) {
+                    if (_service.isEmbeddedMode) {
+                      EmbeddedSettingsBridge.library
+                          ?.setConservativeThrottleImages(value);
+                    }
+                    _service.setCloudflarePolicy(
                       throttleImages: value,
-                    )
+                    );
+                  }
                 : null,
           ),
           ListTile(
