@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "title": "关于夜间书房背景",
+  "initialState": {
+    "opacityText": "0.18",
+    "accentColor": "#7E57C2",
+    "backgroundAsset": "assets/night_study.png"
+  },
+  "persistKeys": [],
+  "autoRestoreStorage": false,
+  "body": [
+    {
+      "type": "card",
+      "children": [
+        {
+          "type": "text",
+          "text": "夜间书房背景",
+          "style": "headline"
+        },
+        {
+          "type": "spacer",
+          "height": 8
+        },
+        {
+          "type": "text",
+          "text": "本插件为 Yomihime 添加柔和的深靛蓝/岩灰夜间渐变背景图与低饱和紫色强调色，适合在暗光环境下长时间阅读。",
+          "style": "body"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "text",
+              "text": "背景透明度：",
+              "style": "label"
+            },
+            {
+              "type": "text",
+              "text": "{{opacityText}}",
+              "style": "mono"
+            }
+          ]
+        },
+        {
+          "type": "spacer",
+          "height": 4
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "text",
+              "text": "强调色：",
+              "style": "label"
+            },
+            {
+              "type": "text",
+              "text": "{{accentColor}}",
+              "style": "mono"
+            }
+          ]
+        },
+        {
+          "type": "spacer",
+          "height": 4
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "text",
+              "text": "背景资源：",
+              "style": "label"
+            },
+            {
+              "type": "text",
+              "text": "{{backgroundAsset}}",
+              "style": "mono"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "spacer",
+      "height": 12
+    },
+    {
+      "type": "card",
+      "children": [
+        {
+          "type": "text",
+          "text": "透明度说明",
+          "style": "title"
+        },
+        {
+          "type": "spacer",
+          "height": 6
+        },
+        {
+          "type": "text",
+          "text": "默认背景不透明度设为 0.18，在保持文字清晰可读的前提下呈现细腻的夜空层次感。停用或卸载本插件后，应用会立即恢复默认主题与背景。",
+          "style": "body"
+        }
+      ]
+    }
+  ]
+}

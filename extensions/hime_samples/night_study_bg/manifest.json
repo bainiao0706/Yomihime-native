@@ -1,0 +1,24 @@
+{
+  "apiVersion": 1,
+  "id": "org.yomihime.sample.night_study",
+  "name": "夜间书房背景",
+  "version": "1.0.0",
+  "description": "为 Yomihime 提供柔和的深靛蓝夜间渐变背景与紫色强调色。",
+  "publisher": "Yomihime Samples",
+  "permissions": [
+    "theme.write",
+    "page.register"
+  ],
+  "theme": {
+    "background": "assets/night_study.png",
+    "opacity": 0.18,
+    "accentColor": "#7E57C2"
+  },
+  "pages": [
+    {
+      "id": "about",
+      "title": "关于夜间书房背景",
+      "file": "pages/about.json"
+    }
+  ]
+}

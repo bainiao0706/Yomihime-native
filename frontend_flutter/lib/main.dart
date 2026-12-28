@@ -20,8 +20,12 @@ import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/app_page_route.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/image_enhance_shader.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/foundation/platform_utils.dart';
+import 'package:pica_comic/hime/hime_hooks.dart';
+import 'package:pica_comic/hime/hime_manager_page.dart';
+import 'package:pica_comic/hime/hime_registry.dart';
 import 'package:pica_comic/init.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/pages/auth_page.dart';
@@ -37,6 +41,7 @@ import 'package:pica_comic/utils/android_widget.dart';
 import 'package:pica_comic/utils/ohos_widget.dart';
 import 'package:pica_comic/utils/android_first_use_manager.dart';
 import 'package:pica_comic/utils/tags_translation.dart';
+import 'package:pica_comic/utils/translations.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'components/components.dart';
@@ -52,6 +57,7 @@ void main(List<String> args) {
     await init();
     // Resolve app lock and privacy settings before rendering any books.
     await SuwayomiService.instance.init(preferencesOnly: true);
+    await _initHimePluginsSafely();
     FlutterError.onError = (details) {
       LogManager.addLog(LogLevel.error, "Unhandled Exception",
           "${details.exception}\n${details.stack}");
@@ -97,6 +103,45 @@ void main(List<String> args) {
   }, (error, stack) {
     LogManager.addLog(LogLevel.error, "Unhandled Exception", "$error\n$stack");
   });
+}
+
+Future<void> _initHimePluginsSafely() async {
+  try {
+    await LabsConfig.instance.load();
+  } catch (e, s) {
+    LogManager.addLog(
+      LogLevel.warning,
+      "HimeInit",
+      "Failed to load LabsConfig: $e\n$s",
+    );
+  }
+  try {
+    await HimeRegistry.instance.load();
+  } catch (e, s) {
+    LogManager.addLog(
+      LogLevel.warning,
+      "HimeInit",
+      "Failed to load HimeRegistry: $e\n$s",
+    );
+  }
+  try {
+    HimeHooks.attach();
+  } catch (e, s) {
+    LogManager.addLog(
+      LogLevel.warning,
+      "HimeInit",
+      "Failed to attach HimeHooks: $e\n$s",
+    );
+  }
+  try {
+    registerHimePluginsPanel();
+  } catch (e, s) {
+    LogManager.addLog(
+      LogLevel.warning,
+      "HimeInit",
+      "Failed to register Hime plugins panel: $e\n$s",
+    );
+  }
 }
 
 class _CustomScrollBehavior extends MaterialScrollBehavior {
@@ -235,6 +280,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     }
     WidgetsBinding.instance.addObserver(this);
+    LabsConfig.instance.addListener(_onHimeStateChanged);
+    HimeRegistry.instance.addListener(_onHimeStateChanged);
     notifications.init();
 
     // 安全检查截图阻止设置
@@ -257,6 +304,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       imageCache.maximumSizeBytes = 200 * 1024 * 1024;
     }
     super.initState();
+  }
+
+  void _onHimeStateChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    LabsConfig.instance.removeListener(_onHimeStateChanged);
+    HimeRegistry.instance.removeListener(_onHimeStateChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   Widget _buildRootPage() {
@@ -506,7 +567,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                     excluding: locked,
                     child: IgnorePointer(
                       ignoring: locked,
-                      child: child,
+                      child: HimeBackgroundLayer(child: child),
                     ),
                   ),
                 ),
@@ -525,6 +586,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     final val = appdata.appSettings.customFontFamily.trim();
     if (val.isNotEmpty) {
       return (val, null);
+    }
+
+    final pluginFont = HimeHooks.activeFontFamily();
+    if (pluginFont != null && pluginFont.isNotEmpty) {
+      return (pluginFont, null);
     }
 
     String? font;
@@ -573,6 +639,26 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           "Error checking firstUse: $e");
       return true; // 发生错误时，显示欢迎页面
     }
+  }
+
+  List<Locale> _buildSupportedLocales() {
+    const builtIn = <Locale>[
+      Locale('zh', 'CN'),
+      Locale('zh', 'TW'),
+      Locale('en', 'US'),
+    ];
+    final result = <Locale>[...builtIn];
+    final seen = <String>{
+      for (final l in builtIn) '${l.languageCode}_${l.countryCode ?? ''}',
+    };
+    for (final bundle in AppTranslation.availablePluginLocales) {
+      final parsed = AppTranslation.parseLocaleCode(bundle.code);
+      final key = '${parsed.languageCode}_${parsed.countryCode ?? ''}';
+      if (seen.add(key)) {
+        result.add(parsed);
+      }
+    }
+    return result;
   }
 
   @override
@@ -640,11 +726,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
           ],
-          supportedLocales: const [
-            Locale('zh', 'CN'),
-            Locale('zh', 'TW'),
-            Locale('en', 'US')
-          ],
+          supportedLocales: _buildSupportedLocales(),
           builder: (context, widget) {
             ErrorWidget.builder = (details) {
               LogManager.addLog(LogLevel.error, "Unhandled Exception",
@@ -657,6 +739,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             };
             if (widget != null) {
               widget = _wrapRootAppLock(OverlayWidget(widget));
+              if (AppTranslation.isRtl(App.locale)) {
+                widget = Directionality(
+                  textDirection: TextDirection.rtl,
+                  child: widget,
+                );
+              }
               if (App.isDesktop) {
                 widget = Shortcuts(
                   shortcuts: {
@@ -725,11 +813,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           GlobalWidgetsLocalizations.delegate,
           GlobalCupertinoLocalizations.delegate,
         ],
-        supportedLocales: const [
-          Locale('zh', 'CN'),
-          Locale('zh', 'TW'),
-          Locale('en', 'US')
-        ],
+        supportedLocales: _buildSupportedLocales(),
         builder: (context, widget) {
           ErrorWidget.builder = (details) {
             LogManager.addLog(LogLevel.error, "Unhandled Exception",
@@ -742,6 +826,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           };
           if (widget != null) {
             widget = _wrapRootAppLock(OverlayWidget(widget));
+            if (AppTranslation.isRtl(App.locale)) {
+              widget = Directionality(
+                textDirection: TextDirection.rtl,
+                child: widget,
+              );
+            }
             if (App.isDesktop) {
               widget = Shortcuts(
                 shortcuts: {

@@ -1,0 +1,59 @@
+{
+  "schema": "hime-script/1",
+  "handlers": {
+    "recordSession": [
+      {
+        "type": "compute",
+        "key": "durationText",
+        "expr": "formatDuration(elapsedSeconds)"
+      },
+      {
+        "type": "compute",
+        "key": "goalReached",
+        "expr": "elapsedSeconds >= toNumber(goalMinutes) * 60 && toNumber(goalMinutes) > 0"
+      },
+      {
+        "type": "if",
+        "when": "elapsedSeconds > 0",
+        "then": [
+          {
+            "type": "compute",
+            "key": "sessionIndex",
+            "expr": "len(sessions) + 1"
+          },
+          {
+            "type": "compute",
+            "key": "sessionLabel",
+            "expr": "goalReached ? ('会话 #' + sessionIndex + ' · ' + durationText + '（已达标）') : ('会话 #' + sessionIndex + ' · ' + durationText)"
+          },
+          {
+            "type": "list.append",
+            "key": "sessions",
+            "value": "{{sessionLabel}}"
+          },
+          {
+            "type": "storage.save"
+          },
+          {
+            "type": "log",
+            "message": "Recorded reading session: {{sessionLabel}}"
+          },
+          {
+            "type": "return",
+            "expr": "sessionLabel"
+          }
+        ],
+        "else": [
+          {
+            "type": "log",
+            "message": "Skipped recording empty reading session (0s)"
+          },
+          {
+            "type": "return",
+            "value": "empty"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,16 +1,276 @@
 import 'dart:convert';
+import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/app.dart';
 
+/// Lightweight translation bundle contributed by an active `.hime` locale plugin.
+///
+/// Defined directly in `translations.dart` to avoid circular imports between
+/// core translation utilities and the `.hime` plugin subsystem.
+class PluginLocaleBundle {
+  const PluginLocaleBundle({
+    required this.code,
+    required this.name,
+    this.fallback,
+    this.rtl = false,
+    this.fontFamily,
+    this.strings = const {},
+  });
+
+  final String code;
+  final String name;
+  final String? fallback;
+  final bool rtl;
+  final String? fontFamily;
+  final Map<String, String> strings;
+}
+
 extension AppTranslation on String {
-  String _translate() {
-    var locale = App.locale;
-    var key = "${locale.languageCode}_${locale.countryCode}";
-    if (locale.languageCode == "en") {
-      key = "en_US";
+  static const Set<String> _builtInRtlLanguages = <String>{
+    'ar',
+    'fa',
+    'he',
+    'ur',
+  };
+
+  /// Active plugin locale bundles indexed by canonical locale code.
+  static Map<String, PluginLocaleBundle> _pluginLocales = const {};
+
+  /// Normalized lookup index (`lang_COUNTRY` / `lang` -> bundle).
+  static Map<String, PluginLocaleBundle> _pluginLocalesIndex = const {};
+
+  @visibleForTesting
+  static Locale? debugLocaleOverride;
+
+  /// Atomically replaces all active plugin locale bundles.
+  ///
+  /// Passing `const {}` immediately restores built-in translations.
+  static void setPluginLocales(Map<String, PluginLocaleBundle> locales) {
+    if (locales.isEmpty) {
+      _pluginLocales = const {};
+      _pluginLocalesIndex = const {};
+      return;
     }
-    return (_translations[key]?[this]) ?? this;
+
+    final byCode = <String, PluginLocaleBundle>{};
+    final index = <String, PluginLocaleBundle>{};
+    for (final entry in locales.entries) {
+      final bundle = entry.value;
+      final code = bundle.code.trim().isNotEmpty ? bundle.code.trim() : entry.key.trim();
+      if (code.isEmpty) continue;
+      final normalizedBundle = PluginLocaleBundle(
+        code: code,
+        name: bundle.name,
+        fallback: bundle.fallback,
+        rtl: bundle.rtl,
+        fontFamily: bundle.fontFamily,
+        strings: Map<String, String>.unmodifiable(bundle.strings),
+      );
+      byCode[code] = normalizedBundle;
+
+      final normCode = _normalizeLocaleKey(code);
+      if (normCode.isNotEmpty) {
+        index[normCode] = normalizedBundle;
+      }
+      final normEntryKey = _normalizeLocaleKey(entry.key);
+      if (normEntryKey.isNotEmpty) {
+        index.putIfAbsent(normEntryKey, () => normalizedBundle);
+      }
+    }
+
+    _pluginLocales = Map<String, PluginLocaleBundle>.unmodifiable(byCode);
+    _pluginLocalesIndex = Map<String, PluginLocaleBundle>.unmodifiable(index);
+    App.pluginLocaleResolver = _pluginLocales.isEmpty
+        ? null
+        : (code) {
+            final direct = _pluginLocales[code];
+            if (direct != null) return parseLocaleCode(direct.code);
+            final normalized = _pluginLocalesIndex[_normalizeLocaleKey(code)];
+            if (normalized != null) return parseLocaleCode(normalized.code);
+            return null;
+          };
+  }
+
+  /// All currently active plugin locale bundles, sorted by [PluginLocaleBundle.code].
+  static List<PluginLocaleBundle> get availablePluginLocales {
+    if (_pluginLocales.isEmpty) return const [];
+    final list = _pluginLocales.values.toList(growable: false)
+      ..sort((a, b) => a.code.compareTo(b.code));
+    return List<PluginLocaleBundle>.unmodifiable(list);
+  }
+
+  /// Parses a locale code such as `'zh-HK'`, `'zh_HK'`, `'zh-Hant-HK'`, or `'ar'`.
+  static Locale parseLocaleCode(String code) {
+    final parts = code
+        .trim()
+        .split(RegExp(r'[-_]'))
+        .where((part) => part.isNotEmpty)
+        .toList(growable: false);
+    if (parts.isEmpty) {
+      return const Locale('zh', 'CN');
+    }
+    final lang = parts[0].toLowerCase();
+    if (parts.length == 1) {
+      return Locale(lang);
+    }
+    if (parts.length == 2) {
+      if (parts[1].length == 4) {
+        return Locale.fromSubtags(
+          languageCode: lang,
+          scriptCode: _capitalizeScript(parts[1]),
+        );
+      }
+      return Locale(lang, parts[1].toUpperCase());
+    }
+    return Locale.fromSubtags(
+      languageCode: lang,
+      scriptCode: _capitalizeScript(parts[1]),
+      countryCode: parts[2].toUpperCase(),
+    );
+  }
+
+  /// Returns whether [locale] should render right-to-left.
+  static bool isRtl(Locale locale) {
+    final bundle = _lookupPluginBundle(locale);
+    if (bundle != null) {
+      return bundle.rtl;
+    }
+    return _builtInRtlLanguages.contains(locale.languageCode.toLowerCase());
+  }
+
+  /// Returns an optional font family declared by an active plugin locale for [locale].
+  static String? pluginFontFamily(Locale locale) {
+    final visited = <String>{};
+    PluginLocaleBundle? current = _lookupPluginBundle(locale);
+    while (current != null) {
+      final norm = _normalizeLocaleKey(current.code);
+      if (!visited.add(norm)) break;
+      final font = current.fontFamily?.trim();
+      if (font != null && font.isNotEmpty) {
+        return font;
+      }
+      final fallbackCode = current.fallback?.trim();
+      if (fallbackCode == null || fallbackCode.isEmpty) break;
+      current = _lookupPluginBundleByCode(fallbackCode);
+    }
+    return null;
+  }
+
+  static String _capitalizeScript(String raw) {
+    if (raw.isEmpty) return raw;
+    return raw[0].toUpperCase() + raw.substring(1).toLowerCase();
+  }
+
+  static String _normalizeLocaleKey(String code) {
+    final parts = code
+        .trim()
+        .split(RegExp(r'[-_]'))
+        .where((part) => part.isNotEmpty)
+        .toList(growable: false);
+    if (parts.isEmpty) return '';
+    final lang = parts[0].toLowerCase();
+    if (parts.length == 1) return lang;
+    // If script+country are present (e.g. zh-Hant-HK), normalize to lang_COUNTRY
+    // for translation table lookup.
+    final country = parts.length >= 3 ? parts[2] : parts[1];
+    if (country.length == 4 && parts.length == 2) {
+      return '${lang}_${_capitalizeScript(country)}';
+    }
+    return '${lang}_${country.toUpperCase()}';
+  }
+
+  static String _localeToKey(Locale locale) {
+    final lang = locale.languageCode.toLowerCase();
+    final country = locale.countryCode?.trim();
+    if (country != null && country.isNotEmpty) {
+      return '${lang}_${country.toUpperCase()}';
+    }
+    return lang;
+  }
+
+  static PluginLocaleBundle? _lookupPluginBundle(Locale locale) {
+    if (_pluginLocalesIndex.isEmpty) return null;
+    final fullKey = _localeToKey(locale);
+    final exact = _pluginLocalesIndex[fullKey];
+    if (exact != null) return exact;
+    final langOnly = locale.languageCode.toLowerCase();
+    return _pluginLocalesIndex[langOnly];
+  }
+
+  static PluginLocaleBundle? _lookupPluginBundleByCode(String code) {
+    if (_pluginLocalesIndex.isEmpty) return null;
+    final norm = _normalizeLocaleKey(code);
+    if (norm.isEmpty) return null;
+    final exact = _pluginLocalesIndex[norm];
+    if (exact != null) return exact;
+    final langOnly = norm.split('_').first;
+    return _pluginLocalesIndex[langOnly];
+  }
+
+  static String? _lookupBuiltIn(String localeKey, String source) {
+    final direct = _translations[localeKey]?[source];
+    if (direct != null) return direct;
+    if (localeKey == 'en' || localeKey.startsWith('en_')) {
+      return _translations['en_US']?[source];
+    }
+    return null;
+  }
+
+  String _translateForLocale(Locale locale) {
+    final visited = <String>{};
+
+    // 1. Plugin locale strings for normalized key (lang_COUNTRY / lang-COUNTRY / lang).
+    final primaryBundle = _lookupPluginBundle(locale);
+    if (primaryBundle != null) {
+      visited.add(_normalizeLocaleKey(primaryBundle.code));
+      final hit = primaryBundle.strings[this];
+      if (hit != null) return hit;
+
+      // 2. Plugin locale's fallback chain (e.g. zh-HK -> zh_TW -> zh_CN or en_US).
+      String? nextFallback = primaryBundle.fallback;
+      while (nextFallback != null && nextFallback.trim().isNotEmpty) {
+        final fbNorm = _normalizeLocaleKey(nextFallback);
+        if (fbNorm.isEmpty || !visited.add(fbNorm)) break;
+
+        final fbBundle = _lookupPluginBundleByCode(fbNorm);
+        final fbPluginHit = fbBundle?.strings[this];
+        if (fbPluginHit != null) return fbPluginHit;
+
+        final fbBuiltInHit = _lookupBuiltIn(fbNorm, this);
+        if (fbBuiltInHit != null) return fbBuiltInHit;
+
+        nextFallback = fbBundle?.fallback;
+      }
+    }
+
+    // 3. Built-in _translations[localeKey].
+    var key = _localeToKey(locale);
+    if (locale.languageCode.toLowerCase() == 'en') {
+      key = 'en_US';
+    }
+    final builtInHit = _translations[key]?[this];
+    if (builtInHit != null) return builtInHit;
+
+    // 4. Built-in _translations[fallbackKey].
+    final fallbackKey = switch (locale.languageCode.toLowerCase()) {
+      'en' => 'en_US',
+      'zh' => 'zh_CN',
+      _ => null,
+    };
+    if (fallbackKey != null && fallbackKey != key) {
+      final builtInFallbackHit = _translations[fallbackKey]?[this];
+      if (builtInFallbackHit != null) return builtInFallbackHit;
+    }
+
+    // 5. Raw source string.
+    return this;
+  }
+
+  String _translate() {
+    final locale = debugLocaleOverride ?? App.locale;
+    return _translateForLocale(locale);
   }
 
   String get tl => _translate();
@@ -51,6 +311,18 @@ extension AppTranslation on String {
   static bool _initialized = false;
   static Map<String, Map<String, String>> _translations = const {};
 
+  @visibleForTesting
+  static void setBuiltInTranslationsForTesting(
+    Map<String, Map<String, String>> translations,
+  ) {
+    _translations = {
+      for (final e in translations.entries)
+        e.key: Map<String, String>.unmodifiable(e.value),
+    };
+    _enToZhCache = null;
+    _initialized = true;
+  }
+
   static Future<void> init() async {
     if (_initialized) {
       return;
@@ -60,6 +332,7 @@ extension AppTranslation on String {
     _translations = {
       for (var e in json.entries) e.key: Map<String, String>.from(e.value)
     };
+    _enToZhCache = null;
     _initialized = true;
   }
 }

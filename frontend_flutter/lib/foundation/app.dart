@@ -166,16 +166,20 @@ class App {
 
   static bool temporaryDisablePopGesture = false;
 
+  static Locale? Function(String code)? pluginLocaleResolver;
+
   static Locale get locale {
     Locale deviceLocale = PlatformDispatcher.instance.locale;
     if (deviceLocale.languageCode == "zh" && deviceLocale.scriptCode == "Hant") {
       deviceLocale = const Locale("zh", "TW");
     }
-    return switch (appdata.settings[50]) {
+    final setting = appdata.settings[50];
+    return switch (setting) {
       "cn" => const Locale("zh", "CN"),
       "tw" => const Locale("zh", "TW"),
       "en" => const Locale("en", "US"),
-      _ => deviceLocale,
+      "" => deviceLocale,
+      _ => pluginLocaleResolver?.call(setting) ?? deviceLocale,
     };
   }
 

@@ -1,0 +1,670 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yomihime.local/schemas/hime/v1/page.schema.json",
+  "title": "Yomihime .hime Declarative Page Schema (schemaVersion 1)",
+  "description": "Schema for declarative UI page JSON files (pages/*.json) inside a Yomihime .hime v1 plugin package.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "title",
+    "body"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "description": "Declarative page schema version. Must be 1.",
+      "const": 1
+    },
+    "title": {
+      "type": "string",
+      "description": "Page title displayed in the host header.",
+      "minLength": 1
+    },
+    "initialState": {
+      "type": "object",
+      "description": "Initial key-value state map for the page. Values can be strings, numbers, booleans, null, arrays, or objects.",
+      "additionalProperties": true
+    },
+    "persistKeys": {
+      "type": "array",
+      "description": "State keys saved to and loaded from plugin-isolated local storage when using storage.* actions. Requires storage.local permission.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "autoRestoreStorage": {
+      "type": "boolean",
+      "description": "If true, automatically restores persistKeys from isolated storage when the page opens. Requires storage.local permission.",
+      "default": false
+    },
+    "script": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Optional script ID declared under manifest.json scripts[] to handle script.call actions. Requires script.run permission."
+    },
+    "body": {
+      "type": "array",
+      "description": "Ordered list of top-level declarative UI nodes rendered inside the page.",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    }
+  },
+  "$defs": {
+    "node": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/textNode"
+        },
+        {
+          "$ref": "#/$defs/inputNode"
+        },
+        {
+          "$ref": "#/$defs/listNode"
+        },
+        {
+          "$ref": "#/$defs/buttonNode"
+        },
+        {
+          "$ref": "#/$defs/conditionNode"
+        },
+        {
+          "$ref": "#/$defs/cardNode"
+        },
+        {
+          "$ref": "#/$defs/rowNode"
+        },
+        {
+          "$ref": "#/$defs/columnNode"
+        },
+        {
+          "$ref": "#/$defs/dividerNode"
+        },
+        {
+          "$ref": "#/$defs/spacerNode"
+        }
+      ]
+    },
+    "textNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "text"
+        },
+        "text": {
+          "type": "string",
+          "description": "Static text or template string containing {{expr}} safe expressions."
+        },
+        "style": {
+          "type": "string",
+          "enum": [
+            "display",
+            "title",
+            "subtitle",
+            "body",
+            "caption",
+            "mono",
+            "bold"
+          ],
+          "description": "Optional semantic text style mapped to the host theme."
+        },
+        "visibleIf": {
+          "type": "string",
+          "description": "Optional safe boolean expression controlling visibility."
+        }
+      }
+    },
+    "inputNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "bind"
+      ],
+      "properties": {
+        "type": {
+          "const": "input"
+        },
+        "bind": {
+          "type": "string",
+          "minLength": 1,
+          "description": "State key bound to this input field."
+        },
+        "label": {
+          "type": "string",
+          "description": "Optional input label."
+        },
+        "placeholder": {
+          "type": "string",
+          "description": "Optional hint text shown when empty."
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "listNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "bind"
+      ],
+      "properties": {
+        "type": {
+          "const": "list"
+        },
+        "bind": {
+          "type": "string",
+          "minLength": 1,
+          "description": "State key referencing an array value to display."
+        },
+        "emptyText": {
+          "type": "string",
+          "description": "Text shown when the bound array is empty."
+        },
+        "itemTemplate": {
+          "type": "string",
+          "description": "Optional {{expr}} template for each item (e.g. {{item}})."
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "buttonNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "label",
+        "actions"
+      ],
+      "properties": {
+        "type": {
+          "const": "button"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Button label text (may include {{expr}})."
+        },
+        "icon": {
+          "type": "string",
+          "description": "Optional built-in icon token."
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "filled",
+            "outlined",
+            "text"
+          ],
+          "description": "Optional host button style variant."
+        },
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Ordered sequence of actions executed when the button is tapped.",
+          "items": {
+            "$ref": "#/$defs/action"
+          }
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "conditionNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "expr",
+        "then"
+      ],
+      "properties": {
+        "type": {
+          "const": "condition"
+        },
+        "expr": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Safe boolean expression evaluated against page state."
+        },
+        "then": {
+          "type": "array",
+          "description": "Nodes rendered when expr evaluates to truthy.",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "else": {
+          "type": "array",
+          "description": "Optional nodes rendered when expr evaluates to falsy.",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      }
+    },
+    "cardNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "children"
+      ],
+      "properties": {
+        "type": {
+          "const": "card"
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional section header inside the card (supports {{expr}})."
+        },
+        "padding": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "rowNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "children"
+      ],
+      "properties": {
+        "type": {
+          "const": "row"
+        },
+        "spacing": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "wrap": {
+          "type": "boolean",
+          "default": false
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "columnNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "children"
+      ],
+      "properties": {
+        "type": {
+          "const": "column"
+        },
+        "spacing": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "dividerNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "divider"
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "spacerNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "spacer"
+        },
+        "height": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "width": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "visibleIf": {
+          "type": "string"
+        }
+      }
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "set"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "description": "Literal JSON value or {{expr}} template assigned to state[key]."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key",
+            "expr"
+          ],
+          "properties": {
+            "type": {
+              "const": "compute"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expr": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Safe expression whose evaluated result is assigned to state[key]."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "storage.save"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Optional subset of persistKeys to save. Defaults to all persistKeys."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "storage.load"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Optional subset of persistKeys to restore. Defaults to all persistKeys."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "storage.clear"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Optional subset of persistKeys to delete. Defaults to clearing all keys for this plugin."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "timer.start"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "description": "State key holding elapsed seconds."
+            },
+            "targetKey": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Alias for key used by some templates."
+            },
+            "intervalMs": {
+              "type": "integer",
+              "minimum": 250,
+              "maximum": 60000,
+              "default": 1000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "timer.pause"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "timer.reset"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "targetKey": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "list.append"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "description": "Literal JSON value or {{expr}} template appended to state[key]."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ],
+          "properties": {
+            "type": {
+              "const": "list.clear"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "route"
+          ],
+          "properties": {
+            "type": {
+              "const": "nav.open"
+            },
+            "route": {
+              "type": "string",
+              "enum": [
+                "settings",
+                "about",
+                "downloads",
+                "logs",
+                "labs"
+              ],
+              "description": "Allowlisted host route. Requires nav.open permission."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "message"
+          ],
+          "properties": {
+            "type": {
+              "const": "toast"
+            },
+            "message": {
+              "type": "string",
+              "description": "Short notification message (supports {{expr}})."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "handler"
+          ],
+          "properties": {
+            "type": {
+              "const": "script.call"
+            },
+            "scriptId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Optional script ID overriding the page-level script field."
+            },
+            "handler": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Named handler inside the hime-script/1 JSON script file."
+            },
+            "args": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Optional JSON arguments passed to the script handler."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

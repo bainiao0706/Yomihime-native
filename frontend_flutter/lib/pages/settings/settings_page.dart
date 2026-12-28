@@ -1497,22 +1497,39 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         fluent.ListTile(
           title: Text("语言".tl),
-          trailing: fluent.ComboBox<int>(
-            value: ["", "cn", "tw", "en"].indexOf(appdata.settings[50]),
-            items: const [
-              fluent.ComboBoxItem(value: 0, child: Text("System")),
-              fluent.ComboBoxItem(value: 1, child: Text("中文(简体)")),
-              fluent.ComboBoxItem(value: 2, child: Text("中文(繁體)")),
-              fluent.ComboBoxItem(value: 3, child: Text("English")),
-            ],
-            onChanged: (value) {
-              if (value == null) return;
-              appdata.settings[50] = ["", "cn", "tw", "en"][value];
-              appdata.updateSettings();
-              MyApp.updater?.call();
-            },
-            placeholder: const Text("Select"),
-          ),
+          trailing: () {
+            final pluginLocales = AppTranslation.availablePluginLocales;
+            final codes = <String>[
+              "",
+              "cn",
+              "tw",
+              "en",
+              ...pluginLocales.map((e) => e.code),
+            ];
+            final labels = <String>[
+              "System",
+              "中文(简体)",
+              "中文(繁體)",
+              "English",
+              ...pluginLocales.map((e) => e.name),
+            ];
+            final rawIndex = codes.indexOf(appdata.settings[50]);
+            final selectedIndex = rawIndex >= 0 ? rawIndex : 0;
+            return fluent.ComboBox<int>(
+              value: selectedIndex,
+              items: [
+                for (var i = 0; i < labels.length; i++)
+                  fluent.ComboBoxItem(value: i, child: Text(labels[i])),
+              ],
+              onChanged: (value) {
+                if (value == null || value < 0 || value >= codes.length) return;
+                appdata.settings[50] = codes[value];
+                appdata.updateSettings();
+                MyApp.updater?.call();
+              },
+              placeholder: const Text("Select"),
+            );
+          }(),
         ),
         fluent.ListTile(
           title: Text("需要身份验证".tl),
@@ -2829,15 +2846,35 @@ class _SettingsPageState extends State<SettingsPage> {
         ListTile(
           title: Text("语言".tl),
           //leading: const Icon(Icons.language),
-          trailing: components.Select(
-            initialValue: ["", "cn", "tw", "en"].indexOf(appdata.settings[50]),
-            values: const ["System", "中文(简体)", "中文(繁體)", "English"],
-            onChange: (value) {
-              appdata.settings[50] = ["", "cn", "tw", "en"][value];
-              appdata.updateSettings();
-              MyApp.updater?.call();
-            },
-          ),
+          trailing: () {
+            final pluginLocales = AppTranslation.availablePluginLocales;
+            final codes = <String>[
+              "",
+              "cn",
+              "tw",
+              "en",
+              ...pluginLocales.map((e) => e.code),
+            ];
+            final labels = <String>[
+              "System",
+              "中文(简体)",
+              "中文(繁體)",
+              "English",
+              ...pluginLocales.map((e) => e.name),
+            ];
+            final rawIndex = codes.indexOf(appdata.settings[50]);
+            final selectedIndex = rawIndex >= 0 ? rawIndex : 0;
+            return components.Select(
+              initialValue: selectedIndex,
+              values: labels,
+              onChange: (value) {
+                if (value < 0 || value >= codes.length) return;
+                appdata.settings[50] = codes[value];
+                appdata.updateSettings();
+                MyApp.updater?.call();
+              },
+            );
+          }(),
         ),
 
         SwitchListTile(

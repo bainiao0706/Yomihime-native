@@ -1,0 +1,29 @@
+{
+  "apiVersion": 1,
+  "id": "org.yomihime.sample.reading_timer",
+  "name": "阅读计时器",
+  "version": "1.0.0",
+  "description": "支持每日阅读目标、自动持久化存储与会话记录的声明式阅读计时器插件。",
+  "publisher": "Yomihime Samples",
+  "permissions": [
+    "page.register",
+    "storage.local",
+    "script.run",
+    "events.read",
+    "nav.open"
+  ],
+  "pages": [
+    {
+      "id": "timer",
+      "title": "阅读计时器",
+      "file": "pages/timer.json"
+    }
+  ],
+  "scripts": [
+    {
+      "id": "timer_logic",
+      "file": "scripts/timer_logic.json",
+      "entry": "hime-script/1"
+    }
+  ]
+}

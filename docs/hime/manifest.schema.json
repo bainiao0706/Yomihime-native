@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yomihime.local/schemas/hime/v1/manifest.schema.json",
+  "title": "Yomihime .hime Plugin Manifest (apiVersion 1)",
+  "description": "Manifest schema for Yomihime .hime v1 extension packages. Placed at the root of the ZIP archive as manifest.json with no outer wrapper directory.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "publisher",
+    "version",
+    "apiVersion"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Globally unique reverse-DNS style plugin identifier.",
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9_-]+)+$",
+      "examples": [
+        "example.night_study_bg",
+        "org.community.zh_hk_locale",
+        "dev.reader.reading_timer"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable display name shown in the Labs plugin manager.",
+      "minLength": 1
+    },
+    "publisher": {
+      "type": "string",
+      "description": "Author or organization publishing the plugin."
+    },
+    "version": {
+      "type": "string",
+      "description": "Semantic version string in strict x.y.z format.",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "examples": [
+        "1.0.0",
+        "1.2.3"
+      ]
+    },
+    "apiVersion": {
+      "type": "integer",
+      "description": "Target .hime runtime contract version. Must be 1.",
+      "const": 1
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional summary displayed during import preview and in plugin details."
+    },
+    "permissions": {
+      "type": "array",
+      "description": "Explicit list of sandbox permissions requested by this plugin. Adding new permissions on update requires user re-authorization.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "theme.write",
+          "i18n.extend",
+          "page.register",
+          "storage.local",
+          "events.read",
+          "nav.open",
+          "script.run"
+        ]
+      }
+    },
+    "theme": {
+      "type": "object",
+      "description": "Optional visual customization applied within the app chrome and strictly inside the app lock boundary. Requires theme.write permission.",
+      "additionalProperties": false,
+      "properties": {
+        "background": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/relativePath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional relative path to a background image inside the package (max 4096x4096 px, single file <= 10 MiB)."
+        },
+        "opacity": {
+          "type": "number",
+          "description": "Background overlay opacity between 0.0 and 1.0.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "accentColor": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional hex accent color (#RRGGBB or #AARRGGBB)."
+        },
+        "fontFamily": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional installed/bundled font family name override."
+        }
+      }
+    },
+    "locales": {
+      "type": "object",
+      "description": "Optional locale dictionary map keyed by locale code (e.g. zh_HK, ar_SA). Values may be a shorthand relative path string or a full locale descriptor object. Requires i18n.extend permission.",
+      "propertyNames": {
+        "pattern": "^[A-Za-z]{2,3}([_-][A-Za-z0-9]{2,8})*$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/relativePath"
+          },
+          {
+            "$ref": "#/$defs/localeDescriptor"
+          }
+        ]
+      }
+    },
+    "pages": {
+      "type": "array",
+      "description": "Optional declarative pages registered by this plugin. Requires page.register permission.",
+      "items": {
+        "$ref": "#/$defs/pageEntry"
+      }
+    },
+    "scripts": {
+      "type": "array",
+      "description": "Optional restricted hime-script/1 logic files. Requires script.run permission.",
+      "items": {
+        "$ref": "#/$defs/scriptEntry"
+      }
+    }
+  },
+  "$defs": {
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Safe relative archive path using forward slashes. Must not be absolute, contain backslashes, drive prefixes, NUL bytes, or '..' traversal segments.",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\)(?![A-Za-z]:)[^\\u0000]+$"
+    },
+    "localeDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ],
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/relativePath",
+          "description": "Relative path to the locale JSON file mapping source keys to translated strings."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Localized display name for this language option."
+        },
+        "fallback": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional fallback locale code when a key is missing (e.g. zh_TW)."
+        },
+        "rtl": {
+          "type": "boolean",
+          "description": "Whether this locale uses right-to-left text direction.",
+          "default": false
+        },
+        "fontFamily": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional font family preferred when this locale is active."
+        }
+      }
+    },
+    "pageEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "file"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*$",
+          "description": "Unique page identifier within this plugin."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Display title of the plugin page entry."
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional built-in icon token (e.g. timer, palette, translate, extension)."
+        },
+        "file": {
+          "$ref": "#/$defs/relativePath",
+          "description": "Relative path to the declarative page JSON file conforming to page.schema.json."
+        }
+      }
+    },
+    "scriptEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "file",
+        "entry"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*$",
+          "description": "Unique script identifier within this plugin."
+        },
+        "file": {
+          "$ref": "#/$defs/relativePath",
+          "description": "Relative path to the restricted hime-script/1 JSON file."
+        },
+        "entry": {
+          "type": "string",
+          "const": "hime-script/1",
+          "description": "Script runtime identifier. Only hime-script/1 is supported."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "apiVersion": 1,
+  "id": "org.yomihime.sample.zh_hk",
+  "name": "繁體中文（香港）語言包",
+  "version": "1.0.0",
+  "description": "為 Yomihime 新增香港繁體中文（zh-HK）介面翻譯，未覆蓋的詞條自動回退至繁體中文（台灣）。",
+  "publisher": "Yomihime Samples",
+  "permissions": [
+    "i18n.extend"
+  ],
+  "locales": {
+    "zh-HK": {
+      "file": "locales/zh-HK.json",
+      "name": "繁體中文（香港）",
+      "fallback": "zh_TW",
+      "rtl": false
+    }
+  }
+}

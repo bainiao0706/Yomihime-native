@@ -1,0 +1,187 @@
+{
+  "schemaVersion": 1,
+  "title": "阅读计时器",
+  "initialState": {
+    "elapsedSeconds": 0,
+    "goalMinutes": "30",
+    "timerRunning": false,
+    "sessions": []
+  },
+  "persistKeys": [
+    "elapsedSeconds",
+    "goalMinutes",
+    "sessions"
+  ],
+  "autoRestoreStorage": true,
+  "script": "scripts/timer_logic.json",
+  "body": [
+    {
+      "type": "card",
+      "children": [
+        {
+          "type": "text",
+          "text": "本次阅读时长",
+          "style": "label"
+        },
+        {
+          "type": "spacer",
+          "height": 6
+        },
+        {
+          "type": "text",
+          "text": "{{formatDuration(elapsedSeconds)}}",
+          "style": "headline",
+          "mono": true
+        },
+        {
+          "type": "spacer",
+          "height": 10
+        },
+        {
+          "type": "condition",
+          "when": "elapsedSeconds >= toNumber(goalMinutes) * 60 && toNumber(goalMinutes) > 0",
+          "then": [
+            {
+              "type": "text",
+              "text": "已达成今日阅读目标！",
+              "style": "title"
+            }
+          ],
+          "else": [
+            {
+              "type": "text",
+              "text": "距离今日目标还剩：{{formatDuration(max(0, toNumber(goalMinutes) * 60 - elapsedSeconds))}}",
+              "style": "body"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "spacer",
+      "height": 12
+    },
+    {
+      "type": "card",
+      "children": [
+        {
+          "type": "input",
+          "key": "goalMinutes",
+          "label": "每日目标（分钟）",
+          "placeholder": "30",
+          "keyboardType": "number"
+        },
+        {
+          "type": "spacer",
+          "height": 12
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "开始计时",
+              "actions": [
+                {
+                  "type": "timer.start",
+                  "key": "elapsedSeconds"
+                }
+              ]
+            },
+            {
+              "type": "spacer",
+              "width": 8
+            },
+            {
+              "type": "button",
+              "label": "暂停并保存",
+              "actions": [
+                {
+                  "type": "timer.pause"
+                },
+                {
+                  "type": "storage.save"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "spacer",
+          "height": 8
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "记录本次会话",
+              "actions": [
+                {
+                  "type": "script.call",
+                  "handler": "recordSession"
+                },
+                {
+                  "type": "storage.save"
+                }
+              ]
+            },
+            {
+              "type": "spacer",
+              "width": 8
+            },
+            {
+              "type": "button",
+              "label": "清零",
+              "actions": [
+                {
+                  "type": "timer.reset",
+                  "key": "elapsedSeconds"
+                },
+                {
+                  "type": "storage.save"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "spacer",
+          "height": 8
+        },
+        {
+          "type": "button",
+          "label": "打开设置",
+          "actions": [
+            {
+              "type": "nav.open",
+              "route": "settings"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "spacer",
+      "height": 12
+    },
+    {
+      "type": "card",
+      "children": [
+        {
+          "type": "text",
+          "text": "已记录的会话（{{len(sessions)}}）",
+          "style": "title"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "type": "list",
+          "key": "sessions",
+          "emptyText": "暂无阅读会话记录"
+        }
+      ]
+    }
+  ]
+}
