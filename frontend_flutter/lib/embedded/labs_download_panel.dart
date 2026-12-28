@@ -41,7 +41,7 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
           title: const Text('使用 Mister Download Manager？'),
           content: Text('将图片直链作为命令行参数交给本机 MDM，其他本机进程可能看到链接。'
               '不传递图源 Cookie 和请求头。带查询参数的链接、保守模式和失败的页面使用内置下载。'
-              '\n\nMDM 在后台运行，最多同时下载 4 张图片，进度在本应用查看。'
+              '\n\nMDM 会立即创建临时任务，最多同时提交 4 张图片，完成后不保留 MDM 历史。'
               '\n\n${MdmAdapter.executable}'),
           actions: [
             TextButton(
@@ -287,7 +287,7 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
             ),
             const SizedBox(height: 10),
             Text(MdmAdapter.available
-                ? '已检测到 Mister Download Manager。后台下载最多同时处理 4 张图片，进度在本应用查看。'
+                ? '已检测到 Mister Download Manager。下载章节时自动创建 MDM 临时任务，最多同时处理 4 张图片。完成后请在本应用查看离线章节。'
                 : '未检测到 Mister Download Manager 命令行工具，将使用内置下载器。'),
             if (mode == _kDownloadModeExternalMdm)
               Text('${MdmAdapter.executable}\\n保守模式、带查询参数的链接及失败页面使用内置下载。'),

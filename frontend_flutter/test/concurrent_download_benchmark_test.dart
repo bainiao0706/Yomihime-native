@@ -159,6 +159,7 @@ class _StreamingMockHost extends ExtensionHost {
 
   final int pagesPerChapter;
   final Duration stepDelay;
+  bool loseTask = false;
   final List<JsonMap> limitsCalls = <JsonMap>[];
   final List<JsonMap> enqueueCalls = <JsonMap>[];
   final List<String> cancelledTasks = <String>[];
@@ -179,6 +180,7 @@ class _StreamingMockHost extends ExtensionHost {
     JsonMap? Function()? session,
     String profileId = '0',
   }) async {
+    if (loseTask && command['op'] == 'image') return base64Encode(_validPngBytes);
     if (command['op'] == 'pages') {
       final chUrl = (command['url'] ?? '').toString();
       return List<JsonMap>.generate(
@@ -236,6 +238,7 @@ class _StreamingMockHost extends ExtensionHost {
       'errors': <String>[],
       'files': <String>[],
     };
+    if (loseTask) return {'taskId': taskId, 'state': 'queued'};
     _tasks[taskId] = state;
     unawaited(() async {
       for (var i = 0; i < pages.length; i++) {
@@ -263,6 +266,7 @@ class _StreamingMockHost extends ExtensionHost {
 
   @override
   Future<JsonMap> dlStatus(String taskId) async {
+    if (loseTask) return {'taskId': taskId, 'state': 'not_found'};
     final task = _tasks[taskId];
     if (task == null) {
       throw StateError('Unknown task: $taskId');
@@ -448,7 +452,7 @@ void main() {
   });
 
   group('Concurrent download engine & loopback HTTP benchmark', () {
-    test('MDM CLI downloads and validates an offline chapter without internal image calls', () async {
+    test('MDM desktop submission downloads and validates an offline chapter without internal image calls', () async {
       final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 10));
       server.fixedBody = _validPngBytes;
       addTearDown(server.close);
@@ -461,8 +465,11 @@ void main() {
       _registerSource(lib, '10', 'MDM');
       final bookId = _insertBook(lib);
       final id = _insertChapters(lib, bookId, 1).single;
+      final routes = <String>{};
+      lib.addListener(() => routes.addAll(lib.downloadQueue.map((t) => t.route)));
       lib.enqueueBookDownloads(bookId);
       await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(routes, contains('已提交 MDM 2 页'));
       expect(server.totalRequests, 2);
       expect(lib.offlineDirectory(id), isNotNull);
     }, skip: !MdmAdapter.available);
@@ -749,6 +756,21 @@ void main() {
   });
 
   group('Worker streaming download bridge', () {
+    test('a missing worker task retries through the source instead of polling forever', () async {
+      final host = _StreamingMockHost(root, pagesPerChapter: 2)..loseTask = true;
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+      await LabsConfig.instance.unlock();
+      lib.setLabsDownloadEnabled(true);
+      _registerSource(lib, '10', '流式图源');
+      final bookId = _insertBook(lib);
+      final id = _insertChapters(lib, bookId, 1).single;
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(host.enqueueCalls, hasLength(1));
+      expect(lib.offlineDirectory(id), isNotNull);
+    });
+
     test('uses dlEnqueue/dlStatus/dlSetLimits when Labs streaming is enabled and packs CBZ atomically',
         () async {
       final host = _StreamingMockHost(

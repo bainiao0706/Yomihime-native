@@ -218,6 +218,9 @@ void main() {
 
   test('MDM leaves credentials and non-direct links to the plugin', () {
     expect(MdmAdapter.accepts('https://example.org/1.jpg'), isTrue);
+    expect(MdmAdapter.addressFor({'image': '', 'imageUrl': 'https://example.org/1.jpg'}), 'https://example.org/1.jpg');
+    expect(MdmAdapter.addressFor({'url': 'https://example.org/01.WEBP'}), 'https://example.org/01.WEBP');
+    expect(MdmAdapter.addressFor({'url': 'https://example.org/chapter/1'}), isEmpty);
     for (final url in [
       'https://a:b@example.org/a',
       'https://example.org/a?token=1',

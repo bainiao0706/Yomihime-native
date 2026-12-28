@@ -271,6 +271,7 @@ class DownloadTask {
   String status;
   double progress;
   String? error;
+  String route = '';
 }
 
 class Library extends ChangeNotifier {
@@ -4228,6 +4229,11 @@ class Library extends ChangeNotifier {
           lastReportedCompleted = completed;
           _updateDownloadProgress(chapterId, completed / total);
         }
+        if (state == 'not_found') {
+          // The worker restarted or dropped this job. Retry via page requests.
+          _updateDownloadProgress(chapterId, 0);
+          return false;
+        }
         if (state == 'completed') {
           break;
         }
@@ -4250,6 +4256,9 @@ class Library extends ChangeNotifier {
           throw StateError(
             errors.isNotEmpty ? errors.join('; ') : '章节下载失败',
           );
+        }
+        if (state != 'queued' && state != 'running') {
+          throw StateError('下载器返回未知任务状态：$state');
         }
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
@@ -4305,6 +4314,13 @@ class Library extends ChangeNotifier {
     final asCbz = downloadAsCbz;
     final withMetadata = embedComicInfo;
     try {
+      final task = _downloadQueue.where((t) => t.chapterId == id).firstOrNull;
+      void reportRoute(String route) {
+        if (_disposed || task == null || task.route == route) return;
+        task.route = route;
+        notifyListeners();
+      }
+      reportRoute('正在获取分页');
       // Broken offline data must never be the input to its own repair.
       final list = await pages(book, {...ch, 'offline': null});
       if (_disposed || _cancelledDownloads.contains(id)) {
@@ -4315,11 +4331,15 @@ class Library extends ChangeNotifier {
       _syncGlobalImageSemaphoreLimit();
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
-      final useMdm = LabsConfig.instance.unlocked &&
-          downloadMode == 'external_mdm' &&
-          !conservativeRequests &&
-          MdmAdapter.available &&
-          list.any((page) => MdmAdapter.accepts((page['image'] ?? page['imageUrl'] ?? '').toString()));
+      final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
+      final useMdm = requestedMdm && !conservativeRequests && MdmAdapter.available &&
+          list.any((page) => MdmAdapter.accepts(MdmAdapter.addressFor(page)));
+      reportRoute(!requestedMdm ? '' : useMdm ? '正在提交到 MDM'
+          : conservativeRequests ? '保守模式，使用内置下载'
+          : !MdmAdapter.available ? '未找到 MDM，使用内置下载'
+          : '无可用直链，使用图源下载');
+      var mdmFailures = 0;
+      var submitted = 0;
       final handledByStreaming = !useMdm && await _tryStreamingDownload(
         chapterId: id,
         book: book,
@@ -4362,15 +4382,18 @@ class Library extends ChangeNotifier {
                     return;
                   }
                   Uint8List? external;
-                  if (useMdm && retries == 0) {
+                  final address = useMdm ? MdmAdapter.addressFor(page) : '';
+                  if (useMdm && retries == 0 && MdmAdapter.accepts(address)) {
                     await _mdmSlots.acquire();
                     try {
                       external = await MdmAdapter.fetch(
-                        (page['image'] ?? page['imageUrl'] ?? '').toString(),
-                        stage!,
+                        address,
                         () => _disposed || _cancelledDownloads.contains(id) ||
-                            firstError != null || !LabsConfig.instance.unlocked ||
+                            firstError != null || mdmFailures >= 3 || !LabsConfig.instance.unlocked ||
                             downloadMode != 'external_mdm' || conservativeRequests,
+                        chapter: id,
+                        page: i,
+                        onSubmitted: () => reportRoute('已提交 MDM ${++submitted} 页'),
                       );
                       if (external != null) {
                         try {
@@ -4381,6 +4404,10 @@ class Library extends ChangeNotifier {
                       }
                     } finally {
                       _mdmSlots.release();
+                    }
+                    if (external == null) {
+                      mdmFailures++;
+                      reportRoute('MDM 未完成，转图源下载');
                     }
                     if (firstError != null) return;
                     if (_disposed || _cancelledDownloads.contains(id)) {
@@ -4411,12 +4438,14 @@ class Library extends ChangeNotifier {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
+              if (!validated) {
+                await _validateImageBytes(data, book, ch, page, i);
+              }
               if (firstError != null) return;
               if (_disposed || _cancelledDownloads.contains(id)) {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
-              if (!validated) await _validateImageBytes(data, book, ch, page, i);
               if (cbzExts != null) {
                 final ext = _sniffImageExtension(data);
                 if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');

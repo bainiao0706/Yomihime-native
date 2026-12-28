@@ -322,6 +322,8 @@ class _EmbeddedDownloadQueuePageState extends State<EmbeddedDownloadQueuePage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (isDownloading && t.route.isNotEmpty)
+            Text(t.route, style: Theme.of(context).textTheme.bodySmall),
           const SizedBox(height: 4),
           Row(
             children: [

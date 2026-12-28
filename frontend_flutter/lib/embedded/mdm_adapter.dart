@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
-/// The installed MDM CLI writes one file synchronously. Never use a path
+/// Submit an immediate task to the desktop app. The CLI only acknowledges submission. Never use a path
 /// supplied by a source, a plugin, or an imported settings database.
 class MdmAdapter {
   static String get executable => p.join(
@@ -28,53 +28,88 @@ class MdmAdapter {
         !address.contains(RegExp(r'[\x00-\x20"\\]'));
   }
 
-  static Future<Uint8List?> fetch(
-      String address, Directory stage, bool Function() cancelled) async {
+  static String addressFor(Map<String, dynamic> page) {
+    for (final key in ['image', 'imageUrl']) {
+      final candidate = (page[key] ?? '').toString().trim();
+      if (candidate.isNotEmpty) return candidate;
+    }
+    // Some sources expose the direct file only as the page URL.
+    final url = (page['url'] ?? '').toString().trim();
+    return RegExp(r'\.(png|jpe?g|gif|webp|avif|bmp)$', caseSensitive: false)
+            .hasMatch(url)
+        ? url
+        : '';
+  }
+
+  static Future<Uint8List?> fetch(String address, bool Function() cancelled,
+      {required int chapter,
+      required int page,
+      void Function()? onSubmitted}) async {
     if (!accepts(address) || !available || cancelled()) return null;
-    final folder = await stage.createTemp('mdm-');
-    final target = File(p.join(folder.path, 'page.img'));
+    // Keep late desktop writes outside the committed offline chapter.
+    final folder = await Directory.systemTemp.createTemp('yomihime-mdm-');
+    final nonce = p.basename(folder.path).split('-').last;
+    final name = 'Yomihime-$chapter-${page + 1}-$nonce.img';
+    final target = File(p.join(folder.path, name));
+    final partial = File('${target.path}.mdm.part');
     const limit = 48 * 1024 * 1024;
-    Timer? watchdog;
     try {
-      final process = await Process.start(executable,
-          ['get', '--direct', '--json', '-c', '1', '-o', target.path, address],
+      if (cancelled()) return null;
+      final process = await Process.start(
+          executable,
+          [
+            'add',
+            '--silent',
+            '--private',
+            '--json',
+            '-o',
+            folder.path,
+            '-f',
+            name,
+            address,
+          ],
           runInShell: false);
-      final elapsed = Stopwatch()..start();
-      var aborted = false;
-      watchdog = Timer.periodic(const Duration(milliseconds: 200), (_) {
-        try {
-          if (cancelled() ||
-              elapsed.elapsed >= const Duration(seconds: 60) ||
-              folder
-                  .listSync(followLinks: false)
-                  .whereType<File>()
-                  .any((file) => file.statSync().size > limit)) {
-            aborted = true;
-            process.kill();
-          }
-        } on FileSystemException {
-          aborted = true;
-          process.kill();
-        }
-      });
-      // Drain both streams without retaining URLs or error responses in logs.
-      final code = process.exitCode;
-      await Future.wait(
+      final streams = Future.wait(
           [process.stdout.drain<void>(), process.stderr.drain<void>()]);
-      if (await code != 0 || aborted || cancelled() || !await target.exists()) {
-        return null;
+      final code = await process.exitCode.timeout(const Duration(seconds: 8),
+          onTimeout: () {
+        process.kill();
+        return -1;
+      });
+      await streams.timeout(const Duration(seconds: 2));
+      if (code != 0 || cancelled()) return null;
+      onSubmitted?.call();
+      // MDM preallocates .mdm.part and renames it only on completion.
+      // Its CLI returns before the file exists. Never import a partial file.
+      final elapsed = Stopwatch()..start();
+      while (!cancelled() && elapsed.elapsed < const Duration(seconds: 60)) {
+        if (await target.exists()) {
+          final size = await target.length();
+          if (size <= 0 || size > limit) return null;
+          return await target.readAsBytes();
+        }
+        final stat = await partial.stat();
+        if (stat.size > limit) return null;
+        if (stat.type == FileSystemEntityType.notFound &&
+            elapsed.elapsed >= const Duration(seconds: 8)) {
+          return null;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
-      final size = await target.length();
-      if (size <= 0 || size > limit) return null;
-      return await target.readAsBytes();
+      return null;
+    } on TimeoutException {
+      return null;
     } on ProcessException {
       return null;
     } on FileSystemException catch (e) {
       if (e.osError?.errorCode == 112) rethrow;
       return null;
     } finally {
-      watchdog?.cancel();
-      if (await folder.exists()) await folder.delete(recursive: true);
+      try {
+        await folder.delete(recursive: true);
+      } on FileSystemException {
+        // An already submitted desktop transfer may still hold the file.
+      }
     }
   }
 }
