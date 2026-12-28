@@ -16,7 +16,7 @@ class LabsSettingsPage extends StatefulWidget {
 
   final bool embedded;
 
-  /// Extension hook for Phase 3 (download concurrency & Mister Download Manager adapter).
+  /// Extension hook for Phase 3 (download concurrency and custom downloader).
   static WidgetBuilder? downloadBuilder;
 
   /// Extension hook for Phase 4 (`.hime` plugin runtime).
@@ -265,7 +265,7 @@ class _LabsSettingsPageState extends State<LabsSettingsPage> {
               child: downloadWidget ??
                   _buildPlaceholder(
                     context,
-                    '实验性下载自定义模块接入位：支持配置并发下载参数与外部下载器（如 Mister Download Manager）适配。',
+                    '配置下载并发，或指定本机下载器程序。',
                   ),
             ),
             const SizedBox(height: 12),

@@ -14,6 +14,21 @@ class LabsConfig extends ChangeNotifier {
 
   static const String prefsKeyUnlocked = 'labs.unlocked';
 
+  static const _downloaderKey = 'labs.localDownloader.v1';
+  List<String>? _downloader;
+  List<String>? get downloader => _unlocked ? _downloader : null;
+
+  Future<void> saveDownloader(List<String> value) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!_unlocked) throw StateError('实验功能已关闭');
+    if (!await prefs.setStringList(_downloaderKey, value)) {
+      throw StateError('无法保存下载器设置');
+    }
+    if (!_unlocked) throw StateError('实验功能已关闭');
+    _downloader = List.unmodifiable(value);
+    notifyListeners();
+  }
+
   bool _unlocked = false;
   bool _loaded = false;
   int _revision = 0;
@@ -35,6 +50,10 @@ class LabsConfig extends ChangeNotifier {
         return;
       }
       final changed = _unlocked != nextUnlocked;
+      final saved = prefs.getStringList(_downloaderKey);
+      _downloader = nextUnlocked && saved != null && saved.length >= 2
+          ? List.unmodifiable(saved)
+          : null;
       _unlocked = nextUnlocked;
       _loaded = true;
       if (changed) {
@@ -105,12 +124,14 @@ class LabsConfig extends ChangeNotifier {
   }) async {
     final revision = ++_revision;
     _unlocked = false;
+    _downloader = null;
     _loaded = true;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       if (_revision == revision) {
         await prefs.setBool(prefsKeyUnlocked, false);
+        await prefs.remove(_downloaderKey);
       }
     } catch (e, s) {
       LogManager.addLog(
@@ -158,6 +179,7 @@ class LabsConfig extends ChangeNotifier {
     _revision++;
     _unlocked = unlocked;
     _loaded = loaded;
+    _downloader = null;
     _resetHooks.clear();
   }
 }

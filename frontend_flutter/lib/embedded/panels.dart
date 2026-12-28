@@ -2221,12 +2221,12 @@ extension _Controls on _Shelf {
                     )),
                 if (LabsConfig.instance.unlocked &&
                     (lib.labsDownloadEnabled ||
-                        lib.downloadMode == 'external_mdm'))
+                        lib.externalDownloader != null))
                   ListTile(
                     key: const ValueKey('labs-download-active-summary'),
                     dense: true,
                     leading: Icon(
-                      lib.downloadMode == 'external_mdm'
+                      lib.externalDownloader != null
                           ? Icons.open_in_new_outlined
                           : Icons.science_outlined,
                       size: 18,
@@ -2238,9 +2238,9 @@ extension _Controls on _Shelf {
                         if (lib.labsDownloadEnabled)
                           lib.conservativeRequests
                               ? '当前并发受保守请求限制为 1/1'
-                              : '实验性并发：${lib.effectiveDownloadChapters} 章节 / ${lib.effectiveGlobalImageConcurrency} 全局图片并发',
-                        if (lib.downloadMode == 'external_mdm')
-                          '下载模式：Mister Download Manager',
+                              : '实验性并发：${lib.chapterWorkerLimit} 章节 / ${lib.effectiveGlobalImageConcurrency} 全局图片并发',
+                        if (lib.externalDownloader != null)
+                          '自定义下载器：${lib.externalDownloader?.label}',
                       ].join(' · '),
                     ),
                   ),

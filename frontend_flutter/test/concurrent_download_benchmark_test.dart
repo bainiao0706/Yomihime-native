@@ -469,6 +469,31 @@ void main() {
     await _waitUntil(() => lib.downloadQueue.isEmpty);
     expect(lib.offlineDirectory(id), isNotNull);
   });
+  for (final urlOnly in [false, true]) {
+    test('custom curl hands off one readable CBZ (URL only: $urlOnly)', () async {
+      final host = _StreamingMockHost(root, pagesPerChapter: 3);
+      final lib = create(host, const _TestMdm());
+      final program = p.join(Platform.environment['SystemRoot']!, 'System32', 'curl.exe');
+      final args = urlOnly
+          ? ['--disable', '--noproxy', '*', '--fail', '{url}']
+          : CustomDownloader.templates['curl']!;
+      await lib.configureDownloader(CustomDownloader(program, args));
+      final book = _insertBook(lib);
+      final id = _insertChapters(lib, book, 1).single;
+      final routes = <String>{};
+      lib.addListener(() {
+        for (final task in lib.downloadQueue) {
+          routes.add(task.route.toString());
+        }
+      });
+      lib.enqueueBookDownloads(book);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(routes, contains(urlOnly ? 'curl 已接收整话，保留本地 CBZ' : 'curl 整话校验完成'));
+      final file = File(p.join(lib.offlineDirectory(id)!.path, 'chapter.cbz'));
+      final zip = ZipDecoder().decodeBytes(await file.readAsBytes(), verify: true);
+      expect(zip.files.where((e) => e.name.endsWith('.png')), hasLength(3));
+    }, skip: !Platform.isWindows);
+  }
   test('source failure before MDM submission', () async {
     final mdm = _Ack();
     final lib = create(_Fail(root), mdm);

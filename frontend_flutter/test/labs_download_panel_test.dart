@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pica_comic/embedded/mdm_adapter.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -195,24 +197,92 @@ void main() {
     expect(find.textContaining('当前生效：1 章节 / 1 全局图片并发'), findsOneWidget);
   });
 
-  testWidgets('MDM requires local confirmation and can switch back',
-      (tester) async {
+  testWidgets('two modes and custom downloader confirmation', (tester) async {
+    SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(_wrapPanel(lib));
-    await tester.ensureVisible(find.text('MDM'));
-    await tester.tap(find.text('MDM'));
+    expect(find.text('MDM'), findsNothing);
+    await tester.ensureVisible(find.text('自定义'));
+    await tester.tap(find.text('自定义'));
     await tester.pumpAndSettle();
     expect(lib.downloadMode, 'builtin');
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(lib.downloadMode, 'builtin');
-    await tester.tap(find.text('MDM'));
+    await tester.tap(find.text('自定义'));
     await tester.pumpAndSettle();
     expect(find.textContaining('每话创建一个 CBZ'), findsOneWidget);
-    await tester.tap(find.text('启用 MDM'));
+    await tester.enterText(
+        find.byType(TextField).first, r'C:\missing\fake.exe');
+    await tester.tap(find.text('保存并启用'));
     await tester.pumpAndSettle();
-    expect(lib.downloadMode, 'external_mdm');
-    await tester.tap(find.text('内置下载器'));
+    expect(find.textContaining('找不到指定程序'), findsOneWidget);
+    expect(lib.downloadMode, 'builtin');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    lib.setDownloadMode('external_mdm');
+    await tester.pumpAndSettle();
+    expect(find.text('更改下载器'), findsOneWidget);
+    await tester.tap(find.text('内置'));
     await tester.pumpAndSettle();
     expect(lib.downloadMode, 'builtin');
+  });
+
+  test('explicit output parameters, local settings and real curl loopback',
+      () async {
+    SharedPreferences.setMockInitialValues({LabsConfig.prefsKeyUnlocked: true});
+    final program = '${Platform.environment['SystemRoot']}\\System32\\curl.exe';
+    final config = CustomDownloader(
+        program, CustomDownloader.templates['curl']!,
+        idleTimeout: const Duration(seconds: 5));
+    await lib.configureDownloader(config);
+    expect(lib.downloadMode, 'custom');
+    LabsConfig.instance.resetForTesting();
+    await LabsConfig.instance.load();
+    final adapter = lib.externalDownloader as CustomDownloader;
+    expect(adapter.program, program);
+    expect(adapter.arguments, config.arguments);
+    final archive = File('${root.path}/test.tmp')
+      ..writeAsBytesSync(List.generate(1024, (i) => i % 256));
+    var submitted = false;
+    final ok = await adapter.receiveChapter(
+        archive: archive,
+        fileName: '测试 章节 & 1.cbz',
+        finished: () => true,
+        cancelled: () => false,
+        onSubmitted: () {
+          submitted = true;
+        });
+    expect(submitted, isTrue);
+    expect(ok, isTrue);
+    expect(File('${root.path}/chapter.cbz').readAsBytesSync(),
+        archive.readAsBytesSync());
+    await LabsConfig.instance.lockAndResetDefaults();
+    await LabsConfig.instance.unlock();
+    expect(lib.customDownloader, isNull);
+    expect(lib.downloadMode, 'builtin');
+  }, skip: !Platform.isWindows);
+
+  test('templates keep paths in a single argument and reject invalid settings',
+      () {
+    final program = File('example.exe').absolute.path;
+    final url = Uri.parse('http://127.0.0.1:12345/token/chapter.cbz');
+    final target = File('${root.path}/file & {url}.cbz');
+    final config =
+        CustomDownloader(program, CustomDownloader.templates['IDM']!);
+    expect(config.expand(url, target), [
+      '/d',
+      url.toString(),
+      '/p',
+      root.path,
+      '/f',
+      'file & {url}.cbz',
+      '/n'
+    ]);
+    expect(CustomDownloader(program, ['{url}']).expectsFile, isFalse);
+    expect(() => CustomDownloader(program, ['{file}']), throwsFormatException);
+    expect(() => CustomDownloader(program, ['{url}', '{dir}']),
+        throwsFormatException);
+    expect(() => CustomDownloader('example.bat', ['{url}']),
+        throwsFormatException);
   });
 }

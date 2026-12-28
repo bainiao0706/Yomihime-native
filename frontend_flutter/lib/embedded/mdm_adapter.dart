@@ -12,6 +12,8 @@ class MdmAdapter {
   final Duration idleTimeout;
 
   bool get installed => available;
+  bool get expectsFile => true;
+  String get label => 'MDM';
   static String get executable => p.join(
       Platform.environment['ProgramW6432'] ??
           Platform.environment['ProgramFiles'] ??
@@ -53,6 +55,7 @@ class MdmAdapter {
       final size = await archive.length();
       final listener = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server = listener;
+      var delivered = false;
       listener.listen((request) async {
         final response = request.response;
         try {
@@ -65,6 +68,8 @@ class MdmAdapter {
           response.headers.contentType = ContentType('application', 'zip');
           response.headers.set('Accept-Ranges', 'none');
           response.headers.set('Cache-Control', 'no-store');
+          response.headers.set('Content-Disposition',
+              "attachment; filename=\"chapter.cbz\"; filename*=UTF-8''${Uri.encodeComponent(fileName)}");
           response.bufferOutput = false;
           response.contentLength = size;
           if (request.method == 'GET') {
@@ -76,6 +81,7 @@ class MdmAdapter {
             idle.reset();
           }
           await response.close();
+          if (request.method == 'GET') delivered = true;
         } on Exception {
           // An initial probe may be aborted by MDM before the actual GET.
           try {
@@ -93,7 +99,14 @@ class MdmAdapter {
       onSubmitted();
       final deadline = Stopwatch()..start();
       while (deadline.elapsed < const Duration(minutes: 10)) {
-        if (await target.exists() && await target.length() == size) {
+        if (!expectsFile &&
+            delivered &&
+            idle.elapsed >= const Duration(seconds: 2)) {
+          return !cancelled();
+        }
+        if (expectsFile &&
+            await target.exists() &&
+            await target.length() == size) {
           final original = await sha256.bind(archive.openRead()).first;
           if (original != await sha256.bind(target.openRead()).first ||
               cancelled()) {
@@ -149,5 +162,93 @@ class MdmAdapter {
     });
     await streams.timeout(const Duration(seconds: 2));
     return code;
+  }
+}
+
+/// Only constructed from a locally confirmed executable and argument list.
+class CustomDownloader extends MdmAdapter {
+  static const templates = <String, List<String>>{
+    '仅链接': ['{url}'],
+    'MDM': [
+      'add',
+      '--silent',
+      '--private',
+      '--json',
+      '-o',
+      '{dir}',
+      '-f',
+      '{name}',
+      '{url}'
+    ],
+    'IDM': ['/d', '{url}', '/p', '{dir}', '/f', '{name}', '/n'],
+    'aria2c': [
+      '--no-conf=true',
+      '--split=1',
+      '--auto-file-renaming=false',
+      '--dir={dir}',
+      '--out={name}',
+      '{url}'
+    ],
+    'curl': [
+      '--disable',
+      '--noproxy',
+      '*',
+      '--fail',
+      '--output',
+      '{file}',
+      '{url}'
+    ],
+  };
+  final String program;
+  final List<String> arguments;
+  CustomDownloader(this.program, List<String> args, {super.idleTimeout})
+      : arguments = List.unmodifiable(args) {
+    if (!p.isAbsolute(program) ||
+        p.extension(program).toLowerCase() != '.exe' ||
+        program.startsWith(r'\\') ||
+        program.contains('\u0000')) {
+      throw const FormatException('请选择本机下载器的 .exe 文件');
+    }
+    final joined = args.join('\n');
+    if (!joined.contains('{url}')) throw const FormatException('参数必须包含 {url}');
+    if (joined.contains('{dir}') != joined.contains('{name}')) {
+      throw const FormatException('{dir} 和 {name} 必须配对使用');
+    }
+    if (args.any(
+        (a) => a.contains('\u0000') || a.contains('\n') || a.contains('\r'))) {
+      throw const FormatException('每行只能填写一个参数');
+    }
+  }
+  @override
+  bool get installed => Platform.isWindows && File(program).existsSync();
+  @override
+  String get label => p.basenameWithoutExtension(program);
+  @override
+  bool get expectsFile =>
+      arguments.any((a) => a.contains('{file}') || a.contains('{dir}'));
+  List<String> expand(Uri address, File target) {
+    final values = {
+      '{url}': address.toString(),
+      '{file}': target.path,
+      '{dir}': target.parent.path,
+      '{name}': p.basename(target.path)
+    };
+    return [
+      for (final arg in arguments)
+        arg.replaceAllMapped(
+            RegExp(r'\{(?:url|file|dir|name)\}'), (m) => values[m[0]]!)
+    ];
+  }
+
+  @override
+  Future<int> submit(Uri address, File target) async {
+    final process = await Process.start(program, expand(address, target),
+        runInShell: false);
+    unawaited(process.stdin.close().catchError((_) {}));
+    unawaited(process.stdout.drain<void>().catchError((_) {}));
+    unawaited(process.stderr.drain<void>().catchError((_) {}));
+    // A GUI process can remain open after accepting the task.
+    return process.exitCode
+        .timeout(const Duration(milliseconds: 600), onTimeout: () => 0);
   }
 }

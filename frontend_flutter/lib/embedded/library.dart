@@ -1123,11 +1123,42 @@ class Library extends ChangeNotifier {
     _pushWorkerDownloadLimits();
   }
 
-  String get downloadMode =>
-      option('dl.mode', 'builtin') == 'external_mdm' ? 'external_mdm' : 'builtin';
+  // Legacy external_mdm settings remain usable until the user changes them.
+  String get downloadMode => switch (option('dl.mode', 'builtin')) {
+        'external_mdm' => 'external_mdm',
+        'custom' when customDownloader != null => 'custom',
+        _ => 'builtin',
+      };
+  CustomDownloader? get customDownloader {
+    final saved = LabsConfig.instance.downloader;
+    if (saved == null) return null;
+    try {
+      return CustomDownloader(saved.first, saved.skip(1).toList());
+    } on FormatException {
+      return null;
+    }
+  }
+
+  MdmAdapter? get externalDownloader => !LabsConfig.instance.unlocked
+      ? null
+      : switch (downloadMode) {
+          'external_mdm' => mdm,
+          'custom' => customDownloader,
+          _ => null,
+        };
+  Future<void> configureDownloader(CustomDownloader config) async {
+    if (!config.installed) throw StateError('下载器文件不存在');
+    await LabsConfig.instance
+        .saveDownloader([config.program, ...config.arguments]);
+    if (!_disposed) setDownloadMode('custom');
+  }
 
   void setDownloadMode(String mode) {
-    final normalized = mode == 'external_mdm' ? 'external_mdm' : 'builtin';
+    final normalized = mode == 'custom' && customDownloader != null
+        ? 'custom'
+        : mode == 'external_mdm'
+            ? 'external_mdm'
+            : 'builtin';
     setOption('dl.mode', normalized);
     if (!_downloadsPaused) unawaited(_drainDownloadQueue());
     _changed();
@@ -1177,17 +1208,15 @@ class Library extends ChangeNotifier {
     );
   }
 
-  int get _chapterWorkerLimit => LabsConfig.instance.unlocked &&
-          downloadMode == 'external_mdm' &&
-          mdm.installed &&
-          effectiveDownloadChapters > 4
-      ? 4
-      : effectiveDownloadChapters;
+  int get chapterWorkerLimit =>
+      externalDownloader?.installed == true && effectiveDownloadChapters > 4
+          ? 4
+          : effectiveDownloadChapters;
 
   Future<void> _drainDownloadQueue() async {
     while (!_downloadsPaused &&
         !_disposed &&
-        _activeDownloadWorkers < _chapterWorkerLimit &&
+        _activeDownloadWorkers < chapterWorkerLimit &&
         _downloadQueue.any((t) => t.status == 'queued')) {
       _activeDownloadWorkers++;
       unawaited(_consumeDownloads());
@@ -1198,7 +1227,7 @@ class Library extends ChangeNotifier {
     try {
       while (!_downloadsPaused &&
           !_disposed &&
-          _activeDownloadWorkers <= _chapterWorkerLimit) {
+          _activeDownloadWorkers <= chapterWorkerLimit) {
         final task =
             _downloadQueue.where((t) => t.status == 'queued').firstOrNull;
         if (task == null) break;
@@ -4365,9 +4394,10 @@ class Library extends ChangeNotifier {
     Directory? stage;
     String? journalPath;
     ZipFileEncoder? writer;
-    final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
-    final useMdm = requestedMdm && mdm.installed;
-    final asCbz = downloadAsCbz || useMdm;
+    final adapter = externalDownloader;
+    final label = adapter?.label ?? '外部下载器';
+    final useExternal = adapter != null && adapter.installed;
+    final asCbz = downloadAsCbz || useExternal;
     var hasSlot = false;
     final withMetadata = embedComicInfo;
     try {
@@ -4392,7 +4422,8 @@ class Library extends ChangeNotifier {
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
       final finalArchive = File(p.join(stage.path, 'chapter.cbz'));
-      final archiveFile = useMdm ? File('${finalArchive.path}.tmp') : finalArchive;
+      final archiveFile =
+          useExternal ? File('${finalArchive.path}.tmp') : finalArchive;
       final staging = stage;
       var packed = 0;
 
@@ -4411,7 +4442,8 @@ class Library extends ChangeNotifier {
         }
       }
 
-      reportRoute(requestedMdm && !useMdm ? '未找到 MDM，使用内置下载' : '正在下载图片');
+      reportRoute(
+          adapter != null && !useExternal ? '未找到 $label，使用内置下载' : '正在下载图片');
       final handledByStreaming = await _tryStreamingDownload(
         chapterId: id,
         book: book,
@@ -4522,11 +4554,11 @@ class Library extends ChangeNotifier {
         final archive = writer;
         writer = null;
         await archive.close();
-        if (useMdm) {
+        if (useExternal) {
           if (_localPages(archiveFile.path).length != list.length) {
             throw const FormatException('CBZ 页数校验失败');
           }
-          reportRoute('等待 MDM 章节任务');
+          reportRoute('等待 $label 章节任务');
           _updateDownloadProgress(id, .95);
           while (!_mdmSlots.tryAcquire()) {
             if (_disposed || _cancelledDownloads.contains(id)) {
@@ -4537,19 +4569,23 @@ class Library extends ChangeNotifier {
           hasSlot = true;
           final title = _sanitizeExportName("${book['title']} - ${ch['name']}",
               maxLength: 72);
-          final verified = await mdm.receiveChapter(
+          final verified = await adapter.receiveChapter(
             archive: archiveFile,
             fileName: '$title-$id.cbz',
             finished: () => true,
             cancelled: () => _disposed || _cancelledDownloads.contains(id),
-            onSubmitted: () => reportRoute('MDM · 整话 CBZ（${list.length} 页）'),
+            onSubmitted: () => reportRoute('$label · 整话 CBZ（${list.length} 页）'),
           );
-          if (verified) {
+          if (verified && adapter.expectsFile) {
             await archiveFile.delete();
           } else {
             await archiveFile.rename(finalArchive.path);
           }
-          reportRoute(verified ? 'MDM 整话校验完成' : 'MDM 未完成，保留本地 CBZ');
+          reportRoute(verified
+              ? (adapter.expectsFile
+                  ? '$label 整话校验完成'
+                  : '$label 已接收整话，保留本地 CBZ')
+              : '$label 未完成，保留本地 CBZ');
         }
         if (_readValidOfflineCount(stage.path) != list.length) {
           throw const FormatException('CBZ 页数校验失败');

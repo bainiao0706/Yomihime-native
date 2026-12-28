@@ -1,3 +1,8 @@
+import 'dart:io';
+import 'dart:convert';
+import 'package:archive/archive.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'package:pica_comic/embedded/library.dart';
@@ -7,9 +12,9 @@ import 'package:pica_comic/suwayomi/suwayomi_settings_sections.dart'
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
 const String _kDownloadModeBuiltin = 'builtin';
-const String _kDownloadModeExternalMdm = 'external_mdm';
+const String _custom = 'custom';
 
-/// Registers the Phase 3 download concurrency & MDM settings panel into
+/// Registers the download concurrency and custom downloader settings panel into
 /// [LabsSettingsPage].
 void registerLabsDownloadPanel() {
   LabsSettingsPage.downloadBuilder = (_) => LabsDownloadPanel(
@@ -18,7 +23,7 @@ void registerLabsDownloadPanel() {
   LabsSettingsPage.notifyHooksChanged();
 }
 
-/// Experimental download concurrency and external MDM settings panel.
+/// Experimental download concurrency and custom downloader panel.
 class LabsDownloadPanel extends StatefulWidget {
   const LabsDownloadPanel({
     super.key,
@@ -33,28 +38,14 @@ class LabsDownloadPanel extends StatefulWidget {
 
 class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
   Future<void> _selectMode(Library lib, String mode) async {
-    if (mode == lib.downloadMode) return;
-    if (mode == _kDownloadModeExternalMdm) {
-      final accepted = await showBlurredDialog<bool>(
-        context: context,
-        builder: (dialog) => AlertDialog(
-          title: const Text('使用 Mister Download Manager？'),
-          content: Text('每话创建一个 CBZ 下载任务。Yomihime 通过图源获取图片，MDM 从本机接收整话文件。'
-              '\n\n最多同时处理 4 话。MDM 可能保留任务记录，链接仅在本次传输中有效。请在 Yomihime 中查看离线章节。'
-              '\n\n${MdmAdapter.executable}'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(dialog, false),
-                child: const Text('取消')),
-            FilledButton(
-                onPressed: () => Navigator.pop(dialog, true),
-                child: const Text('启用 MDM')),
-          ],
-        ),
-      );
-      if (!mounted || accepted != true) return;
+    if (mode == _kDownloadModeBuiltin) {
+      lib.setDownloadMode(mode);
+      return;
     }
-    lib.setDownloadMode(mode);
+    await showBlurredDialog<void>(
+      context: context,
+      builder: (_) => _DownloaderDialog(lib),
+    );
   }
 
   Widget _buildBanner(
@@ -190,11 +181,11 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
         final isDark = theme.brightness == Brightness.dark;
         final enabled = lib.labsDownloadEnabled;
         final conservative = lib.conservativeRequests;
-        final mode = lib.downloadMode == _kDownloadModeExternalMdm
-            ? _kDownloadModeExternalMdm
+        final mode = lib.downloadMode != _kDownloadModeBuiltin
+            ? _custom
             : _kDownloadModeBuiltin;
         final effectiveSummary =
-            '当前生效：${lib.effectiveDownloadChapters} 章节 / ${lib.effectiveGlobalImageConcurrency} 全局图片并发';
+            '当前生效：${lib.chapterWorkerLimit} 章节 / ${lib.effectiveGlobalImageConcurrency} 全局图片并发';
         final subtitleText =
             enabled ? effectiveSummary : '$effectiveSummary（关闭时沿用传统 4/8 上限）';
 
@@ -269,12 +260,12 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
                 ButtonSegment<String>(
                   value: _kDownloadModeBuiltin,
                   icon: Icon(Icons.download_outlined, size: 18),
-                  label: Text('内置下载器'),
+                  label: Text('内置'),
                 ),
                 ButtonSegment<String>(
-                  value: _kDownloadModeExternalMdm,
+                  value: _custom,
                   icon: Icon(Icons.open_in_new_outlined, size: 18),
-                  label: Text('MDM'),
+                  label: Text('自定义'),
                 ),
               ],
               selected: <String>{mode},
@@ -285,14 +276,212 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
               },
             ),
             const SizedBox(height: 10),
-            Text(MdmAdapter.available
-                ? '已检测到 Mister Download Manager。每话一个 CBZ 任务，最多同时处理 4 话。完成后在本应用查看离线章节。'
-                : '未检测到 Mister Download Manager 命令行工具，将使用内置下载器。'),
-            if (mode == _kDownloadModeExternalMdm)
-              Text('${MdmAdapter.executable}\n切换下载器仅影响后续章节。MDM 临时链接失效后，请从 Yomihime 重试。'),
+            if (mode == _custom) ...[
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(lib.externalDownloader?.label ?? '自定义下载器'),
+                subtitle: Text(lib.downloadMode == 'external_mdm'
+                    ? MdmAdapter.executable
+                    : lib.customDownloader!.program),
+                trailing: OutlinedButton(
+                    onPressed: () => _selectMode(lib, _custom),
+                    child: const Text('更改下载器')),
+              ),
+              Text(lib.externalDownloader?.installed == true
+                  ? '每话一个 CBZ，最多同时处理 4 话。更改仅对后续章节生效。'
+                  : '未找到指定程序，暂用内置下载。请重新选择下载器。'),
+            ] else
+              const Text('选择自定义可指定本机下载器，每话提交一个 CBZ 任务。'),
           ],
         );
       },
     );
   }
+}
+
+class _DownloaderDialog extends StatefulWidget {
+  const _DownloaderDialog(this.library);
+  final Library library;
+  @override
+  State<_DownloaderDialog> createState() => _DownloaderDialogState();
+}
+
+class _DownloaderDialogState extends State<_DownloaderDialog> {
+  final path = TextEditingController();
+  final args = TextEditingController();
+  bool busy = false;
+  String? message;
+  bool error = false;
+  @override
+  void initState() {
+    super.initState();
+    final saved = widget.library.customDownloader;
+    final legacy =
+        widget.library.downloadMode == 'external_mdm' || MdmAdapter.available;
+    path.text = saved?.program ?? (legacy ? MdmAdapter.executable : '');
+    args.text = (saved?.arguments ??
+            CustomDownloader.templates[legacy ? 'MDM' : '仅链接']!)
+        .join('\n');
+  }
+
+  @override
+  void dispose() {
+    path.dispose();
+    args.dispose();
+    super.dispose();
+  }
+
+  Future<void> pick() async {
+    try {
+      final selection = await FilePicker.platform.pickFiles(
+          type: FileType.custom,
+          allowedExtensions: ['exe'],
+          dialogTitle: '选择下载器程序');
+      final file = selection?.files.single.path;
+      if (!mounted || file == null) return;
+      final preset = switch (p.basename(file).toLowerCase()) {
+        'idman.exe' => 'IDM',
+        'misterdownloadmanager-cli.exe' => 'MDM',
+        'aria2c.exe' => 'aria2c',
+        'curl.exe' => 'curl',
+        _ => '仅链接',
+      };
+      setState(() {
+        path.text = file;
+        args.text = CustomDownloader.templates[preset]!.join('\n');
+        message = null;
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          error = true;
+          message = '选择失败，可直接填写程序路径。';
+        });
+      }
+    }
+  }
+
+  Future<void> apply({required bool test}) async {
+    setState(() {
+      busy = true;
+      error = false;
+      message = null;
+    });
+    try {
+      final program = path.text.trim().replaceAll(RegExp(r'^"|"$'), '');
+      final config = CustomDownloader(
+          program,
+          const LineSplitter()
+              .convert(args.text)
+              .map((v) => v.trim())
+              .where((v) => v.isNotEmpty)
+              .toList(),
+          idleTimeout: const Duration(seconds: 15));
+      if (!config.installed) throw const FormatException('找不到指定程序，请重新选择。');
+      if (!test) {
+        await widget.library.configureDownloader(config);
+        if (mounted) Navigator.pop(context);
+        return;
+      }
+      final dir = await Directory.systemTemp.createTemp('yomihime-check-');
+      try {
+        final png = base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ioAAAAASUVORK5CYII=');
+        final zip = Archive()..addFile(ArchiveFile('001.png', png.length, png));
+        final file = await File(p.join(dir.path, 'test.tmp'))
+            .writeAsBytes(ZipEncoder().encode(zip)!);
+        final ok = await config.receiveChapter(
+            archive: file,
+            fileName: 'Yomihime-test.cbz',
+            finished: () => true,
+            cancelled: () => !mounted,
+            onSubmitted: () {});
+        error = !ok;
+        message = ok
+            ? (config.expectsFile ? '测试通过，已校验下载文件。' : '已发送测试文件，请在下载器中确认保存结果。')
+            : '未收到完整文件，请检查参数和下载器的保存提示。';
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    } on FormatException catch (e) {
+      message = e.message;
+      error = true;
+    } catch (e) {
+      message = '操作失败：$e';
+      error = true;
+    } finally {
+      if (mounted) {
+        setState(() {
+          busy = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('自定义下载器'),
+        content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+                child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('每话创建一个 CBZ 任务。请仅选择信任的本机程序，测试会实际调用它下载一个小文件。'),
+                const SizedBox(height: 16),
+                TextField(
+                    controller: path,
+                    enabled: !busy,
+                    decoration: InputDecoration(
+                        labelText: '下载器程序 (.exe)',
+                        suffixIcon: IconButton(
+                            tooltip: '浏览',
+                            onPressed: busy ? null : pick,
+                            icon: const Icon(Icons.folder_open_outlined)))),
+                const SizedBox(height: 12),
+                Wrap(spacing: 6, runSpacing: 4, children: [
+                  for (final entry in CustomDownloader.templates.entries)
+                    OutlinedButton(
+                        onPressed: busy
+                            ? null
+                            : () => setState(() {
+                                  args.text = entry.value.join('\n');
+                                  message = null;
+                                }),
+                        child: Text(entry.key))
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                    controller: args,
+                    enabled: !busy,
+                    minLines: 3,
+                    maxLines: 6,
+                    decoration: const InputDecoration(
+                        labelText: '启动参数（每行一个，无需引号）',
+                        border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                const Text(
+                    '{url} 为本机整话链接，{file} 为完整输出路径，也可用 {dir} 和 {name} 分别指定目录和文件名。仅传链接时，下载器自行保存，书库另保留一份。'),
+                if (busy) const LinearProgressIndicator(),
+                if (message != null)
+                  Text(message!,
+                      style: TextStyle(
+                          color: error
+                              ? Theme.of(context).colorScheme.error
+                              : Theme.of(context).colorScheme.primary)),
+              ],
+            ))),
+        actions: [
+          TextButton(
+              onPressed: busy ? null : () => Navigator.pop(context),
+              child: const Text('取消')),
+          OutlinedButton(
+              onPressed: busy ? null : () => apply(test: true),
+              child: const Text('测试下载')),
+          FilledButton(
+              onPressed: busy ? null : () => apply(test: false),
+              child: const Text('保存并启用')),
+        ],
+      );
 }
