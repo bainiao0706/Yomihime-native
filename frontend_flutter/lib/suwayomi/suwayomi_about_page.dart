@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -21,18 +22,25 @@ class SuwayomiAboutPage extends StatefulWidget {
   const SuwayomiAboutPage({
     super.key,
     this.embedded = false,
+    this.clock,
   });
 
   final bool embedded;
+  final DateTime Function()? clock;
 
   @override
   State<SuwayomiAboutPage> createState() => _SuwayomiAboutPageState();
 }
 
 class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
+  static const int _kLabsUnlockTapThreshold = 10;
+  static const Duration _kLabsTapResetWindow = Duration(seconds: 3);
+
   String _githubUrl = kDefaultYomihimeGithubUrl;
   bool _checkingUpdate = false;
   String? _lastCheckSummary;
+  int _versionTapCount = 0;
+  DateTime? _lastVersionTapAt;
 
   File get _configFile => File('${App.dataPath}/about_config.json');
 
@@ -129,17 +137,20 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
     return false;
   }
 
-  void _showSnack(String message) {
+  void _showSnack(String message, {bool replace = false}) {
     if (!mounted) return;
-    if (Scaffold.maybeOf(context) != null) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 3),
-        ),
-      );
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    if (replace) {
+      messenger.removeCurrentSnackBar();
     }
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   Future<void> _openExternalUrl(String rawUrl) async {
@@ -168,6 +179,33 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
     ].join('\n');
     await Clipboard.setData(ClipboardData(text: text));
     _showSnack('已复制版本信息');
+  }
+
+  Future<void> _handleVersionTap() async {
+    if (LabsConfig.instance.unlocked) {
+      return;
+    }
+    final now = (widget.clock ?? DateTime.now)();
+    final lastTap = _lastVersionTapAt;
+    if (lastTap == null || now.difference(lastTap) > _kLabsTapResetWindow) {
+      _versionTapCount = 1;
+    } else {
+      _versionTapCount += 1;
+    }
+    _lastVersionTapAt = now;
+
+    if (_versionTapCount >= _kLabsUnlockTapThreshold) {
+      _versionTapCount = 0;
+      _lastVersionTapAt = null;
+      await LabsConfig.instance.unlock();
+      _showSnack('已开启实验性功能（测试）', replace: true);
+      return;
+    }
+
+    if (_versionTapCount >= _kLabsUnlockTapThreshold - 3) {
+      final remaining = _kLabsUnlockTapThreshold - _versionTapCount;
+      _showSnack('再点击 $remaining 次即可开启实验性功能（测试）', replace: true);
+    }
   }
 
   Future<void> _checkForUpdates() async {
@@ -515,8 +553,12 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
           leading: const Icon(Icons.info_outline_rounded),
           title: const Text('版本'),
           subtitle: const Text(versionSubtitle),
-          trailing: const Icon(Icons.copy_rounded, size: 18),
-          onTap: _copyVersionInfo,
+          trailing: IconButton(
+            tooltip: '复制版本信息',
+            icon: const Icon(Icons.copy_outlined, size: 18),
+            onPressed: _copyVersionInfo,
+          ),
+          onTap: _handleVersionTap,
         ),
         ListTile(
           leading: const Icon(Icons.system_update_alt_rounded),

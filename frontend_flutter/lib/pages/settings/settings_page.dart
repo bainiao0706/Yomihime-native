@@ -17,7 +17,9 @@ import 'package:pica_comic/foundation/app_page_route.dart';
 import 'package:pica_comic/foundation/js_engine.dart';
 import 'package:pica_comic/foundation/comic_source/built_in/jm.dart';
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/pages/settings/image_enhance_controls.dart';
+import 'package:pica_comic/pages/settings/labs_settings_page.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/main.dart';
 import 'package:pica_comic/network/app_dio.dart';
@@ -39,7 +41,6 @@ import '../../network/jm_network/jm_network.dart';
 import '../../network/nhentai_network/nhentai_main_network.dart';
 import '../../network/update.dart';
 import 'package:pica_comic/pages/settings/app_updater.dart';
-import 'package:pica_comic/pages/settings/app_updater_history.dart';
 import '../../network/webdav.dart';
 import '../../utils/background_service.dart';
 import '../../utils/io.dart';
@@ -52,7 +53,6 @@ import 'package:pica_comic/suwayomi/suwayomi_about_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_data_storage_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_input_settings_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_privacy_advanced_pages.dart';
-import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/suwayomi/suwayomi_settings_sections.dart';
 import 'user_comments_page.dart';
 import 'pikacg_leavemsg_page.dart';
@@ -957,53 +957,211 @@ class _OhosPlatformPainter extends CustomPainter {
 }
 */
 
-const categories = <String>[
-  "浏览",
-  "漫画源",
-  "阅读",
-  "AI 翻译",
-  "图片处理 / 增强",
-  "外观",
-  "本地收藏",
-  "APP",
-  "网络",
-  "关于",
-  "历史版本",
-  "日志",
-  "Debug",
-  "后端连接",
-  "下载与更新",
-  "书架与浏览",
-  "进度记录",
-  "数据与存储",
-  "隐私与安全",
-  "高级",
-  "按键与手柄",
+class SettingsSectionIds {
+  const SettingsSectionIds._();
+
+  static const String appearance = 'appearance';
+  static const String libraryBrowse = 'library_browse';
+  static const String reading = 'reading';
+  static const String downloadUpdate = 'download_update';
+  static const String tracking = 'tracking';
+  static const String dataStorage = 'data_storage';
+  static const String privacySecurity = 'privacy_security';
+  static const String advanced = 'advanced';
+  static const String input = 'input';
+  static const String aiTranslation = 'ai_translation';
+  static const String imageEnhance = 'image_enhance';
+  static const String network = 'network';
+  static const String logs = 'logs';
+  static const String debug = 'debug';
+  static const String about = 'about';
+  static const String labs = 'labs';
+}
+
+class _SettingsSectionSpec {
+  const _SettingsSectionSpec({
+    required this.id,
+    required this.title,
+    required this.description,
+    required this.icon,
+    required this.builder,
+    this.legacyIndex,
+    this.visibleWhenUnlockedOnly = false,
+    this.ownsScaffold = false,
+  });
+
+  final String id;
+  final String title;
+  final String description;
+  final IconData icon;
+  final Widget Function(BuildContext context, _SettingsPageState state) builder;
+  final int? legacyIndex;
+  final bool visibleWhenUnlockedOnly;
+  final bool ownsScaffold;
+
+  bool get isVisible =>
+      !visibleWhenUnlockedOnly || LabsConfig.instance.unlocked;
+}
+
+final List<_SettingsSectionSpec> _allSettingsSections = <_SettingsSectionSpec>[
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.appearance,
+    legacyIndex: 5,
+    title: "外观",
+    description: "主题、语言与界面",
+    icon: Icons.palette_outlined,
+    builder: (context, state) => App.isFluent
+        ? state.buildFluentAppearanceSettings(context)
+        : state.buildAppearanceSettings(context),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.libraryBrowse,
+    legacyIndex: 15,
+    title: "书架与浏览",
+    description: "书架布局、分类与浏览偏好",
+    icon: Icons.collections_bookmark_outlined,
+    builder: (_, __) => const SuwayomiLibraryBrowseSettingsSection(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.reading,
+    legacyIndex: 2,
+    title: "阅读",
+    description: "页面布局、手势与阅读显示",
+    icon: Icons.menu_book_rounded,
+    builder: (_, __) => const ReadingSettings(false),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.downloadUpdate,
+    legacyIndex: 14,
+    title: "下载与更新",
+    description: "下载目录、CBZ 格式与自动更新",
+    icon: Icons.download_outlined,
+    builder: (_, __) => const SuwayomiDownloadUpdateSettingsSection(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.tracking,
+    legacyIndex: 16,
+    title: "进度记录",
+    description: "追踪服务与阅读进度同步",
+    icon: Icons.track_changes_rounded,
+    builder: (_, __) => const SuwayomiTrackingSettingsSection(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.dataStorage,
+    legacyIndex: 17,
+    title: "数据与存储",
+    description: "备份、恢复与缓存管理",
+    icon: Icons.storage_rounded,
+    builder: (_, __) => const SuwayomiDataStoragePage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.privacySecurity,
+    legacyIndex: 18,
+    title: "隐私与安全",
+    description: "应用锁与隐私保护",
+    icon: Icons.lock_outline_rounded,
+    builder: (_, __) => const SuwayomiPrivacySettingsPage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.advanced,
+    legacyIndex: 19,
+    title: "高级",
+    description: "高级选项与维护工具",
+    icon: Icons.tune_rounded,
+    builder: (_, __) => const SuwayomiAdvancedSettingsPage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.input,
+    legacyIndex: 20,
+    title: "按键与手柄",
+    description: "自定义键盘快捷键与 Xbox 手柄按键",
+    icon: Icons.sports_esports_outlined,
+    builder: (_, __) => const SuwayomiInputSettingsPage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.aiTranslation,
+    legacyIndex: 3,
+    title: "AI 翻译",
+    description: "翻译服务、语言与模型",
+    icon: Icons.translate_rounded,
+    builder: (_, __) => const AiTranslationSettingsPage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.imageEnhance,
+    legacyIndex: 4,
+    title: "图片处理 / 增强",
+    description: "图片增强、锐化与色彩调整",
+    icon: Icons.auto_fix_high_rounded,
+    builder: (_, __) => const ImageEnhanceSettings(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.network,
+    legacyIndex: 8,
+    title: "网络",
+    description: "代理与网络连接",
+    icon: Icons.public_rounded,
+    builder: (_, __) => const NetworkSettings(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.logs,
+    legacyIndex: 11,
+    title: "日志",
+    description: "应用运行日志",
+    icon: Icons.article_outlined,
+    builder: (_, __) => const LogsPage(),
+    ownsScaffold: true,
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.debug,
+    legacyIndex: 12,
+    title: "Debug",
+    description: "调试工具",
+    icon: Icons.bug_report_outlined,
+    builder: (_, __) => const DebugPage(),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.about,
+    legacyIndex: 9,
+    title: "关于",
+    description: "版本、更新与帮助",
+    icon: Icons.info_outline_rounded,
+    builder: (_, __) => const SuwayomiAboutPage(embedded: true),
+  ),
+  _SettingsSectionSpec(
+    id: SettingsSectionIds.labs,
+    title: "实验性功能（测试）",
+    description: "下载自定义与拓展插件（仅本机）",
+    icon: Icons.science_outlined,
+    builder: (_, __) => const LabsSettingsPage(embedded: true),
+    visibleWhenUnlockedOnly: true,
+  ),
 ];
 
-const icons = <IconData>[
-  Icons.explore_outlined,
-  Icons.source_outlined,
-  Icons.menu_book_rounded,
-  Icons.translate_rounded,
-  Icons.auto_fix_high_rounded,
-  Icons.palette_outlined,
-  Icons.bookmarks_outlined,
-  Icons.apps_rounded,
-  Icons.public_rounded,
-  Icons.info_outline_rounded,
-  Icons.history_rounded,
-  Icons.article_outlined,
-  Icons.bug_report_outlined,
-  Icons.cloud_sync_outlined,
-  Icons.download_outlined,
-  Icons.collections_bookmark_outlined,
-  Icons.track_changes_rounded,
-  Icons.storage_rounded,
-  Icons.lock_outline_rounded,
-  Icons.tune_rounded,
-  Icons.sports_esports_outlined,
-];
+/// Single source of truth for all currently visible settings sections.
+///
+/// Sidebar, narrow/mobile navigation, and settings search all derive their
+/// entries from this helper so there is zero index drift and zero leakage when
+/// Labs is locked.
+List<_SettingsSectionSpec> _visibleSettingsSections() =>
+    _allSettingsSections.where((s) => s.isVisible).toList(growable: false);
+
+_SettingsSectionSpec? _findVisibleSettingsSection(String? id) {
+  if (id == null) return null;
+  for (final section in _visibleSettingsSections()) {
+    if (section.id == id) return section;
+  }
+  return null;
+}
+
+String? _legacyIndexToSectionId(int index) {
+  if (index < 0) return null;
+  for (final section in _allSettingsSections) {
+    if (section.legacyIndex == index && section.isVisible) {
+      return section.id;
+    }
+  }
+  return null;
+}
 
 class SettingsPage extends StatefulWidget {
   static void open([int initialPage = -1, VoidCallback? onPop]) {
@@ -1028,9 +1186,15 @@ class SettingsPage extends StatefulWidget {
     );
   }
 
-  const SettingsPage({this.initialPage = -1, this.onPop, super.key});
+  const SettingsPage({
+    this.initialPage = -1,
+    this.initialSectionId,
+    this.onPop,
+    super.key,
+  });
 
   final int initialPage;
+  final String? initialSectionId;
   final VoidCallback? onPop;
 
   @override
@@ -1038,33 +1202,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  static const int _aiTranslationPageIndex = 3;
-  static const int _imageEnhancePageIndex = 4;
-  static const int _aboutPageIndex = 9;
-  static const int _appUpdaterHistoryIndex = 10;
-  static const int _logsIndex = 11;
-  static const int _debugPageIndex = 12;
-  static const int _backendSyncIndex = 13;
-  static const int _downloadUpdateIndex = 14;
-  static const List<int> _visibleCategoryIndices = [
-    5,
-    15,
-    2,
-    14,
-    16,
-    17,
-    18,
-    19,
-    20,
-    3,
-    4,
-    8,
-    11,
-    12,
-    _aboutPageIndex,
-  ];
-
-  int currentPage = -1;
+  String? _currentSectionId;
 
   final _settingsNavigators = <String, GlobalKey<NavigatorState>>{};
 
@@ -1126,43 +1264,22 @@ class _SettingsPageState extends State<SettingsPage> {
   bool get enableLiquidGlassSettingsUi =>
       appdata.settings.length > 103 && appdata.settings[103] == "1";
 
-  final _categoryDescriptions = <String>[
-    "漫画列表、内容源与筛选",
-    "管理漫画源插件",
-    "页面布局、手势与阅读显示",
-    "翻译服务、语言与模型",
-    "图片增强、锐化与色彩调整",
-    "主题、语言与界面",
-    "收藏文件夹与本地内容",
-    "应用设置与数据管理",
-    "代理与网络连接",
-    "版本、更新与帮助",
-    "查看历史版本更新",
-    "应用运行日志",
-    "调试工具",
-    "Suwayomi 服务器与连接设置",
-    "下载目录、CBZ 格式与自动更新",
-    "书架布局、分类与浏览偏好",
-    "追踪服务与阅读进度同步",
-    "备份、恢复与缓存管理",
-    "应用锁与隐私保护",
-    "高级选项与维护工具",
-    "自定义键盘快捷键与 Xbox 手柄按键",
-  ];
-
-  String _categoryDescription(int index) {
-    if (index == _backendSyncIndex && SuwayomiService.instance.isEmbeddedMode) {
-      return "嵌入式模式已启用，旧版 Suwayomi-Server 连接已禁用";
-    }
-    return _categoryDescriptions[index].tl;
-  }
-
   final _searchController = TextEditingController();
   String _searchQuery = '';
 
   double offset = 0;
 
   late final HorizontalDragGestureRecognizer gestureRecognizer;
+
+  void _onLabsConfigChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_currentSectionId != null &&
+          _findVisibleSettingsSection(_currentSectionId) == null) {
+        _currentSectionId = SettingsSectionIds.appearance;
+      }
+    });
+  }
 
   @override
   void didChangeDependencies() {
@@ -1178,9 +1295,15 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void initState() {
-    currentPage = _visibleCategoryIndices.contains(widget.initialPage)
-        ? widget.initialPage
-        : -1;
+    final requestedId = widget.initialSectionId;
+    if (requestedId != null &&
+        _findVisibleSettingsSection(requestedId) != null) {
+      _currentSectionId = requestedId;
+    } else {
+      _currentSectionId = _legacyIndexToSectionId(widget.initialPage);
+    }
+    LabsConfig.instance.addListener(_onLabsConfigChanged);
+    unawaited(LabsConfig.instance.load());
     gestureRecognizer = HorizontalDragGestureRecognizer(debugOwner: this)
       ..onUpdate = ((details) => setState(() => offset += details.delta.dx))
       ..onEnd = (details) async {
@@ -1188,12 +1311,12 @@ class _SettingsPageState extends State<SettingsPage> {
             details.velocity.pixelsPerSecond.dx >= 0) {
           setState(() {
             Future.delayed(const Duration(milliseconds: 300), () => offset = 0);
-            currentPage = -1;
+            _currentSectionId = null;
           });
         } else if (offset > MediaQuery.of(context).size.width / 2) {
           setState(() {
             Future.delayed(const Duration(milliseconds: 300), () => offset = 0);
-            currentPage = -1;
+            _currentSectionId = null;
           });
         } else {
           int i = 10;
@@ -1227,6 +1350,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    LabsConfig.instance.removeListener(_onLabsConfigChanged);
     _searchController.dispose();
     gestureRecognizer.dispose();
     App.temporaryDisablePopGesture = false;
@@ -1236,11 +1360,16 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, constraints) {
+          final visibleSections = _visibleSettingsSections();
           enableTwoViews = constraints.maxWidth >= 720;
-          if (enableTwoViews && currentPage == -1) {
-            currentPage = _visibleCategoryIndices.first;
+          if (_currentSectionId != null &&
+              _findVisibleSettingsSection(_currentSectionId) == null) {
+            _currentSectionId = SettingsSectionIds.appearance;
           }
-          final showDetail = !enableTwoViews && currentPage != -1;
+          if (enableTwoViews && _currentSectionId == null) {
+            _currentSectionId = visibleSections.first.id;
+          }
+          final showDetail = !enableTwoViews && _currentSectionId != null;
           App.temporaryDisablePopGesture = showDetail;
           return PopScope(
             canPop: !showDetail,
@@ -1250,7 +1379,7 @@ class _SettingsPageState extends State<SettingsPage> {
               } else if (showDetail &&
                   !_settingsNavigators.values
                       .any((key) => key.currentState?.canPop() == true)) {
-                setState(() => currentPage = -1);
+                setState(() => _currentSectionId = null);
               }
             },
             child: Material(
@@ -1259,59 +1388,6 @@ class _SettingsPageState extends State<SettingsPage> {
           );
         },
       );
-
-  Widget _categoryBody(int index, BuildContext context) {
-    switch (index) {
-      case 0:
-        return buildExploreSettings(context, false);
-      case 1:
-        return const ComicSourceSettings(showHeader: false);
-      case 2:
-        return const ReadingSettings(false);
-      case _debugPageIndex:
-        return const DebugPage();
-      case _aiTranslationPageIndex:
-        return const AiTranslationSettingsPage(embedded: true);
-      case _imageEnhancePageIndex:
-        return const ImageEnhanceSettings();
-      case 5:
-        return App.isFluent
-            ? buildFluentAppearanceSettings(context)
-            : buildAppearanceSettings(context);
-      case 6:
-        return const LocalFavoritesSettings();
-      case 7:
-        return App.isFluent
-            ? buildFluentAppSettings(context)
-            : buildAppSettings(context);
-      case 8:
-        return const NetworkSettings();
-      case _aboutPageIndex:
-        return const SuwayomiAboutPage(embedded: true);
-      case _appUpdaterHistoryIndex:
-        return const AppUpdaterHistoryPage(embedded: true);
-      case _logsIndex:
-        return const LogsPage();
-      case _backendSyncIndex:
-        return const SuwayomiBackendSyncSettingsSection();
-      case _downloadUpdateIndex:
-        return const SuwayomiDownloadUpdateSettingsSection();
-      case 15:
-        return const SuwayomiLibraryBrowseSettingsSection();
-      case 16:
-        return const SuwayomiTrackingSettingsSection();
-      case 17:
-        return const SuwayomiDataStoragePage(embedded: true);
-      case 18:
-        return const SuwayomiPrivacySettingsPage(embedded: true);
-      case 19:
-        return const SuwayomiAdvancedSettingsPage(embedded: true);
-      case 20:
-        return const SuwayomiInputSettingsPage(embedded: true);
-      default:
-        return const SizedBox();
-    }
-  }
 
   Widget buildFluentAppSettings(BuildContext context) {
     return Column(
@@ -1528,8 +1604,8 @@ class _SettingsPageState extends State<SettingsPage> {
     }
     return Stack(children: [
       Positioned.fill(
-          child:
-              ExcludeFocus(excluding: currentPage != -1, child: buildLeft())),
+          child: ExcludeFocus(
+              excluding: _currentSectionId != null, child: buildLeft())),
       Positioned.fill(
           child: Transform.translate(
               offset: Offset(offset, 0),
@@ -1544,7 +1620,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           Tween(begin: const Offset(1, 0), end: Offset.zero)
                               .animate(animation),
                       child: child),
-                  child: currentPage == -1
+                  child: _currentSectionId == null
                       ? const SizedBox.shrink()
                       : buildRight(),
                 ),
@@ -1614,7 +1690,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   void handlePointerDown(PointerDownEvent event) {
-    if (currentPage != -1 && event.position.dx < 20) {
+    if (_currentSectionId != null && event.position.dx < 20) {
       gestureRecognizer.addPointer(event);
     }
   }
@@ -1700,45 +1776,46 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _openSettingsResult(_SettingsSearchEntry entry) {
     FocusScope.of(context).unfocus();
-    final target = _picaCategory(entry.category);
+    final target = _findVisibleSettingsSection(entry.sectionId);
+    if (target == null) return;
     _searchController.clear();
     setState(() {
       _searchQuery = '';
-      currentPage = target;
+      _currentSectionId = target.id;
     });
   }
 
   Widget buildCategories() {
+    final visibleSections = _visibleSettingsSections();
     return ListView.builder(
       padding: const EdgeInsets.only(top: 2, bottom: 24),
-      itemCount: _visibleCategoryIndices.length,
-      itemBuilder: (context, pos) =>
-          _categoryTile(_visibleCategoryIndices[pos]),
+      itemCount: visibleSections.length,
+      itemBuilder: (context, pos) => _categoryTile(visibleSections[pos]),
     );
   }
 
-  Widget _categoryTile(int id) {
-    final selected = enableTwoViews && id == currentPage;
+  Widget _categoryTile(_SettingsSectionSpec section) {
+    final selected = enableTwoViews && section.id == _currentSectionId;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     if (!enableTwoViews) {
       return Container(
         margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         child: ListTile(
-          key: ValueKey('settings-category-$id'),
+          key: ValueKey('settings-category-${section.id}'),
           minTileHeight: 64,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           contentPadding: const EdgeInsets.symmetric(horizontal: 14),
           hoverColor:
               colors.onSurface.withValues(alpha: isDark ? 0.06 : 0.05),
-          leading: Icon(icons[id], size: 20, color: colors.onSurfaceVariant),
+          leading: Icon(section.icon, size: 20, color: colors.onSurfaceVariant),
           minLeadingWidth: 20,
           horizontalTitleGap: 12,
           title: Text(
-            categories[id].tl,
+            section.title.tl,
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
           ),
           subtitle: Text(
-            _categoryDescription(id),
+            section.description.tl,
             style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
           ),
           trailing: Icon(
@@ -1746,18 +1823,18 @@ class _SettingsPageState extends State<SettingsPage> {
             size: 18,
             color: colors.onSurfaceVariant,
           ),
-          onTap: () => setState(() => currentPage = id),
+          onTap: () => setState(() => _currentSectionId = section.id),
         ),
       );
     }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
       child: _SettingsCategoryRailItem(
-        key: ValueKey('settings-category-$id'),
-        icon: icons[id],
-        label: categories[id].tl,
+        key: ValueKey('settings-category-${section.id}'),
+        icon: section.icon,
+        label: section.title.tl,
         selected: selected,
-        onTap: () => setState(() => currentPage = id),
+        onTap: () => setState(() => _currentSectionId = section.id),
       ),
     );
   }
@@ -2799,8 +2876,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget buildRight() {
-    final page = currentPage;
-    final destination = 'settings-$enableTwoViews-$page';
+    final section = _findVisibleSettingsSection(_currentSectionId) ??
+        _visibleSettingsSections().first;
+    final destination = 'settings-$enableTwoViews-${section.id}';
     // A rapid return can overlap an outgoing pane during its fade.
     _settingsNavigators.removeWhere(
       (name, _) => name != destination,
@@ -2809,21 +2887,21 @@ class _SettingsPageState extends State<SettingsPage> {
       key: ValueKey(destination),
       child: _secondarySettingsNavigation(
         destination,
-        (context) => _buildRightPage(context, page),
+        (context) => _buildRightPage(context, section),
       ),
     );
   }
 
-  Widget _buildRightPage(BuildContext context, int page) {
-    final body = _categoryBody(page, context);
+  Widget _buildRightPage(BuildContext context, _SettingsSectionSpec section) {
+    final body = section.builder(context, this);
     // Logs owns its Scaffold, toolbar actions and bounded list.
-    if (page == _logsIndex) return body;
-    final header = categories[page].tl;
+    if (section.ownsScaffold) return body;
+    final header = section.title.tl;
     final pane = Column(children: [
       if (enableTwoViews)
         _contentWidth(_header(header))
       else
-        _header(header, onBack: () => setState(() => currentPage = -1)),
+        _header(header, onBack: () => setState(() => _currentSectionId = null)),
       Expanded(
           child: CustomScrollView(
         primary: false,
