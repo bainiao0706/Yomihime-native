@@ -6,6 +6,7 @@ import com.googlecode.d2j.reader.MultiDexFileReader
 import com.googlecode.dex2jar.tools.BaksmaliBaseDexExceptionHandler
 import eu.kanade.tachiyomi.App
 import eu.kanade.tachiyomi.createAppModule
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.model.*
@@ -20,6 +21,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.*
 import net.dongliu.apk.parser.ApkFile
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 import suwayomi.tachidesk.manga.impl.util.ConstructorRepairReader
 import xyz.nulldev.androidcompat.*
@@ -27,6 +29,8 @@ import xyz.nulldev.ts.config.configManagerModule
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.URLClassLoader
@@ -41,6 +45,7 @@ import java.util.jar.JarFile
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipFile
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.w3c.dom.Element
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.system.exitProcess
@@ -1075,11 +1080,43 @@ private fun buildLoadReport(
     }
 }
 
+private val httpSourceImageRequestMethod: Method? = runCatching {
+    HttpSource::class.java.getDeclaredMethod("imageRequest", Page::class.java).apply {
+        isAccessible = true
+    }
+}.getOrNull()
+
+private fun buildSourceImageRequest(source: HttpSource, page: Page): Request {
+    val method = httpSourceImageRequestMethod
+    if (method != null) {
+        try {
+            val req = method.invoke(source, page) as? Request
+            if (req != null) return req
+        } catch (ite: InvocationTargetException) {
+            throw (ite.cause ?: ite)
+        }
+    }
+    val url = requireNotNull(page.imageUrl?.takeIf { it.isNotBlank() }) {
+        "Missing imageUrl for page ${page.index}"
+    }
+    return GET(url, source.headers)
+}
+
 internal class Session(private val app: App) : AutoCloseable {
     private val loadersByJar = LinkedHashMap<String, Pair<URLClassLoader, Set<String>>>()
     private val skippedByJar = LinkedHashMap<String, List<SkippedSource>>()
     private val sources = mutableMapOf<String, HttpSource>()
+    private val downloadScheduler = DownloadScheduler(
+        onLimitsChanged = { maxGlobalImages, conservative ->
+            resolveNetworkHelper()?.updateDownloadLimits(maxGlobalImages, conservative)
+        },
+    )
+
+    private fun resolveNetworkHelper(): NetworkHelper? =
+        runCatching { GlobalContext.getOrNull()?.get<NetworkHelper>() }.getOrNull()
+
     override fun close() {
+        runCatching { downloadScheduler.shutdown() }
         sources.clear()
         skippedByJar.clear()
         loadersByJar.values.toList().asReversed().forEach { (loader, _) ->
@@ -1160,6 +1197,24 @@ internal class Session(private val app: App) : AutoCloseable {
         if (action == "reload") {
             val report = reloadWithReport(File(field("jar")))
             return if (detailed) report else report.getValue("sources")
+        }
+        if (action == "dlSetLimits") {
+            val current = downloadScheduler.currentLimits()
+            val maxChapters = q["maxChapters"]?.jsonPrimitive?.intOrNull ?: current.maxChapters
+            val maxGlobalImages = q["maxGlobalImages"]?.jsonPrimitive?.intOrNull ?: current.maxGlobalImages
+            val updated = downloadScheduler.setLimits(maxChapters, maxGlobalImages)
+            return buildJsonObject {
+                put("ok", true)
+                put("maxChapters", updated.maxChapters)
+                put("maxGlobalImages", updated.maxGlobalImages)
+                put("conservative", updated.conservative)
+            }
+        }
+        if (action == "dlStatus") {
+            return downloadScheduler.status(field("taskId"))
+        }
+        if (action == "dlCancel") {
+            return downloadScheduler.cancel(field("taskId"))
         }
         val source = sources.getValue(field("source"))
         return when (action) {
@@ -1274,6 +1329,52 @@ internal class Session(private val app: App) : AutoCloseable {
                     }.awaitAll()
                 }
                 JsonArray(results)
+            }
+            "dlEnqueue" -> {
+                val taskId = field("taskId")
+                val outputDir = File(field("outputDir"))
+                val rawPages = q["pages"]?.jsonArray ?: JsonArray(emptyList())
+                val pages = rawPages.mapIndexed { pos, el ->
+                    val obj = el.jsonObject
+                    val idx = obj["index"]?.jsonPrimitive?.intOrNull ?: pos
+                    val pUrl = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val pImg = obj["image"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    DownloadPageSpec(index = idx, url = pUrl, imageUrl = pImg)
+                }
+                val reqMaxChapters = q["maxChapters"]?.jsonPrimitive?.intOrNull
+                val reqMaxGlobalImages = q["maxGlobalImages"]?.jsonPrimitive?.intOrNull
+                val limits = if (reqMaxChapters != null || reqMaxGlobalImages != null) {
+                    val current = downloadScheduler.currentLimits()
+                    downloadScheduler.setLimits(
+                        reqMaxChapters ?: current.maxChapters,
+                        reqMaxGlobalImages ?: current.maxGlobalImages,
+                    )
+                } else {
+                    downloadScheduler.currentLimits()
+                }
+                val networkHelper = resolveNetworkHelper()
+                val downloadClient = if (networkHelper != null) {
+                    networkHelper.downloadClientFor(
+                        baseClient = source.client,
+                        maxRequests = limits.maxGlobalImages,
+                        maxPerHost = minOf(limits.maxGlobalImages, 64),
+                    )
+                } else {
+                    source.client
+                }
+                downloadScheduler.enqueue(
+                    taskId = taskId,
+                    outputDir = outputDir,
+                    pages = pages,
+                    sourceClient = downloadClient,
+                    requestFactory = { spec ->
+                        val page = Page(spec.index, spec.url, spec.imageUrl)
+                        if (page.imageUrl.isNullOrEmpty()) {
+                            page.imageUrl = runBlocking { source.getImageUrl(page) }
+                        }
+                        buildSourceImageRequest(source, page)
+                    },
+                )
             }
             else -> error("Unknown request")
         }

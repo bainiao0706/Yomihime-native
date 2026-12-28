@@ -1123,5 +1123,145 @@ class ExtensionHost {
         }
       });
 
+  /// Whether this host supports worker-side streaming download IPC commands
+  /// (`dlSetLimits`, `dlEnqueue`, `dlStatus`, `dlCancel`).
+  bool get supportsStreamingDownload => true;
+
+  /// Whether a worker process is currently alive and ready for IPC.
+  bool get hasActiveWorker => _worker != null && !_workerExited;
+
+  JsonMap _expectJsonMapReply(
+    dynamic result, {
+    required String op,
+    String? expectedSource,
+    String? expectedTaskId,
+  }) {
+    if (result is! Map) {
+      throw FormatException('$op 返回了无效响应');
+    }
+    final map = result is JsonMap ? result : Map<String, dynamic>.from(result);
+    if (expectedSource != null &&
+        map['source'] != null &&
+        map['source'].toString() != expectedSource) {
+      throw StateError('$op 响应与图源不匹配');
+    }
+    if (expectedTaskId != null &&
+        map['taskId'] != null &&
+        map['taskId'].toString() != expectedTaskId) {
+      throw StateError('$op 响应与任务 ID 不匹配');
+    }
+    return map;
+  }
+
+  void _ensureWorkerBinaryAvailable(String op) {
+    if (_worker != null && !_workerExited) return;
+    final java = p.join(bundle, 'jre', 'bin', 'java.exe');
+    if (!File(java).existsSync()) {
+      throw UnsupportedError('$op 需要随包图源运行时');
+    }
+  }
+
+  Future<JsonMap> dlSetLimits({
+    required int maxChapters,
+    required int maxGlobalImages,
+  }) =>
+      _lock.synchronized(() async {
+        _ensureWorkerBinaryAvailable('dlSetLimits');
+        final result = await _send({
+          'op': 'dlSetLimits',
+          'maxChapters': maxChapters,
+          'maxGlobalImages': maxGlobalImages,
+        });
+        return _expectJsonMapReply(result, op: 'dlSetLimits');
+      });
+
+  Future<JsonMap> dlEnqueue({
+    required String source,
+    required String taskId,
+    required String outputDir,
+    required List<JsonMap> pages,
+    required int maxChapters,
+    required int maxGlobalImages,
+  }) {
+    final trimmedSource = source.trim();
+    final trimmedTaskId = taskId.trim();
+    final trimmedOutputDir = outputDir.trim();
+    if (trimmedSource.isEmpty) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(source, 'source', '图源 ID 不能为空'),
+      );
+    }
+    if (trimmedTaskId.isEmpty) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(taskId, 'taskId', '任务 ID 不能为空'),
+      );
+    }
+    if (trimmedOutputDir.isEmpty) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(outputDir, 'outputDir', '输出目录不能为空'),
+      );
+    }
+    return _lock.synchronized(() async {
+      _ensureWorkerBinaryAvailable('dlEnqueue');
+      final result = await _send({
+        'op': 'dlEnqueue',
+        'source': trimmedSource,
+        'taskId': trimmedTaskId,
+        'outputDir': trimmedOutputDir,
+        'pages': pages,
+        'maxChapters': maxChapters,
+        'maxGlobalImages': maxGlobalImages,
+      });
+      return _expectJsonMapReply(
+        result,
+        op: 'dlEnqueue',
+        expectedSource: trimmedSource,
+        expectedTaskId: trimmedTaskId,
+      );
+    });
+  }
+
+  Future<JsonMap> dlStatus(String taskId) {
+    final trimmedTaskId = taskId.trim();
+    if (trimmedTaskId.isEmpty) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(taskId, 'taskId', '任务 ID 不能为空'),
+      );
+    }
+    return _lock.synchronized(() async {
+      _ensureWorkerBinaryAvailable('dlStatus');
+      final result = await _send({
+        'op': 'dlStatus',
+        'taskId': trimmedTaskId,
+      });
+      return _expectJsonMapReply(
+        result,
+        op: 'dlStatus',
+        expectedTaskId: trimmedTaskId,
+      );
+    });
+  }
+
+  Future<JsonMap> dlCancel(String taskId) {
+    final trimmedTaskId = taskId.trim();
+    if (trimmedTaskId.isEmpty) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(taskId, 'taskId', '任务 ID 不能为空'),
+      );
+    }
+    return _lock.synchronized(() async {
+      _ensureWorkerBinaryAvailable('dlCancel');
+      final result = await _send({
+        'op': 'dlCancel',
+        'taskId': trimmedTaskId,
+      });
+      return _expectJsonMapReply(
+        result,
+        op: 'dlCancel',
+        expectedTaskId: trimmedTaskId,
+      );
+    });
+  }
+
   Future<void> close() => _lock.synchronized(_stop);
 }

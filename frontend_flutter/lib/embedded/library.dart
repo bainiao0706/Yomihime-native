@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -20,6 +21,7 @@ import 'package:pica_comic/foundation/sqlite_connection.dart';
 import 'package:pica_comic/foundation/app.dart' show App;
 import 'package:pica_comic/foundation/history.dart' show HistoryManager;
 import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/foundation/log.dart' show LogLevel, LogManager;
 import 'package:pica_comic/network/http_client.dart';
 import 'extension_host.dart';
@@ -198,6 +200,59 @@ class _DownloadCancelled implements Exception {
   const _DownloadCancelled();
 }
 
+/// Dynamic permit semaphore that allows runtime limit changes without dropping
+/// waiting or in-flight tasks.
+class _DynamicSemaphore {
+  _DynamicSemaphore(int maxPermits)
+      : _maxPermits = maxPermits < 1 ? 1 : maxPermits;
+
+  int _maxPermits;
+  int _active = 0;
+  int _peak = 0;
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+
+  int get maxPermits => _maxPermits;
+  int get active => _active;
+  int get peak => _peak;
+
+  void setMaxPermits(int value) {
+    final next = value < 1 ? 1 : value;
+    if (next == _maxPermits) return;
+    _maxPermits = next;
+    _dispatch();
+  }
+
+  Future<void> acquire() {
+    if (_active < _maxPermits && _waiters.isEmpty) {
+      _active++;
+      if (_active > _peak) _peak = _active;
+      return Future<void>.value();
+    }
+    final completer = Completer<void>();
+    _waiters.addLast(completer);
+    _dispatch();
+    return completer.future;
+  }
+
+  void release() {
+    if (_active > 0) {
+      _active--;
+    }
+    _dispatch();
+  }
+
+  void _dispatch() {
+    while (_active < _maxPermits && _waiters.isNotEmpty) {
+      final next = _waiters.removeFirst();
+      if (!next.isCompleted) {
+        _active++;
+        if (_active > _peak) _peak = _active;
+        next.complete();
+      }
+    }
+  }
+}
+
 class DownloadTask {
   DownloadTask({
     required this.chapterId,
@@ -298,6 +353,15 @@ class Library extends ChangeNotifier {
     _ensureColumn('chapter_meta', 'status_updated', 'INTEGER NOT NULL DEFAULT 0');
     _sweepOrphanedStagingDirsSync();
     unawaited(_sweepStaleWorkerHttpCaches().catchError((_) => 0));
+    _globalImageSemaphore = _DynamicSemaphore(effectiveGlobalImageConcurrency);
+    _unregisterLabsResetHook = LabsConfig.instance.registerResetHook(() async {
+      if (_disposed) return;
+      setOption('labs.download.enabled', '0');
+      setOption('dl.mode', 'builtin');
+      _syncGlobalImageSemaphoreLimit();
+      _changed();
+      _pushWorkerDownloadLimits();
+    });
   }
 
   void _ensureColumn(String table, String column, String definition) {
@@ -316,6 +380,14 @@ class Library extends ChangeNotifier {
   bool _downloadsPaused = false;
   int _activeDownloadWorkers = 0;
   final _cancelledDownloads = <int>{};
+  late final _DynamicSemaphore _globalImageSemaphore;
+  final _DynamicSemaphore _imageDecodeSemaphore = _DynamicSemaphore(4);
+  VoidCallback? _unregisterLabsResetHook;
+  int _activeChapters = 0;
+  int _peakChapters = 0;
+  int _activeStreamingImageRequests = 0;
+  int _peakStreamingImageRequests = 0;
+  int _completedPages = 0;
   final _activeChapterIds = <int, int>{};
   final _activeChapterReads = <int, int>{};
   final _pendingAutoDelete = <int>{};
@@ -355,7 +427,12 @@ class Library extends ChangeNotifier {
   bool get conservativeRequests => option('net.conservative') == '1';
   void setConservativeRequests(bool value) {
     setOption('net.conservative', value ? '1' : '0');
+    _syncGlobalImageSemaphoreLimit();
     _changed();
+    if (!value && !_downloadsPaused) {
+      unawaited(_drainDownloadQueue());
+    }
+    _pushWorkerDownloadLimits();
   }
 
   int get conservativeIntervalMs =>
@@ -984,7 +1061,10 @@ class Library extends ChangeNotifier {
   void setDownloadConcurrency(int limit) {
     setOption('dl.concurrent', limit.clamp(1, 4).toString());
     _changed();
-    unawaited(_drainDownloadQueue());
+    if (!_downloadsPaused) {
+      unawaited(_drainDownloadQueue());
+    }
+    _pushWorkerDownloadLimits();
   }
 
   int get downloadImageThreads =>
@@ -992,13 +1072,102 @@ class Library extends ChangeNotifier {
 
   void setDownloadImageThreads(int count) {
     setOption('dl.imageThreads', count.clamp(1, 8).toString());
+    _syncGlobalImageSemaphoreLimit();
     _changed();
+    _pushWorkerDownloadLimits();
+  }
+
+  bool get labsDownloadEnabled => option('labs.download.enabled') == '1';
+
+  void setLabsDownloadEnabled(bool value) {
+    setOption('labs.download.enabled', value ? '1' : '0');
+    _syncGlobalImageSemaphoreLimit();
+    _changed();
+    if (!_downloadsPaused) {
+      unawaited(_drainDownloadQueue());
+    }
+    _pushWorkerDownloadLimits();
+  }
+
+  int get labsDownloadChapters =>
+      (int.tryParse(option('labs.download.chapters', '4')) ?? 4).clamp(1, 12);
+
+  void setLabsDownloadChapters(int value) {
+    setOption('labs.download.chapters', value.clamp(1, 12).toString());
+    _changed();
+    if (!_downloadsPaused) {
+      unawaited(_drainDownloadQueue());
+    }
+    _pushWorkerDownloadLimits();
+  }
+
+  int get labsDownloadImages =>
+      (int.tryParse(option('labs.download.images', '16')) ?? 16).clamp(1, 128);
+
+  void setLabsDownloadImages(int value) {
+    setOption('labs.download.images', value.clamp(1, 128).toString());
+    _syncGlobalImageSemaphoreLimit();
+    _changed();
+    _pushWorkerDownloadLimits();
+  }
+
+  String get downloadMode =>
+      option('dl.mode', 'builtin') == 'external_idm' ? 'external_idm' : 'builtin';
+
+  void setDownloadMode(String mode) {
+    final normalized = mode == 'external_idm' ? 'external_idm' : 'builtin';
+    setOption('dl.mode', normalized);
+    _changed();
+  }
+
+  int get effectiveDownloadChapters {
+    if (conservativeRequests) return 1;
+    if (LabsConfig.instance.unlocked && labsDownloadEnabled) {
+      return labsDownloadChapters;
+    }
+    return downloadConcurrency;
+  }
+
+  int get effectiveGlobalImageConcurrency {
+    if (conservativeRequests) return 1;
+    if (LabsConfig.instance.unlocked && labsDownloadEnabled) {
+      return labsDownloadImages;
+    }
+    return downloadImageThreads;
+  }
+
+  JsonMap get downloadMetrics => {
+        'activeChapters': _activeChapters,
+        'peakChapters': _peakChapters,
+        'activeImageRequests':
+            _globalImageSemaphore.active + _activeStreamingImageRequests,
+        'peakImageRequests': max(
+          _globalImageSemaphore.peak,
+          _peakStreamingImageRequests,
+        ),
+        'completedPages': _completedPages,
+      };
+
+  void _syncGlobalImageSemaphoreLimit() {
+    _globalImageSemaphore.setMaxPermits(effectiveGlobalImageConcurrency);
+  }
+
+  void _pushWorkerDownloadLimits() {
+    if (_disposed || !host.hasActiveWorker) return;
+    unawaited(
+      host
+          .dlSetLimits(
+            maxChapters: effectiveDownloadChapters,
+            maxGlobalImages: effectiveGlobalImageConcurrency,
+          )
+          .catchError((_) => <String, dynamic>{}),
+    );
   }
 
   Future<void> _drainDownloadQueue() async {
     while (!_downloadsPaused &&
         !_disposed &&
-        _activeDownloadWorkers < downloadConcurrency &&
+        _activeDownloadWorkers < effectiveDownloadChapters &&
         _downloadQueue.any((t) => t.status == 'queued')) {
       _activeDownloadWorkers++;
       unawaited(_consumeDownloads());
@@ -1009,7 +1178,7 @@ class Library extends ChangeNotifier {
     try {
       while (!_downloadsPaused &&
           !_disposed &&
-          _activeDownloadWorkers <= downloadConcurrency) {
+          _activeDownloadWorkers <= effectiveDownloadChapters) {
         final task =
             _downloadQueue.where((t) => t.status == 'queued').firstOrNull;
         if (task == null) break;
@@ -2464,26 +2633,34 @@ class Library extends ChangeNotifier {
         }
       });
 
-  Future<dynamic> _call(String source, JsonMap message, {Duration? timeout}) =>
-      _pluginLock.synchronized(() async {
-        final row =
-            rows('SELECT jar FROM sources WHERE id=?', [source]).firstOrNull;
-        if (row == null) throw StateError('原图源未安装，已下载的章节仍可阅读');
-        final runtime = _runtime;
-        if (_stopping.contains(row['jar']) || _stopping.contains(runtime)) {
-          throw StateError('插件正在停用');
-        }
-        return host.requestWithTimeout(row['jar'], source, message,
-            profileId: option('profile.$source', '0'),
-            runtime: runtime,
-            timeout: timeout,
-            session: message['op'] == 'site'
-                ? null
-                : () {
-                    final state = secret('session.$source');
-                    return state.isEmpty ? null : jsonDecode(state) as JsonMap;
-                  });
-      });
+  Future<dynamic> _call(String source, JsonMap message, {Duration? timeout}) async {
+    final resolved = await _pluginLock.synchronized(() async {
+      final row =
+          rows('SELECT jar FROM sources WHERE id=?', [source]).firstOrNull;
+      if (row == null) throw StateError('原图源未安装，已下载的章节仍可阅读');
+      final runtime = _runtime;
+      final jar = row['jar'] as String;
+      if (_stopping.contains(jar) || _stopping.contains(runtime)) {
+        throw StateError('插件正在停用');
+      }
+      final state = message['op'] == 'site' ? '' : secret('session.$source');
+      return (
+        jar: jar,
+        runtime: runtime,
+        profileId: option('profile.$source', '0'),
+        sessionState: state.isEmpty ? null : jsonDecode(state) as JsonMap,
+      );
+    });
+    return host.requestWithTimeout(
+      resolved.jar,
+      source,
+      message,
+      profileId: resolved.profileId,
+      runtime: resolved.runtime,
+      timeout: timeout,
+      session: message['op'] == 'site' ? null : () => resolved.sessionState,
+    );
+  }
 
   Future<void> warmUp() async {
     if (_disposed || plugins.isEmpty) return;
@@ -3900,6 +4077,210 @@ class Library extends ChangeNotifier {
     }
   }
 
+  static Duration? _extractRateLimitRetryDelay(Object error) {
+    final msg = error.toString();
+    if (!RegExp(r'\b429\b|too many requests|rate limit', caseSensitive: false)
+        .hasMatch(msg)) {
+      return null;
+    }
+    final retryAfterMatch =
+        RegExp(r'retry-after\s*[:=]\s*(\d+(?:\.\d+)?)', caseSensitive: false)
+            .firstMatch(msg);
+    if (retryAfterMatch != null) {
+      final seconds = double.tryParse(retryAfterMatch.group(1)!);
+      if (seconds != null && seconds.isFinite && seconds >= 0) {
+        final ms = (seconds * 1000).round().clamp(100, 30000);
+        return Duration(milliseconds: ms);
+      }
+    }
+    return const Duration(milliseconds: 1000);
+  }
+
+  static bool _isUnsupportedStreamingError(Object error) {
+    if (error is UnsupportedError || error is UnimplementedError) return true;
+    if (error is StateError) {
+      final msg = error.message.toLowerCase();
+      return msg.contains('不支持') ||
+          msg.contains('unknown op') ||
+          msg.contains('unsupported');
+    }
+    return false;
+  }
+
+  static int _asInt(Object? value, [int fallback = 0]) {
+    if (value is int) return value;
+    if (value is num && value.isFinite) return value.toInt();
+    return fallback;
+  }
+
+  Future<void> _validateImageBytes(
+    Uint8List data,
+    JsonMap book,
+    JsonMap ch,
+    JsonMap page,
+    int index,
+  ) async {
+    await _imageDecodeSemaphore.acquire();
+    try {
+      final codec = isAvifBytes(data)
+          ? await decodeAvifToCodec(data)
+          : await ui.instantiateImageCodec(
+              data,
+              targetWidth: 1,
+              targetHeight: 1,
+            );
+      try {
+        (await codec.getNextFrame()).image.dispose();
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      final badCache = File(
+        p.join(_imageCacheDir, '${_onlineImageKey(book, ch, page, index)}.img'),
+      );
+      if (badCache.existsSync()) {
+        try {
+          await badCache.delete();
+        } catch (_) {}
+      }
+      throw FormatException('第 ${index + 1} 页无法解码，下载未保存');
+    } finally {
+      _imageDecodeSemaphore.release();
+    }
+  }
+
+  void _updateDownloadProgress(int chapterId, double nextProgress) {
+    final clamped = nextProgress.clamp(0.0, 1.0);
+    downloads[chapterId] = clamped;
+    for (final t in _downloadQueue) {
+      if (t.chapterId == chapterId && t.status == 'downloading') {
+        t.progress = clamped;
+      }
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<bool> _tryStreamingDownload({
+    required int chapterId,
+    required JsonMap book,
+    required JsonMap ch,
+    required List<JsonMap> list,
+    required Directory stage,
+    required List<String?>? cbzExts,
+  }) async {
+    if (!LabsConfig.instance.unlocked ||
+        !labsDownloadEnabled ||
+        !host.supportsStreamingDownload) {
+      return false;
+    }
+    final taskId =
+        'ch-$chapterId-${DateTime.now().microsecondsSinceEpoch}-${Random().nextInt(1 << 20)}';
+    final pagesPayload = <JsonMap>[
+      for (var i = 0; i < list.length; i++)
+        {
+          'index': i,
+          'url': (list[i]['url'] ?? '').toString(),
+          'image': (list[i]['image'] ?? list[i]['imageUrl'] ?? '').toString(),
+        },
+    ];
+    try {
+      await host.dlEnqueue(
+        source: book['source'].toString(),
+        taskId: taskId,
+        outputDir: stage.path,
+        pages: pagesPayload,
+        maxChapters: effectiveDownloadChapters,
+        maxGlobalImages: effectiveGlobalImageConcurrency,
+      );
+    } catch (e) {
+      if (_isUnsupportedStreamingError(e)) {
+        return false;
+      }
+      rethrow;
+    }
+
+    var lastReportedCompleted = -1;
+    var activeUpdated = false;
+    try {
+      while (true) {
+        if (_disposed || _cancelledDownloads.contains(chapterId)) {
+          unawaited(host.dlCancel(taskId).catchError((_) => <String, dynamic>{}));
+          throw const _DownloadCancelled();
+        }
+        final status = await host.dlStatus(taskId);
+        final state = (status['state'] ?? '').toString();
+        final completed = _asInt(status['completed']);
+        final total = max(_asInt(status['total'], list.length), 1);
+        final globalActive = _asInt(
+          status['globalActiveRequests'] ?? status['activeRequests'],
+        );
+        final globalPeak = _asInt(
+          status['globalPeakRequests'] ?? status['peakRequests'],
+        );
+        _activeStreamingImageRequests = globalActive;
+        activeUpdated = true;
+        if (globalPeak > _peakStreamingImageRequests) {
+          _peakStreamingImageRequests = globalPeak;
+        }
+        if (completed != lastReportedCompleted) {
+          lastReportedCompleted = completed;
+          _updateDownloadProgress(chapterId, completed / total);
+        }
+        if (state == 'completed') {
+          break;
+        }
+        if (state == 'cancelled') {
+          throw const _DownloadCancelled();
+        }
+        if (state == 'failed') {
+          final rawErrors = status['errors'];
+          final errors = switch (rawErrors) {
+            List list => list
+                .map((e) => e.toString())
+                .where((s) => s.isNotEmpty)
+                .toList(),
+            Map map => map.entries
+                .map((e) => '第 ${e.key} 页: ${e.value}')
+                .where((s) => s.isNotEmpty)
+                .toList(),
+            _ => const <String>[],
+          };
+          throw StateError(
+            errors.isNotEmpty ? errors.join('; ') : '章节下载失败',
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+
+      for (var i = 0; i < list.length; i++) {
+        if (_disposed || _cancelledDownloads.contains(chapterId)) {
+          throw const _DownloadCancelled();
+        }
+        final imgFile = File(p.join(stage.path, '$i.img'));
+        if (!imgFile.existsSync()) {
+          throw FormatException('第 ${i + 1} 页文件缺失，下载未保存');
+        }
+        final data = await imgFile.readAsBytes();
+        if (data.isEmpty) {
+          throw FormatException('第 ${i + 1} 页文件为空，下载未保存');
+        }
+        await _validateImageBytes(data, book, ch, list[i], i);
+        if (cbzExts != null) {
+          final ext = _sniffImageExtension(data);
+          if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
+          cbzExts[i] = ext;
+        }
+      }
+      _completedPages += list.length;
+      _updateDownloadProgress(chapterId, 1.0);
+      return true;
+    } finally {
+      if (activeUpdated) {
+        _activeStreamingImageRequests = 0;
+      }
+    }
+  }
+
   Future<void> download(JsonMap book, JsonMap ch) async {
     final int id = ch['id'];
     if (downloads.containsKey(id) ||
@@ -3912,6 +4293,10 @@ class Library extends ChangeNotifier {
       throw const _DownloadCancelled();
     }
     downloads[id] = 0;
+    _activeChapters++;
+    if (_activeChapters > _peakChapters) {
+      _peakChapters = _activeChapters;
+    }
     if (!_disposed) notifyListeners();
     Directory? stage;
     ZipFileEncoder? writer;
@@ -3925,85 +4310,102 @@ class Library extends ChangeNotifier {
       }
       final dir = _chapterParent(book, ch);
       stage = await dir.createTemp('chapter-$id-');
-      final effectiveThreads = conservativeRequests ? 1 : downloadImageThreads;
-      final workerCount =
-          list.length < effectiveThreads ? list.length : effectiveThreads;
-      var nextIndex = 0;
-      var completed = 0;
-      Object? firstError;
-      StackTrace? firstStack;
+      _syncGlobalImageSemaphoreLimit();
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
-      Future<void> runWorker() async {
-        while (true) {
-          if (firstError != null) return;
-          if (_disposed || _cancelledDownloads.contains(id)) {
-            firstError ??= const _DownloadCancelled();
-            return;
-          }
-          final i = nextIndex++;
-          if (i >= list.length) return;
-          final page = list[i];
-          try {
-            final data = await image(book, ch, page, i, useCache: false);
+      final handledByStreaming = await _tryStreamingDownload(
+        chapterId: id,
+        book: book,
+        ch: ch,
+        list: list,
+        stage: stage,
+        cbzExts: cbzExts,
+      );
+
+      if (!handledByStreaming) {
+        final effectiveThreads = effectiveGlobalImageConcurrency;
+        final workerCount =
+            list.length < effectiveThreads ? list.length : effectiveThreads;
+        var nextIndex = 0;
+        var completed = 0;
+        Object? firstError;
+        StackTrace? firstStack;
+
+        Future<void> runWorker() async {
+          while (true) {
             if (firstError != null) return;
             if (_disposed || _cancelledDownloads.contains(id)) {
               firstError ??= const _DownloadCancelled();
               return;
             }
+            final i = nextIndex++;
+            if (i >= list.length) return;
+            final page = list[i];
             try {
-              final codec = isAvifBytes(data)
-                  ? await decodeAvifToCodec(data)
-                  : await ui.instantiateImageCodec(data,
-                      targetWidth: 1, targetHeight: 1);
-              try {
-                (await codec.getNextFrame()).image.dispose();
-              } finally {
-                codec.dispose();
-              }
-            } catch (_) {
-              final badCache = File(p.join(
-                  _imageCacheDir, '${_onlineImageKey(book, ch, page, i)}.img'));
-              if (badCache.existsSync()) {
+              late Uint8List data;
+              var retries = 0;
+              while (true) {
+                await _globalImageSemaphore.acquire();
+                Duration? retryDelay;
                 try {
-                  await badCache.delete();
-                } catch (_) {}
+                  if (firstError != null) return;
+                  if (_disposed || _cancelledDownloads.contains(id)) {
+                    firstError ??= const _DownloadCancelled();
+                    return;
+                  }
+                  data = await image(book, ch, page, i, useCache: false);
+                  break;
+                } catch (e) {
+                  retryDelay = _extractRateLimitRetryDelay(e);
+                  if (retryDelay == null || retries >= 3) {
+                    rethrow;
+                  }
+                  retries++;
+                } finally {
+                  _globalImageSemaphore.release();
+                }
+                if (firstError != null) return;
+                if (_disposed || _cancelledDownloads.contains(id)) {
+                  firstError ??= const _DownloadCancelled();
+                  return;
+                }
+                await Future<void>.delayed(retryDelay);
               }
-              throw FormatException('第 ${i + 1} 页无法解码，下载未保存');
-            }
-            if (firstError != null) return;
-            if (_disposed || _cancelledDownloads.contains(id)) {
-              firstError ??= const _DownloadCancelled();
+              if (firstError != null) return;
+              if (_disposed || _cancelledDownloads.contains(id)) {
+                firstError ??= const _DownloadCancelled();
+                return;
+              }
+              await _validateImageBytes(data, book, ch, page, i);
+              if (firstError != null) return;
+              if (_disposed || _cancelledDownloads.contains(id)) {
+                firstError ??= const _DownloadCancelled();
+                return;
+              }
+              if (cbzExts != null) {
+                final ext = _sniffImageExtension(data);
+                if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
+                cbzExts[i] = ext;
+              }
+              await File(p.join(stage!.path, '$i.img'))
+                  .writeAsBytes(data, flush: true);
+              completed++;
+              _completedPages++;
+              _updateDownloadProgress(id, completed / list.length);
+            } catch (e, st) {
+              firstError ??= e;
+              firstStack ??= st;
               return;
             }
-            if (cbzExts != null) {
-              final ext = _sniffImageExtension(data);
-              if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
-              cbzExts[i] = ext;
-            }
-            await File(p.join(stage!.path, '$i.img'))
-                .writeAsBytes(data, flush: true);
-            completed++;
-            final nextProgress = completed / list.length;
-            downloads[id] = nextProgress;
-            for (final t in _downloadQueue) {
-              if (t.chapterId == id && t.status == 'downloading') {
-                t.progress = nextProgress;
-              }
-            }
-            if (!_disposed) notifyListeners();
-          } catch (e, st) {
-            firstError ??= e;
-            firstStack ??= st;
-            return;
           }
         }
-      }
 
-      await Future.wait(List.generate(workerCount, (_) => runWorker()));
-      if (firstError != null) {
-        if (firstError is _DownloadCancelled) throw firstError!;
-        Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
+        await Future.wait(List.generate(workerCount, (_) => runWorker()));
+        if (firstError != null) {
+          if (firstError is _DownloadCancelled) throw firstError!;
+          Error.throwWithStackTrace(
+              firstError!, firstStack ?? StackTrace.current);
+        }
       }
       if (_disposed || _cancelledDownloads.contains(id)) {
         throw const _DownloadCancelled();
@@ -4070,6 +4472,7 @@ class Library extends ChangeNotifier {
       }
       rethrow;
     } finally {
+      if (_activeChapters > 0) _activeChapters--;
       downloads.remove(id);
       _cancelledDownloads.remove(id);
       if (!_disposed) notifyListeners();
@@ -4090,6 +4493,8 @@ class Library extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _unregisterLabsResetHook?.call();
+    _unregisterLabsResetHook = null;
     _timer?.cancel();
     _scheduledCoverBatches.clear();
     for (final queue in _pendingCovers.values) {

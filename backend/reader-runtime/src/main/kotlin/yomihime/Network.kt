@@ -23,7 +23,10 @@ import java.net.Proxy
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 
 private val proxyHostRegex =
@@ -261,7 +264,50 @@ class NetworkHelper(app: Application) {
         .addInterceptor(CloudflareInterceptor())
         .build()
     val cloudflareClient get() = client
-    internal val downloadDispatcher = Dispatcher()
+
+    private val downloadThreadCounter = AtomicInteger(1)
+    internal val downloadExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        128,
+        128,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "yomihime-dl-${downloadThreadCounter.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    internal val downloadDispatcher = Dispatcher(downloadExecutor).apply {
+        val conservative = System.getProperty("yomihime.conservative") == "true"
+        maxRequests = if (conservative) 1 else 128
+        maxRequestsPerHost = if (conservative) 1 else 64
+    }
+
+    fun updateDownloadLimits(maxGlobalImages: Int, conservative: Boolean) {
+        val effectiveGlobal = if (conservative) 1 else maxGlobalImages.coerceIn(1, 128)
+        val effectivePerHost = if (conservative) 1 else minOf(effectiveGlobal, 64)
+        downloadDispatcher.maxRequests = effectiveGlobal
+        downloadDispatcher.maxRequestsPerHost = effectivePerHost
+    }
+
+    fun downloadClientFor(
+        baseClient: OkHttpClient,
+        maxRequests: Int = 128,
+        maxPerHost: Int = 64,
+    ): OkHttpClient {
+        val conservative = System.getProperty("yomihime.conservative") == "true"
+        val effectiveGlobal = if (conservative) 1 else maxRequests.coerceIn(1, 128)
+        val effectivePerHost = if (conservative) 1 else maxPerHost.coerceIn(1, effectiveGlobal)
+        downloadDispatcher.maxRequests = effectiveGlobal
+        downloadDispatcher.maxRequestsPerHost = effectivePerHost
+        return baseClient.newBuilder()
+            .dispatcher(downloadDispatcher)
+            .cache(null)
+            .build()
+    }
 
     fun clearCookies() {
         cookieJar.clear()

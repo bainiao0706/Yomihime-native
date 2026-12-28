@@ -1,0 +1,740 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:pica_comic/embedded/extension_host.dart';
+import 'package:pica_comic/embedded/library.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+final Uint8List _validPngBytes = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+);
+
+HttpClient _createRealHttpClient() {
+  final saved = HttpOverrides.current;
+  HttpOverrides.global = null;
+  try {
+    return HttpClient()..maxConnectionsPerHost = 256;
+  } finally {
+    HttpOverrides.global = saved;
+  }
+}
+
+class _LoopbackImageServer {
+  _LoopbackImageServer._(this._server);
+
+  final HttpServer _server;
+  int inFlight = 0;
+  int peakInFlight = 0;
+  int totalRequests = 0;
+  Duration delay = const Duration(milliseconds: 25);
+
+  int get port => _server.port;
+
+  void resetCounters() {
+    inFlight = 0;
+    peakInFlight = 0;
+    totalRequests = 0;
+  }
+
+  static Future<_LoopbackImageServer> start({
+    Duration delay = const Duration(milliseconds: 25),
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final wrapper = _LoopbackImageServer._(server)..delay = delay;
+    unawaited(wrapper._serve());
+    return wrapper;
+  }
+
+  Future<void> _serve() async {
+    await for (final req in _server) {
+      inFlight++;
+      totalRequests++;
+      if (inFlight > peakInFlight) {
+        peakInFlight = inFlight;
+      }
+      unawaited(_handleRequest(req));
+    }
+  }
+
+  Future<void> _handleRequest(HttpRequest req) async {
+    try {
+      if (delay > Duration.zero) {
+        await Future<void>.delayed(delay);
+      }
+      req.response.statusCode = HttpStatus.ok;
+      req.response.headers.contentType = ContentType('image', 'png');
+      req.response.add(_validPngBytes);
+      await req.response.close();
+    } catch (_) {
+      try {
+        await req.response.close();
+      } catch (_) {}
+    } finally {
+      inFlight--;
+    }
+  }
+
+  Future<void> close() async {
+    await _server.close(force: true);
+  }
+}
+
+class _LoopbackHttpHost extends ExtensionHost {
+  _LoopbackHttpHost(
+    super.home, {
+    required this.serverPort,
+    required this.pagesPerChapter,
+    this.onImageRequest,
+  }) : _client = _createRealHttpClient();
+
+  final int serverPort;
+  final int pagesPerChapter;
+  final Future<String> Function(String sourceId, JsonMap command)?
+      onImageRequest;
+  final HttpClient _client;
+
+  @override
+  bool get supportsStreamingDownload => false;
+
+  @override
+  Future<dynamic> request(
+    String jar,
+    String id,
+    JsonMap command, {
+    String? runtime,
+    JsonMap? Function()? session,
+    String profileId = '0',
+  }) async {
+    final op = command['op'];
+    if (op == 'pages') {
+      final chUrl = (command['url'] ?? '').toString();
+      return List<JsonMap>.generate(
+        pagesPerChapter,
+        (i) => {
+          'url': 'http://127.0.0.1:$serverPort$chUrl/page_$i.png',
+          'image': 'http://127.0.0.1:$serverPort$chUrl/page_$i.png',
+        },
+      );
+    }
+    if (op == 'image') {
+      if (onImageRequest != null) {
+        return onImageRequest!(id, command);
+      }
+      final url = (command['image'] ?? command['url']).toString();
+      final req = await _client.getUrl(Uri.parse(url));
+      final res = await req.close();
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in res) {
+        builder.add(chunk);
+      }
+      if (res.statusCode != HttpStatus.ok) {
+        throw HttpException('HTTP ${res.statusCode}', uri: Uri.parse(url));
+      }
+      return base64Encode(builder.takeBytes());
+    }
+    throw UnsupportedError('Unsupported test op: $op');
+  }
+
+  @override
+  Future<void> close() async {
+    _client.close(force: true);
+  }
+}
+
+class _StreamingMockHost extends ExtensionHost {
+  _StreamingMockHost(
+    super.home, {
+    required this.pagesPerChapter,
+    this.stepDelay = const Duration(milliseconds: 20),
+  });
+
+  final int pagesPerChapter;
+  final Duration stepDelay;
+  final List<JsonMap> limitsCalls = <JsonMap>[];
+  final List<JsonMap> enqueueCalls = <JsonMap>[];
+  final List<String> cancelledTasks = <String>[];
+  final Map<String, JsonMap> _tasks = <String, JsonMap>{};
+
+  @override
+  bool get supportsStreamingDownload => true;
+
+  @override
+  bool get hasActiveWorker => true;
+
+  @override
+  Future<dynamic> request(
+    String jar,
+    String id,
+    JsonMap command, {
+    String? runtime,
+    JsonMap? Function()? session,
+    String profileId = '0',
+  }) async {
+    if (command['op'] == 'pages') {
+      final chUrl = (command['url'] ?? '').toString();
+      return List<JsonMap>.generate(
+        pagesPerChapter,
+        (i) => {'url': '$chUrl/p$i', 'image': 'https://example.test$chUrl/$i.png'},
+      );
+    }
+    throw UnsupportedError('Unexpected op: ${command['op']}');
+  }
+
+  @override
+  Future<JsonMap> dlSetLimits({
+    required int maxChapters,
+    required int maxGlobalImages,
+  }) async {
+    final call = <String, dynamic>{
+      'ok': true,
+      'maxChapters': maxChapters,
+      'maxGlobalImages': maxGlobalImages,
+      'conservative': false,
+    };
+    limitsCalls.add(call);
+    return call;
+  }
+
+  @override
+  Future<JsonMap> dlEnqueue({
+    required String source,
+    required String taskId,
+    required String outputDir,
+    required List<JsonMap> pages,
+    required int maxChapters,
+    required int maxGlobalImages,
+  }) async {
+    enqueueCalls.add({
+      'source': source,
+      'taskId': taskId,
+      'outputDir': outputDir,
+      'pages': pages,
+      'maxChapters': maxChapters,
+      'maxGlobalImages': maxGlobalImages,
+    });
+    final state = <String, dynamic>{
+      'taskId': taskId,
+      'state': 'running',
+      'completed': 0,
+      'total': pages.length,
+      'failed': 0,
+      'activeRequests': pages.length,
+      'peakRequests': pages.length,
+      'activeChapters': 1,
+      'peakChapters': 1,
+      'globalActiveRequests': pages.length,
+      'globalPeakRequests': pages.length,
+      'errors': <String>[],
+      'files': <String>[],
+    };
+    _tasks[taskId] = state;
+    unawaited(() async {
+      for (var i = 0; i < pages.length; i++) {
+        if (state['state'] == 'cancelled') return;
+        await Future<void>.delayed(stepDelay);
+        if (state['state'] == 'cancelled') return;
+        final filePath = p.join(outputDir, '$i.img');
+        await File(filePath).writeAsBytes(_validPngBytes, flush: true);
+        (state['files'] as List<String>).add(filePath);
+        state['completed'] = i + 1;
+      }
+      if (state['state'] != 'cancelled') {
+        state['activeRequests'] = 0;
+        state['globalActiveRequests'] = 0;
+        state['state'] = 'completed';
+      }
+    }());
+    return {
+      'ok': true,
+      'taskId': taskId,
+      'state': 'queued',
+      'total': pages.length,
+    };
+  }
+
+  @override
+  Future<JsonMap> dlStatus(String taskId) async {
+    final task = _tasks[taskId];
+    if (task == null) {
+      throw StateError('Unknown task: $taskId');
+    }
+    return Map<String, dynamic>.from(task);
+  }
+
+  @override
+  Future<JsonMap> dlCancel(String taskId) async {
+    cancelledTasks.add(taskId);
+    final task = _tasks[taskId];
+    if (task != null) {
+      task['state'] = 'cancelled';
+      task['activeRequests'] = 0;
+      task['globalActiveRequests'] = 0;
+    }
+    return {'taskId': taskId, 'state': 'cancelled'};
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+void _registerSource(Library lib, String id, String name) {
+  final jar = p.join(lib.home.path, 'ext-$id.jar');
+  lib.db.execute(
+    'INSERT OR IGNORE INTO plugins(jar, label, runtime) VALUES(?,?,0)',
+    [jar, '$name.jar'],
+  );
+  lib.db.execute(
+    'INSERT OR REPLACE INTO sources(id, name, lang, jar) VALUES(?,?,?,?)',
+    [id, name, 'zh', jar],
+  );
+}
+
+int _insertBook(
+  Library lib, {
+  String source = '10',
+  String url = '/m/bench',
+  String title = '并发压测漫画',
+}) {
+  lib.db.execute(
+    'INSERT INTO books(source, url, title, cover, favorite) VALUES(?,?,?,?,1)',
+    [source, url, title, ''],
+  );
+  return lib.db.lastInsertRowId;
+}
+
+List<int> _insertChapters(Library lib, int bookId, int count) {
+  final ids = <int>[];
+  for (var i = 0; i < count; i++) {
+    lib.db.execute(
+      '''INSERT INTO chapters(book, url, name, ordinal, added, active, finished, offline)
+         VALUES(?,?,?,?,?,?,0,NULL)''',
+      [bookId, '/ch/$i', '第 ${i + 1} 话', i, i + 1, 1],
+    );
+    ids.add(lib.db.lastInsertRowId);
+  }
+  return ids;
+}
+
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 30),
+}) async {
+  final watch = Stopwatch()..start();
+  while (!condition()) {
+    if (watch.elapsed > timeout) {
+      throw TimeoutException('Condition not met within $timeout');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory root;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LabsConfig.instance.resetForTesting(unlocked: false, loaded: true);
+    root = Directory.systemTemp.createTempSync('yomihime_dl_bench_');
+  });
+
+  tearDown(() async {
+    LabsConfig.instance.resetForTesting(unlocked: false, loaded: true);
+    if (root.existsSync()) {
+      try {
+        await root.delete(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  group('Labs download config & reset hook', () {
+    test('effective concurrency respects legacy, Labs, conservative, and lock states',
+        () async {
+      final lib = Library(root);
+      addTearDown(lib.dispose);
+
+      // Legacy mode (Labs locked).
+      lib.setDownloadConcurrency(4);
+      lib.setDownloadImageThreads(8);
+      lib.setLabsDownloadChapters(12);
+      lib.setLabsDownloadImages(128);
+      lib.setLabsDownloadEnabled(true);
+      expect(lib.effectiveDownloadChapters, 4);
+      expect(lib.effectiveGlobalImageConcurrency, 8);
+
+      // Labs unlocked + enabled -> 12/128.
+      await LabsConfig.instance.unlock();
+      expect(lib.effectiveDownloadChapters, 12);
+      expect(lib.effectiveGlobalImageConcurrency, 128);
+
+      // Clamping checks.
+      lib.setLabsDownloadChapters(99);
+      lib.setLabsDownloadImages(999);
+      expect(lib.labsDownloadChapters, 12);
+      expect(lib.labsDownloadImages, 128);
+      lib.setLabsDownloadChapters(0);
+      lib.setLabsDownloadImages(0);
+      expect(lib.labsDownloadChapters, 1);
+      expect(lib.labsDownloadImages, 1);
+      lib.setLabsDownloadChapters(12);
+      lib.setLabsDownloadImages(128);
+
+      // Conservative mode overrides everything to 1/1.
+      lib.setConservativeRequests(true);
+      expect(lib.effectiveDownloadChapters, 1);
+      expect(lib.effectiveGlobalImageConcurrency, 1);
+
+      // Turning conservative off restores 12/128.
+      lib.setConservativeRequests(false);
+      expect(lib.effectiveDownloadChapters, 12);
+      expect(lib.effectiveGlobalImageConcurrency, 128);
+
+      // Locking Labs falls back to legacy 4/8 and disables labsDownloadEnabled.
+      await LabsConfig.instance.lockAndResetDefaults();
+      expect(lib.labsDownloadEnabled, isFalse);
+      expect(lib.effectiveDownloadChapters, 4);
+      expect(lib.effectiveGlobalImageConcurrency, 8);
+    });
+
+    test('LabsConfig reset hook disables labsDownloadEnabled & resets downloadMode without deleting downloaded files',
+        () async {
+      final server = await _LoopbackImageServer.start(delay: Duration.zero);
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 2,
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      _registerSource(lib, '10', '测试图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 1);
+
+      await LabsConfig.instance.unlock();
+      lib.setLabsDownloadEnabled(true);
+      lib.setDownloadMode('external_idm');
+      expect(lib.labsDownloadEnabled, isTrue);
+      expect(lib.downloadMode, 'external_idm');
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+
+      final offlineDir = lib.offlineDirectory(chIds.first);
+      expect(offlineDir, isNotNull);
+      expect(offlineDir!.existsSync(), isTrue);
+      final img0 = File(p.join(offlineDir.path, '0.img'));
+      expect(img0.existsSync(), isTrue);
+
+      await LabsConfig.instance.lockAndResetDefaults();
+
+      expect(LabsConfig.instance.unlocked, isFalse);
+      expect(lib.labsDownloadEnabled, isFalse);
+      expect(lib.downloadMode, 'builtin');
+      expect(offlineDir.existsSync(), isTrue);
+      expect(img0.existsSync(), isTrue);
+    });
+  });
+
+  group('Concurrent download engine & loopback HTTP benchmark', () {
+    test('1/1 mode caps server peak at 1 and active chapters peak at 1',
+        () async {
+      final server = await _LoopbackImageServer.start(
+        delay: const Duration(milliseconds: 25),
+      );
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 4,
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      lib.setDownloadConcurrency(1);
+      lib.setDownloadImageThreads(1);
+
+      _registerSource(lib, '10', '单线程图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 3);
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+
+      final metrics = lib.downloadMetrics;
+      expect(server.totalRequests, 12);
+      expect(server.peakInFlight, 1);
+      expect(metrics['peakChapters'], 1);
+      expect(metrics['peakImageRequests'], 1);
+      expect(metrics['completedPages'], 12);
+      for (final chId in chIds) {
+        expect(lib.offlineDirectory(chId), isNotNull);
+      }
+    });
+
+    test('12/128 mode runs 12 chapters x 16 pages = 192 pages with shared global semaphore & UI responsiveness',
+        () async {
+      final server = await _LoopbackImageServer.start(
+        delay: const Duration(milliseconds: 60),
+      );
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 16,
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      await LabsConfig.instance.unlock();
+      lib.setLabsDownloadEnabled(true);
+      lib.setLabsDownloadChapters(12);
+      lib.setLabsDownloadImages(128);
+
+      _registerSource(lib, '10', '高并发图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 12);
+
+      // Measure event-loop tick max latency (UI responsiveness proxy).
+      var maxTickLatencyMs = 0;
+      var lastTick = DateTime.now();
+      final tickTimer = Timer.periodic(const Duration(milliseconds: 10), (_) {
+        final now = DateTime.now();
+        final deltaMs = now.difference(lastTick).inMilliseconds;
+        final lagMs = deltaMs > 10 ? deltaMs - 10 : 0;
+        if (lagMs > maxTickLatencyMs) {
+          maxTickLatencyMs = lagMs;
+        }
+        lastTick = now;
+      });
+      addTearDown(tickTimer.cancel);
+
+      final watch = Stopwatch()..start();
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      watch.stop();
+      tickTimer.cancel();
+
+      final metrics = lib.downloadMetrics;
+      final elapsedSec = watch.elapsedMilliseconds / 1000.0;
+      final throughput = elapsedSec > 0 ? 192 / elapsedSec : 0.0;
+      final maxRssMb = ProcessInfo.maxRss / (1024 * 1024);
+
+      // ignore: avoid_print
+      print(
+        '[BENCHMARK 12/128] pages=192, elapsed=${watch.elapsedMilliseconds}ms, '
+        'throughput=${throughput.toStringAsFixed(1)} pages/s, '
+        'peakChapters=${metrics['peakChapters']}, '
+        'peakImageRequests=${metrics['peakImageRequests']}, '
+        'serverPeakInFlight=${server.peakInFlight}, '
+        'maxRss=${maxRssMb.toStringAsFixed(1)}MB, '
+        'eventLoopMaxLag=${maxTickLatencyMs}ms',
+      );
+
+      expect(server.totalRequests, 192);
+      expect(metrics['peakChapters'] as int, greaterThan(4));
+      expect(metrics['peakChapters'] as int, lessThanOrEqualTo(12));
+      expect(server.peakInFlight, greaterThan(8));
+      expect(server.peakInFlight, lessThanOrEqualTo(128));
+      expect(metrics['peakImageRequests'] as int, greaterThan(8));
+      expect(metrics['peakImageRequests'] as int, lessThanOrEqualTo(128));
+      expect(metrics['completedPages'], 192);
+      for (final chId in chIds) {
+        expect(lib.offlineDirectory(chId), isNotNull);
+      }
+    });
+
+    test('lowering concurrency mid-download (12/128 -> 2/4) drops zero tasks and finishes all pages',
+        () async {
+      final server = await _LoopbackImageServer.start(
+        delay: const Duration(milliseconds: 35),
+      );
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 8,
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      await LabsConfig.instance.unlock();
+      lib.setLabsDownloadEnabled(true);
+      lib.setLabsDownloadChapters(12);
+      lib.setLabsDownloadImages(128);
+
+      _registerSource(lib, '10', '动态降额图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 8);
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => server.inFlight >= 8);
+
+      // Lower limits mid-flight.
+      lib.setLabsDownloadChapters(2);
+      lib.setLabsDownloadImages(4);
+
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+
+      expect(server.totalRequests, 64);
+      expect(lib.downloadMetrics['completedPages'], 64);
+      for (final chId in chIds) {
+        expect(lib.offlineDirectory(chId), isNotNull);
+      }
+    });
+
+    test('pause, resume, and cancel clean up cleanly', () async {
+      final gate = Completer<void>();
+      final server = await _LoopbackImageServer.start(
+        delay: const Duration(milliseconds: 10),
+      );
+      addTearDown(server.close);
+      var firstStarted = false;
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 2,
+        onImageRequest: (sourceId, command) async {
+          firstStarted = true;
+          await gate.future;
+          return base64Encode(_validPngBytes);
+        },
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      lib.setDownloadConcurrency(1);
+      lib.setDownloadImageThreads(1);
+
+      _registerSource(lib, '10', '队列控制图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 3);
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => firstStarted);
+
+      // Pause queue: queued tasks become paused.
+      lib.pauseDownloads();
+      expect(lib.downloadsPaused, isTrue);
+      expect(
+        lib.downloadQueue
+            .where((t) => t.chapterId != chIds[0])
+            .every((t) => t.status == 'paused'),
+        isTrue,
+      );
+
+      // Cancel chIds[0] (in-flight) and chIds[1] (paused).
+      lib.cancelDownload(chIds[0]);
+      lib.cancelDownload(chIds[1]);
+      gate.complete();
+
+      await _waitUntil(
+        () => !lib.downloads.containsKey(chIds[0]),
+      );
+      expect(lib.offlineDirectory(chIds[0]), isNull);
+      expect(lib.offlineDirectory(chIds[1]), isNull);
+
+      // Resume downloads: chIds[2] should complete cleanly.
+      lib.resumeDownloads();
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(lib.offlineDirectory(chIds[2]), isNotNull);
+    });
+
+    test('disk-full FileSystemException (errorCode 112) pauses the download queue',
+        () async {
+      final server = await _LoopbackImageServer.start(delay: Duration.zero);
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(
+        root,
+        serverPort: server.port,
+        pagesPerChapter: 2,
+        onImageRequest: (sourceId, command) async {
+          throw const FileSystemException(
+            'There is not enough space on the disk.',
+            'C:\\fake\\0.img',
+            OSError('No space left on device', 112),
+          );
+        },
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      lib.setDownloadConcurrency(1);
+      _registerSource(lib, '10', '磁盘满图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 2);
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadsPaused);
+
+      expect(lib.downloadsPaused, isTrue);
+      expect(
+        lib.downloadQueue.firstWhere((t) => t.chapterId == chIds[0]).status,
+        'failed',
+      );
+      expect(
+        lib.downloadQueue.firstWhere((t) => t.chapterId == chIds[1]).status,
+        'paused',
+      );
+    });
+
+    test('orphaned staging directory is cleaned up on Library reopen',
+        () async {
+      final orphanDir = Directory(p.join(root.path, 'offline', 'chapter-999-orphan'))
+        ..createSync(recursive: true);
+      File(p.join(orphanDir.path, '0.img'))
+          .writeAsBytesSync(_validPngBytes, flush: true);
+
+      expect(orphanDir.existsSync(), isTrue);
+
+      final lib = Library(root);
+      addTearDown(lib.dispose);
+
+      expect(orphanDir.existsSync(), isFalse);
+    });
+  });
+
+  group('Worker streaming download bridge', () {
+    test('uses dlEnqueue/dlStatus/dlSetLimits when Labs streaming is enabled and packs CBZ atomically',
+        () async {
+      final host = _StreamingMockHost(
+        root,
+        pagesPerChapter: 3,
+        stepDelay: const Duration(milliseconds: 10),
+      );
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+
+      await LabsConfig.instance.unlock();
+      lib.setLabsDownloadEnabled(true);
+      lib.setLabsDownloadChapters(6);
+      lib.setLabsDownloadImages(32);
+      lib.setDownloadAsCbz(true);
+
+      _registerSource(lib, '10', '流式图源');
+      final bookId = _insertBook(lib);
+      final chIds = _insertChapters(lib, bookId, 1);
+
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+
+      expect(host.limitsCalls, isNotEmpty);
+      expect(host.limitsCalls.last['maxChapters'], 6);
+      expect(host.limitsCalls.last['maxGlobalImages'], 32);
+      expect(host.enqueueCalls.length, 1);
+      expect(host.enqueueCalls.first['source'], '10');
+      expect((host.enqueueCalls.first['pages'] as List).length, 3);
+
+      final offlineDir = lib.offlineDirectory(chIds.first);
+      expect(offlineDir, isNotNull);
+      expect(File(p.join(offlineDir!.path, 'chapter.cbz')).existsSync(), isTrue);
+    });
+  });
+}

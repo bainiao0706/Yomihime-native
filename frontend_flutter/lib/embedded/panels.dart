@@ -2219,6 +2219,31 @@ extension _Controls on _Shelf {
                         s.update();
                       },
                     )),
+                if (LabsConfig.instance.unlocked &&
+                    (lib.labsDownloadEnabled ||
+                        lib.downloadMode == 'external_idm'))
+                  ListTile(
+                    key: const ValueKey('labs-download-active-summary'),
+                    dense: true,
+                    leading: Icon(
+                      lib.downloadMode == 'external_idm'
+                          ? Icons.open_in_new_outlined
+                          : Icons.science_outlined,
+                      size: 18,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    title: const Text('实验性下载配置生效中'),
+                    subtitle: Text(
+                      [
+                        if (lib.labsDownloadEnabled)
+                          lib.conservativeRequests
+                              ? '当前并发受保守请求限制为 1/1'
+                              : '实验性并发：${lib.effectiveDownloadChapters} 章节 / ${lib.effectiveGlobalImageConcurrency} 全局图片并发',
+                        if (lib.downloadMode == 'external_idm')
+                          '下载模式：外部下载器（IDM）',
+                      ].join(' · '),
+                    ),
+                  ),
                 if (lib.autoDeleteReadOffline ||
                     lib.option('dl.deleteManual') == '1')
                   SwitchListTile(
