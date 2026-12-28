@@ -2,9 +2,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:path/path.dart' as p;
 import 'package:pica_comic/embedded/extension_host.dart';
-import 'package:pica_comic/embedded/idm_adapter.dart';
+import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'package:pica_comic/embedded/labs_download_panel.dart';
 import 'package:pica_comic/embedded/library.dart';
 import 'package:pica_comic/foundation/labs_config.dart';
@@ -31,18 +30,12 @@ class _FakeHost extends ExtensionHost {
   Future<void> close() async {}
 }
 
-Widget _wrapPanel(
-  Library lib, {
-  Future<String?> Function()? pickIdmExecutable,
-}) {
+Widget _wrapPanel(Library lib) {
   return MaterialApp(
     home: Scaffold(
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
-        child: LabsDownloadPanel(
-          library: lib,
-          pickIdmExecutable: pickIdmExecutable,
-        ),
+        child: LabsDownloadPanel(library: lib),
       ),
     ),
   );
@@ -71,7 +64,8 @@ void main() {
     }
   });
 
-  testWidgets('registerLabsDownloadPanel wires LabsSettingsPage.downloadBuilder',
+  testWidgets(
+      'registerLabsDownloadPanel wires LabsSettingsPage.downloadBuilder',
       (tester) async {
     EmbeddedSettingsBridge.library = lib;
     final before = LabsSettingsPage.hooksVersion.value;
@@ -112,7 +106,8 @@ void main() {
     expect(chaptersSliderOff.onChanged, isNull);
     expect(imagesSliderOff.onChanged, isNull);
 
-    await tester.tap(find.byKey(const ValueKey('labs-download-enabled-switch')));
+    await tester
+        .tap(find.byKey(const ValueKey('labs-download-enabled-switch')));
     await tester.pumpAndSettle();
 
     expect(lib.labsDownloadEnabled, isTrue);
@@ -133,7 +128,8 @@ void main() {
     expect(chaptersSliderOn.onChanged, isNotNull);
     expect(imagesSliderOn.onChanged, isNotNull);
 
-    await tester.tap(find.byKey(const ValueKey('labs-download-enabled-switch')));
+    await tester
+        .tap(find.byKey(const ValueKey('labs-download-enabled-switch')));
     await tester.pumpAndSettle();
 
     expect(lib.labsDownloadEnabled, isFalse);
@@ -175,7 +171,8 @@ void main() {
     expect(find.textContaining('当前生效：9 章节 / 64 全局图片并发'), findsOneWidget);
   });
 
-  testWidgets('conservative mode banner appears when conservativeRequests is true',
+  testWidgets(
+      'conservative mode banner appears when conservativeRequests is true',
       (tester) async {
     lib.setLabsDownloadEnabled(true);
     lib.setLabsDownloadChapters(8);
@@ -185,7 +182,8 @@ void main() {
     await tester.pumpWidget(_wrapPanel(lib));
     await tester.pump();
 
-    expect(find.byKey(const ValueKey('labs-conservative-warning')), findsNothing);
+    expect(
+        find.byKey(const ValueKey('labs-conservative-warning')), findsNothing);
 
     lib.setConservativeRequests(true);
     await tester.pumpAndSettle();
@@ -198,142 +196,36 @@ void main() {
     expect(find.textContaining('当前生效：1 章节 / 1 全局图片并发'), findsOneWidget);
   });
 
-  testWidgets(
-      'switching to IDM mode validates picked executable path cleanly',
+  testWidgets('MDM requires local confirmation and can switch back',
       (tester) async {
-    final validExe = File(p.join(root.path, 'IDMan.exe'));
-    validExe.writeAsStringSync('stub-exe');
-    final missingPath = p.join(root.path, 'MissingIDMan.exe');
-    var nextPickedPath = missingPath;
-
-    await tester.pumpWidget(
-      _wrapPanel(
-        lib,
-        pickIdmExecutable: () async => nextPickedPath,
-      ),
-    );
-    await tester.pump();
-
+    await tester.pumpWidget(_wrapPanel(lib));
+    await tester.ensureVisible(find.text('MDM'));
+    await tester.tap(find.text('MDM'));
+    await tester.pumpAndSettle();
     expect(lib.downloadMode, 'builtin');
-    expect(find.byKey(const ValueKey('labs-idm-pick-button')), findsNothing);
-
-    await tester.tap(find.text('外部下载器（IDM）'));
-    await tester.pumpAndSettle();
-
-    expect(lib.downloadMode, 'external_idm');
-    expect(find.text('未选择 IDMan.exe'), findsOneWidget);
-    expect(find.text('未找到 IDMan.exe'), findsOneWidget);
-    expect(
-      find.textContaining('不传递 Cookie、认证头或浏览器配置'),
-      findsOneWidget,
-    );
-    expect(
-      find.textContaining('依赖登录、解密或动态请求头的图源会自动回退至内置下载'),
-      findsOneWidget,
-    );
-    expect(
-      find.textContaining('交给 IDM 后仅显示「已提交」'),
-      findsOneWidget,
-    );
-    expect(
-      find.textContaining('普通浏览器打开链接与 IDM 批量入队为不同功能'),
-      findsOneWidget,
-    );
-
-    // Pick a missing path -> error badge.
-    final pickBtn = find.byKey(const ValueKey('labs-idm-pick-button'));
-    await tester.ensureVisible(pickBtn);
-    await tester.tap(pickBtn);
-    await tester.pumpAndSettle();
-
-    expect(lib.option('dl.idmPath'), missingPath);
-    expect(find.text(missingPath), findsOneWidget);
-    expect(find.textContaining('找不到指定的下载器可执行文件'), findsOneWidget);
-    expect(find.text('已就绪'), findsNothing);
-
-    // Pick an existing executable -> green ready badge.
-    nextPickedPath = validExe.path;
-    await tester.ensureVisible(pickBtn);
-    await tester.tap(pickBtn);
-    await tester.pumpAndSettle();
-
-    expect(lib.option('dl.idmPath'), validExe.path);
-    expect(find.text(validExe.path), findsOneWidget);
-    expect(find.text('已就绪'), findsOneWidget);
-  });
-
-  testWidgets(
-      'showIdmSubmitPreviewDialog displays preview details and returns bool decision',
-      (tester) async {
-    const preview = ExternalDownloadPreview(
-      targetDomains: <String>['img1.example.com', 'cdn2.example.org'],
-      fileCount: 12,
-      saveDirectory: r'D:\Comics\Sample\Ch01',
-      hasSignedUrls: true,
-      eligibleItems: <ExternalDownloadItem>[],
-      fallbackBuiltinItems: <ExternalDownloadItem>[
-        ExternalDownloadItem(
-          pageIndex: 0,
-          url: 'https://auth.example.com/1.jpg',
-          suggestedFileName: '1.jpg',
-          requiresAuthOrCustomHeaders: true,
-        ),
-        ExternalDownloadItem(
-          pageIndex: 1,
-          url: 'https://enc.example.com/2.jpg',
-          suggestedFileName: '2.jpg',
-          requiresDecryption: true,
-        ),
-      ],
-      signedUrlReasons: <String>['img1.example.com 包含疑似签名或时效参数：token, expires'],
-    );
-
-    bool? decision;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: Center(
-              child: FilledButton(
-                onPressed: () async {
-                  decision = await showIdmSubmitPreviewDialog(context, preview);
-                },
-                child: const Text('打开预览'),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    // Test cancel -> false
-    await tester.tap(find.text('打开预览'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('img1.example.com'), findsOneWidget);
-    expect(find.text('cdn2.example.org'), findsOneWidget);
-    expect(find.text('12 个文件'), findsOneWidget);
-    expect(find.text(r'D:\Comics\Sample\Ch01'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('idm-preview-signed-url-warning')),
-      findsOneWidget,
-    );
-    expect(find.textContaining('token, expires'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('idm-preview-fallback-notice')),
-      findsOneWidget,
-    );
-    expect(find.textContaining('2 项'), findsOneWidget);
-
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    expect(decision, isFalse);
+    expect(lib.downloadMode, 'builtin');
+    await tester.tap(find.text('MDM'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('启用 MDM'));
+    await tester.pumpAndSettle();
+    expect(lib.downloadMode, 'external_mdm');
+    await tester.tap(find.text('内置下载器'));
+    await tester.pumpAndSettle();
+    expect(lib.downloadMode, 'builtin');
+  });
 
-    // Test confirm -> true
-    await tester.tap(find.text('打开预览'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, '确认提交到 IDM'));
-    await tester.pumpAndSettle();
-    expect(decision, isTrue);
+  test('MDM leaves credentials and non-direct links to the plugin', () {
+    expect(MdmAdapter.accepts('https://example.org/1.jpg'), isTrue);
+    for (final url in [
+      'https://a:b@example.org/a',
+      'https://example.org/a?token=1',
+      'file:///a',
+      '--help',
+      'https://example.org/a#secret'
+    ]) {
+      expect(MdmAdapter.accepts(url), isFalse);
+    }
   });
 }

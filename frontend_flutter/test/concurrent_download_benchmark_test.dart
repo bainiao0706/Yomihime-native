@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -31,6 +32,7 @@ class _LoopbackImageServer {
   int inFlight = 0;
   int peakInFlight = 0;
   int totalRequests = 0;
+  List<int>? fixedBody;
   Duration delay = const Duration(milliseconds: 25);
 
   int get port => _server.port;
@@ -68,7 +70,9 @@ class _LoopbackImageServer {
       }
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.contentType = ContentType('image', 'png');
-      req.response.add(_validPngBytes);
+      final body = fixedBody;
+      if (body != null) req.response.contentLength = body.length;
+      req.response.add(body ?? _validPngBytes);
       await req.response.close();
     } catch (_) {
       try {
@@ -420,9 +424,9 @@ void main() {
 
       await LabsConfig.instance.unlock();
       lib.setLabsDownloadEnabled(true);
-      lib.setDownloadMode('external_idm');
+      lib.setDownloadMode('external_mdm');
       expect(lib.labsDownloadEnabled, isTrue);
-      expect(lib.downloadMode, 'external_idm');
+      expect(lib.downloadMode, 'external_mdm');
 
       lib.enqueueBookDownloads(bookId);
       await _waitUntil(() => lib.downloadQueue.isEmpty);
@@ -444,6 +448,49 @@ void main() {
   });
 
   group('Concurrent download engine & loopback HTTP benchmark', () {
+    test('MDM CLI downloads and validates an offline chapter without internal image calls', () async {
+      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 10));
+      server.fixedBody = _validPngBytes;
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 2,
+        onImageRequest: (_, __) async => throw StateError('Unexpected internal fallback'));
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+      LabsConfig.instance.resetForTesting(unlocked: true);
+      lib.setDownloadMode('external_mdm');
+      _registerSource(lib, '10', 'MDM');
+      final bookId = _insertBook(lib);
+      final id = _insertChapters(lib, bookId, 1).single;
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(server.totalRequests, 2);
+      expect(lib.offlineDirectory(id), isNotNull);
+    }, skip: !MdmAdapter.available);
+
+    test('MDM invalid image falls back to the plugin before committing', () async {
+      final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 10));
+      server.fixedBody = utf8.encode('<html>login</html>');
+      var fallbackCalls = 0;
+      addTearDown(server.close);
+      final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 2,
+        onImageRequest: (_, __) async {
+          fallbackCalls++;
+          return base64Encode(_validPngBytes);
+        });
+      final lib = Library(root, host: host);
+      addTearDown(lib.dispose);
+      LabsConfig.instance.resetForTesting(unlocked: true);
+      lib.setDownloadMode('external_mdm');
+      _registerSource(lib, '10', 'MDM');
+      final bookId = _insertBook(lib);
+      final id = _insertChapters(lib, bookId, 1).single;
+      lib.enqueueBookDownloads(bookId);
+      await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(server.totalRequests, 2);
+      expect(fallbackCalls, 2);
+      expect(lib.offlineDirectory(id), isNotNull);
+    }, skip: !MdmAdapter.available);
+
     test('1/1 mode caps server peak at 1 and active chapters peak at 1',
         () async {
       final server = await _LoopbackImageServer.start(

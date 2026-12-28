@@ -25,6 +25,7 @@ import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/foundation/log.dart' show LogLevel, LogManager;
 import 'package:pica_comic/network/http_client.dart';
 import 'extension_host.dart';
+import 'mdm_adapter.dart';
 part 'catalog.dart';
 part 'sync.dart';
 
@@ -380,6 +381,7 @@ class Library extends ChangeNotifier {
   bool _downloadsPaused = false;
   int _activeDownloadWorkers = 0;
   final _cancelledDownloads = <int>{};
+  final _mdmSlots = _DynamicSemaphore(4);
   late final _DynamicSemaphore _globalImageSemaphore;
   final _DynamicSemaphore _imageDecodeSemaphore = _DynamicSemaphore(4);
   VoidCallback? _unregisterLabsResetHook;
@@ -1112,10 +1114,10 @@ class Library extends ChangeNotifier {
   }
 
   String get downloadMode =>
-      option('dl.mode', 'builtin') == 'external_idm' ? 'external_idm' : 'builtin';
+      option('dl.mode', 'builtin') == 'external_mdm' ? 'external_mdm' : 'builtin';
 
   void setDownloadMode(String mode) {
-    final normalized = mode == 'external_idm' ? 'external_idm' : 'builtin';
+    final normalized = mode == 'external_mdm' ? 'external_mdm' : 'builtin';
     setOption('dl.mode', normalized);
     _changed();
   }
@@ -4313,7 +4315,12 @@ class Library extends ChangeNotifier {
       _syncGlobalImageSemaphoreLimit();
       final cbzExts = asCbz ? List<String?>.filled(list.length, null) : null;
 
-      final handledByStreaming = await _tryStreamingDownload(
+      final useMdm = LabsConfig.instance.unlocked &&
+          downloadMode == 'external_mdm' &&
+          !conservativeRequests &&
+          MdmAdapter.available &&
+          list.any((page) => MdmAdapter.accepts((page['image'] ?? page['imageUrl'] ?? '').toString()));
+      final handledByStreaming = !useMdm && await _tryStreamingDownload(
         chapterId: id,
         book: book,
         ch: ch,
@@ -4343,6 +4350,7 @@ class Library extends ChangeNotifier {
             final page = list[i];
             try {
               late Uint8List data;
+              var validated = false;
               var retries = 0;
               while (true) {
                 await _globalImageSemaphore.acquire();
@@ -4353,7 +4361,34 @@ class Library extends ChangeNotifier {
                     firstError ??= const _DownloadCancelled();
                     return;
                   }
-                  data = await image(book, ch, page, i, useCache: false);
+                  Uint8List? external;
+                  if (useMdm && retries == 0) {
+                    await _mdmSlots.acquire();
+                    try {
+                      external = await MdmAdapter.fetch(
+                        (page['image'] ?? page['imageUrl'] ?? '').toString(),
+                        stage!,
+                        () => _disposed || _cancelledDownloads.contains(id) ||
+                            firstError != null || !LabsConfig.instance.unlocked ||
+                            downloadMode != 'external_mdm' || conservativeRequests,
+                      );
+                      if (external != null) {
+                        try {
+                          await _validateImageBytes(external, book, ch, page, i);
+                        } on FormatException {
+                          external = null;
+                        }
+                      }
+                    } finally {
+                      _mdmSlots.release();
+                    }
+                    if (firstError != null) return;
+                    if (_disposed || _cancelledDownloads.contains(id)) {
+                      throw const _DownloadCancelled();
+                    }
+                  }
+                  data = external ?? await image(book, ch, page, i, useCache: false);
+                  validated = external != null;
                   break;
                 } catch (e) {
                   retryDelay = _extractRateLimitRetryDelay(e);
@@ -4376,12 +4411,12 @@ class Library extends ChangeNotifier {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
-              await _validateImageBytes(data, book, ch, page, i);
               if (firstError != null) return;
               if (_disposed || _cancelledDownloads.contains(id)) {
                 firstError ??= const _DownloadCancelled();
                 return;
               }
+              if (!validated) await _validateImageBytes(data, book, ch, page, i);
               if (cbzExts != null) {
                 final ext = _sniffImageExtension(data);
                 if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
