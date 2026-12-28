@@ -26,6 +26,28 @@ HttpClient _createRealHttpClient() {
   }
 }
 
+// Exercise the real loopback CBZ relay without launching the user's MDM.
+class _TestMdm extends MdmAdapter {
+  const _TestMdm();
+  @override
+  bool get installed => true;
+
+  @override
+  Future<int> submit(Uri address, File target) async {
+    final client = _createRealHttpClient();
+    try {
+      final request = await client.getUrl(address);
+      final response = await request.close();
+      final part = File('${target.path}.part');
+      await response.pipe(part.openWrite());
+      await part.rename(target.path);
+      return 0;
+    } finally {
+      client.close(force: true);
+    }
+  }
+}
+
 class _LoopbackImageServer {
   _LoopbackImageServer._(this._server);
 
@@ -417,7 +439,7 @@ void main() {
         serverPort: server.port,
         pagesPerChapter: 2,
       );
-      final lib = Library(root, host: host);
+      final lib = Library(root, host: host, mdm: const _TestMdm());
       addTearDown(lib.dispose);
 
       _registerSource(lib, '10', '测试图源');
@@ -436,7 +458,7 @@ void main() {
       final offlineDir = lib.offlineDirectory(chIds.first);
       expect(offlineDir, isNotNull);
       expect(offlineDir!.existsSync(), isTrue);
-      final saved = File(p.join(offlineDir.path, MdmAdapter.available ? 'chapter.cbz' : '0.img'));
+      final saved = File(p.join(offlineDir.path, 'chapter.cbz'));
       expect(saved.existsSync(), isTrue);
       final original = await saved.readAsBytes();
 
@@ -455,7 +477,7 @@ void main() {
       final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 120));
       addTearDown(server.close);
       final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 4);
-      final lib = Library(root, host: host);
+      final lib = Library(root, host: host, mdm: const _TestMdm());
       addTearDown(lib.dispose);
       LabsConfig.instance.resetForTesting(unlocked: true);
       lib.setDownloadMode('external_mdm');
@@ -478,18 +500,26 @@ void main() {
         expect(routes[id]!.where((r) => r.startsWith('MDM ·')), hasLength(1));
         final dir = lib.offlineDirectory(id)!;
         final file = File(p.join(dir.path, 'chapter.cbz'));
+        expect(lib.downloadedBookDirectory(bookId), isNotNull);
+        final book = lib.rows('SELECT * FROM books WHERE id=?', [bookId]).single;
+        final chapter = lib.rows('SELECT * FROM chapters WHERE id=?', [id]).single;
+        final pages = await lib.pages(book, chapter);
+        expect(pages, hasLength(4));
+        for (var index = 0; index < pages.length; index++) {
+          expect(await lib.image(book, chapter, pages[index], index), _validPngBytes);
+        }
         final zip = ZipDecoder().decodeBytes(await file.readAsBytes(), verify: true);
         expect(zip.files.map((e) => e.name).where((n) => n.endsWith('.png')),
             ['0001.png', '0002.png', '0003.png', '0004.png']);
         expect(dir.listSync().where((f) => f.path.endsWith('.img')), isEmpty);
       }
-    }, skip: !MdmAdapter.available, timeout: const Timeout(Duration(seconds: 90)));
+    }, timeout: const Timeout(Duration(seconds: 90)));
 
     test('switching off MDM mid-chapter keeps the complete local CBZ', () async {
       final server = await _LoopbackImageServer.start(delay: const Duration(milliseconds: 200));
       addTearDown(server.close);
       final host = _LoopbackHttpHost(root, serverPort: server.port, pagesPerChapter: 3);
-      final lib = Library(root, host: host);
+      final lib = Library(root, host: host, mdm: const _TestMdm());
       addTearDown(lib.dispose);
       LabsConfig.instance.resetForTesting(unlocked: true);
       lib.setDownloadMode('external_mdm');
@@ -497,18 +527,23 @@ void main() {
       final bookId = _insertBook(lib);
       final id = _insertChapters(lib, bookId, 1).single;
       lib.enqueueBookDownloads(bookId);
+      var verified = false;
+      lib.addListener(() {
+        verified |= lib.downloadQueue.any((task) => task.route == 'MDM 整话校验完成');
+      });
       await _waitUntil(() => server.totalRequests > 0);
       lib.setDownloadMode('builtin');
       await _waitUntil(() => lib.downloadQueue.isEmpty);
+      expect(verified, isTrue);
       final dir = lib.offlineDirectory(id)!;
       final file = File(p.join(dir.path, 'chapter.cbz'));
       final zip = ZipDecoder().decodeBytes(await file.readAsBytes(), verify: true);
       expect(zip.files.where((e) => e.name.endsWith('.png')), hasLength(3));
       expect(dir.listSync().where((f) => f.path.endsWith('.tmp')), isEmpty);
-    }, skip: !MdmAdapter.available);
+    });
 
     test('MDM rejects output outside the temporary chapter folder', () async {
-      expect(await MdmAdapter.receiveChapter(archive: File(p.join(root.path,'test.cbz')),
+      expect(await const _TestMdm().receiveChapter(archive: File(p.join(root.path,'test.cbz')),
         fileName: '../outside.cbz', finished: () => true, cancelled: () => false,
         onSubmitted: () => fail('should not submit')), isFalse);
     });

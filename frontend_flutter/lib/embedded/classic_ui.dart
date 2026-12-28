@@ -1,3 +1,5 @@
+import 'dart:io' as io;
+import 'package:path/path.dart' as path;
 import 'package:pica_comic/suwayomi/suwayomi_models.dart' show SuwayomiChapter;
 import 'package:pica_comic/suwayomi/suwayomi_calendar_page.dart'
     show estimateUploadDates, MangaUpdateEstimate;
@@ -18,6 +20,29 @@ import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 
 export 'package:pica_comic/suwayomi/suwayomi_context_menu.dart'
     show SuwayomiMenuItem, copyMangaTitle;
+
+/// Pass a native directory path to Explorer. File URIs can be dispatched
+/// to the wrong handler and may contain percent-encoded folder names.
+Future<String?> openClassicDirectory(io.Directory? dir) async {
+  if (dir == null) return '找不到下载目录，文件可能已被移动或删除';
+  try {
+    if (!await dir.exists()) return '下载目录不存在：${dir.path}';
+    if (io.Platform.isWindows) {
+      final windows = io.Platform.environment['SystemRoot'] ?? r'C:\Windows';
+      await io.Process.start(
+        path.join(windows, 'explorer.exe'),
+        [path.normalize(dir.absolute.path)],
+        mode: io.ProcessStartMode.detached,
+        runInShell: false,
+      );
+      return null;
+    }
+    if (await launchUrl(dir.uri)) return null;
+  } on Exception {
+    // Report the actual local directory so it can still be found manually.
+  }
+  return '无法打开文件目录：${dir.path}';
+}
 
 Uri? classicBookUri(String raw, {String? base}) {
   if (raw.trim().isEmpty) return null;

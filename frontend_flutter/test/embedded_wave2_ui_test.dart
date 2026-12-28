@@ -251,6 +251,23 @@ void main() {
     await tester.pump();
   }
 
+  test('open folder skips a missing first download and resolves a nested CBZ', () {
+    seedSampleLibrary();
+    final bookId = lib.books.single['id'] as int;
+    final missing = lib.downloadedBookDirectory(bookId)!;
+    missing.deleteSync(recursive: true);
+    expect(lib.downloadedBookDirectory(bookId), isNull);
+    final parent = Directory(p.join(root.path, 'offline', '漫画 #1', '第 02 话'))
+      ..createSync(recursive: true);
+    lib.setCustomDownloadDir(parent.path);
+    final dir = Directory(p.join(parent.path, 'chapter-2-abc'))..createSync();
+    File(p.join(dir.path, 'chapter.cbz')).writeAsBytesSync([1]);
+    final id = insertChapter(bookId: bookId, url: 'ch-cbz', name: '第二话',
+        ordinal: 5, offline: dir.path);
+    expect(lib.downloadedBookDirectory(bookId)?.path, dir.path);
+    expect(lib.offlineDirectory(id)?.path, dir.path);
+  });
+
   testWidgets('history context menu changes the selected chapter only',
       (tester) async {
     await setViewport(tester, const Size(1280, 800));

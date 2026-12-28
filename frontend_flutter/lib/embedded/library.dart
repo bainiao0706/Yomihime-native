@@ -276,9 +276,11 @@ class DownloadTask {
 
 class Library extends ChangeNotifier {
   final bool Function(bool manual)? shouldSyncProgress;
+  final MdmAdapter mdm;
   Library(this.home,
       {String? bundle,
       ExtensionHost? host,
+      this.mdm = const MdmAdapter(),
       this.downloadTemplate,
       this.shouldSyncProgress,
       this.onDownloaded}) {
@@ -1525,6 +1527,22 @@ class Library extends ChangeNotifier {
         [chapterId]).firstOrNull;
     final dir = _resolveOfflineDir(entry?['offline'] as String?);
     return dir == null ? null : Directory(dir);
+  }
+
+  Directory? downloadedBookDirectory(int bookId) {
+    final entries = rows(
+        'SELECT offline FROM chapters WHERE book=? AND offline IS NOT NULL '
+        'AND book IN ($visibleBookIdsSql) ORDER BY active DESC, ordinal, id',
+        [bookId]);
+    for (final entry in entries) {
+      final dir = _resolveOfflineDir(entry['offline'] as String?);
+      if (dir != null &&
+          (File(p.join(dir, 'chapter.cbz')).existsSync() ||
+              File(p.join(dir, 'index.json')).existsSync())) {
+        return Directory(dir);
+      }
+    }
+    return null;
   }
 
   int? _readValidOfflineCount(String dir) {
@@ -4312,7 +4330,7 @@ class Library extends ChangeNotifier {
     Directory? stage;
     ZipFileEncoder? writer;
     final requestedMdm = LabsConfig.instance.unlocked && downloadMode == 'external_mdm';
-    final useMdm = requestedMdm && MdmAdapter.available;
+    final useMdm = requestedMdm && mdm.installed;
     final asCbz = downloadAsCbz || useMdm;
     Future<bool>? transfer;
     var archiveClosed = false;
@@ -4363,12 +4381,13 @@ class Library extends ChangeNotifier {
         if (_disposed || _cancelledDownloads.contains(id)) throw const _DownloadCancelled();
         writer = ZipFileEncoder()..create(archiveFile.path);
         final title = _sanitizeExportName("${book['title']} - ${ch['name']}", maxLength: 72);
-        transfer = MdmAdapter.receiveChapter(
+        transfer = mdm.receiveChapter(
           archive: archiveFile,
           fileName: '$title-$id.cbz',
           finished: () => archiveClosed,
-          cancelled: () => stopTransfer || _disposed || _cancelledDownloads.contains(id) ||
-              !LabsConfig.instance.unlocked || downloadMode != 'external_mdm',
+          // Changing preferences affects the next chapter. Keep this relay alive
+          // until the accepted transfer finishes or this chapter is cancelled.
+          cancelled: () => stopTransfer || _disposed || _cancelledDownloads.contains(id),
           onSubmitted: () => reportRoute('MDM · 整话 CBZ（${list.length} 页）'),
         );
       } else {

@@ -2114,7 +2114,7 @@ extension _Controls on _Shelf {
                               ? p.join(lib.home.path, 'offline')
                               : lib.customDownloadDir);
                           if (!await dir.exists()) return '下载目录尚未创建';
-                          return await launchUrl(dir.uri) ? null : '无法打开目录';
+                          return await openClassicDirectory(dir);
                         })),
                 ListTile(
                   leading: const Icon(Icons.folder_outlined),

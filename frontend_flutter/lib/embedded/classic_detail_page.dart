@@ -460,6 +460,13 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     if (mounted) _notifyChanged();
   }
 
+  Future<void> _openOfflineFolder([int? chapterId]) async {
+    final error = await openClassicDirectory(chapterId == null
+        ? lib.downloadedBookDirectory(widget.bookId)
+        : lib.offlineDirectory(chapterId));
+    if (mounted && error != null) _notify(error);
+  }
+
   Future<void> _showChapterMenu(
     JsonMap book,
     JsonMap ch,
@@ -519,6 +526,12 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
           icon: Icons.done_all_rounded,
           enabled: idx >= 0,
         ),
+        if (!isLocal && downloaded)
+          const SuwayomiMenuItem(
+            value: 'folder',
+            label: '打开文件目录',
+            icon: Icons.folder_open_outlined,
+          ),
         if (downloaded)
           const SuwayomiMenuItem(
             value: 'export_cbz',
@@ -568,6 +581,8 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
           _markChapters(
               asc.sublist(0, idx + 1).map((e) => e['id'] as int), true);
         }
+      case 'folder':
+        await _openOfflineFolder(cid);
       case 'export_cbz':
         await _exportCbz(book, ch);
       case 'export_pdf':
@@ -1085,6 +1100,8 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                   tooltip: '更多操作',
                   onSelected: (value) async {
                     switch (value) {
+                      case 'folder':
+                        await _openOfflineFolder();
                       case 'refresh_cover':
                         await _refreshCoverOnly(book);
                       case 'refresh_book':
@@ -1096,6 +1113,18 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                     }
                   },
                   itemBuilder: (_) => [
+                    if (!isLocal && allChapters.any((c) => c['offline'] != null))
+                      const PopupMenuItem(
+                        value: 'folder',
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.folder_open_outlined, size: 18),
+                            SizedBox(width: 10),
+                            Text('打开文件目录'),
+                          ],
+                        ),
+                      ),
                     if (!isLocal)
                       const PopupMenuItem(
                           value: 'browser',
@@ -1569,6 +1598,8 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                           true,
                         );
                       }
+                    case 'folder':
+                      await _openOfflineFolder(cid);
                     case 'export_cbz':
                       await _exportCbz(book, ch);
                     case 'export_pdf':
@@ -1597,6 +1628,11 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                     child: Text('标记此话及之后已读'),
                   ),
                   const PopupMenuDivider(),
+                  if (!isLocal && downloaded)
+                    const PopupMenuItem(
+                      value: 'folder',
+                      child: Text('打开文件目录'),
+                    ),
                   if (downloaded)
                     const PopupMenuItem(
                       value: 'export_cbz',

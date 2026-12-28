@@ -40,7 +40,7 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
         builder: (dialog) => AlertDialog(
           title: const Text('使用 Mister Download Manager？'),
           content: Text('每话创建一个 CBZ 下载任务。Yomihime 通过图源获取图片，MDM 从本机接收整话文件。'
-              '\n\n最多同时处理 4 话，完成后不保留 MDM 历史。请在 Yomihime 中查看离线章节。'
+              '\n\n最多同时处理 4 话。MDM 可能保留任务记录，链接仅在本次传输中有效。请在 Yomihime 中查看离线章节。'
               '\n\n${MdmAdapter.executable}'),
           actions: [
             TextButton(
@@ -289,7 +289,7 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
                 ? '已检测到 Mister Download Manager。每话一个 CBZ 任务，最多同时处理 4 话。完成后在本应用查看离线章节。'
                 : '未检测到 Mister Download Manager 命令行工具，将使用内置下载器。'),
             if (mode == _kDownloadModeExternalMdm)
-              Text('${MdmAdapter.executable}\n由图源取图，MDM 在本机接收整话。传输失败时保留本地 CBZ。'),
+              Text('${MdmAdapter.executable}\n切换下载器仅影响后续章节。MDM 临时链接失效后，请从 Yomihime 重试。'),
           ],
         );
       },

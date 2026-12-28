@@ -6,7 +6,6 @@ import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/suwayomi/suwayomi_stats_page.dart'
     show readingActivityCard;
 import 'package:file_picker/file_picker.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/embedded/classic_ui.dart';
 import 'package:pica_comic/embedded/extension_host.dart';
@@ -522,10 +521,9 @@ class _EmbeddedDownloadedMangasPageState
         case 'copy':
           await copyMangaTitle(context, book['title']);
         case 'folder':
-          final dir = lib.offlineDirectory(ids.first);
-          if (dir == null || !await launchUrl(dir.uri)) {
-            _notice('找不到下载目录');
-          }
+          final error = await openClassicDirectory(
+              lib.downloadedBookDirectory(book['id'] as int));
+          if (mounted && error != null) _notice(error);
         case 'export':
           final path = await FilePicker.platform
               .getDirectoryPath(dialogTitle: '选择导出目标目录');

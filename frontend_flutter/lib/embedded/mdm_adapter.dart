@@ -8,6 +8,9 @@ import 'package:path/path.dart' as p;
 /// Submit an immediate task to the desktop app. The CLI only acknowledges submission. Never use a path
 /// supplied by a source, a plugin, or an imported settings database.
 class MdmAdapter {
+  const MdmAdapter();
+
+  bool get installed => available;
   static String get executable => p.join(
       Platform.environment['ProgramW6432'] ??
           Platform.environment['ProgramFiles'] ??
@@ -20,14 +23,14 @@ class MdmAdapter {
 
   // One desktop job per chapter. MDM may probe, disconnect and GET again.
   // Every request reads the same append-only archive, never the source URLs.
-  static Future<bool> receiveChapter({
+  Future<bool> receiveChapter({
     required File archive,
     required String fileName,
     required bool Function() finished,
     required bool Function() cancelled,
     required void Function() onSubmitted,
   }) async {
-    if (!available ||
+    if (!installed ||
         cancelled() ||
         fileName != p.basename(fileName) ||
         !fileName.endsWith('.cbz')) {
@@ -83,28 +86,8 @@ class MdmAdapter {
         }
       }, onError: (Object _) {});
       if (cancelled()) return false;
-      final process = await Process.start(
-          executable,
-          [
-            'add',
-            '--silent',
-            '--private',
-            '--json',
-            '-o',
-            temp.path,
-            '-f',
-            fileName,
-            'http://127.0.0.1:${listener.port}$path',
-          ],
-          runInShell: false);
-      final streams = Future.wait(
-          [process.stdout.drain<void>(), process.stderr.drain<void>()]);
-      final code = await process.exitCode.timeout(const Duration(seconds: 8),
-          onTimeout: () {
-        process.kill();
-        return -1;
-      });
-      await streams.timeout(const Duration(seconds: 2));
+      final address = Uri.parse('http://127.0.0.1:${listener.port}$path');
+      final code = await submit(address, target);
       if (code != 0 || cancelled()) return false;
       onSubmitted();
       final deadline = Stopwatch();
@@ -118,7 +101,8 @@ class MdmAdapter {
                 cancelled()) {
               return false;
             }
-            final destination = File(p.join(archive.parent.path, 'chapter.cbz'));
+            final destination =
+                File(p.join(archive.parent.path, 'chapter.cbz'));
             if (await destination.exists()) return false;
             try {
               await target.rename(destination.path);
@@ -144,5 +128,31 @@ class MdmAdapter {
       }
     }
     return false;
+  }
+
+  Future<int> submit(Uri address, File target) async {
+    final process = await Process.start(
+        executable,
+        [
+          'add',
+          '--silent',
+          '--private',
+          '--json',
+          '-o',
+          target.parent.path,
+          '-f',
+          p.basename(target.path),
+          address.toString(),
+        ],
+        runInShell: false);
+    final streams = Future.wait(
+        [process.stdout.drain<void>(), process.stderr.drain<void>()]);
+    final code = await process.exitCode.timeout(const Duration(seconds: 8),
+        onTimeout: () {
+      process.kill();
+      return -1;
+    });
+    await streams.timeout(const Duration(seconds: 2));
+    return code;
   }
 }
