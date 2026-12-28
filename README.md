@@ -9,11 +9,12 @@
 解压即用，无需安装系统 Java，也无需手动配置后端服务：
 多图源聚合搜索、书架与更新管理、桌面阅读、离线下载、同步与隐私保护，一应俱全。
 
+[![Release](https://img.shields.io/badge/release-v1.0.4-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v1.0.4)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#系统要求)
 [![Flutter](https://img.shields.io/badge/Flutter-Windows-02569B?logo=flutter)](#技术架构)
 [![Backend](https://img.shields.io/badge/backend-Embedded%20SQLite%20%2B%20Java%2021%20worker-orange)](#技术架构)
 
-[下载](#下载与安装) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
+[下载](#下载与安装) · [v1.0.4 更新](#v104-更新亮点) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
 
 </div>
 
@@ -35,19 +36,29 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 
 ## 截图
 
-<!-- 配图待补充：截图公开前须打码敏感信息与不适宜字眼，未打码原图不要上传。 -->
+> 注：以下界面预览图在沙盒环境中使用原创模拟封面、示例章节与测试数据渲染，不含任何第三方版权图片或真实账号信息。
 
 | 书架 | 漫画详情 |
 | --- | --- |
-| _截图待补充_ | _截图待补充_ |
+| ![书架](docs/images/library.png) | ![漫画详情](docs/images/detail.png) |
 
-| 双页对开阅读 | 单页阅读 |
+| 双页对开阅读与图像增强 | 单页阅读 |
 | --- | --- |
-| _截图待补充_ | _截图待补充_ |
+| ![双页对开阅读与图像增强](docs/images/reader-double.png) | ![单页阅读](docs/images/reader-single.png) |
 
-| 全局搜索 | 外观设置 |
+| 图源与聚合搜索 | 实验性功能与 `.hime` 拓展 |
 | --- | --- |
-| _截图待补充_ | _截图待补充_ |
+| ![图源与聚合搜索](docs/images/search.png) | ![实验性功能与 .hime 拓展](docs/images/settings.png) |
+
+## v1.0.4 更新亮点
+
+相对 `v1.0.3` 及早期原生版基线，`v1.0.4` 完成了一次跨 UI、下载引擎、拓展生态与底层稳定性的大版本升级：
+
+- **经典五栏桌面布局与多语言引导**：恢复经典书架 / 更新 / 浏览 / 插件 / 更多布局；首次引导页与书架自动适配宽/窄窗体并移除内部引擎术语；自动检测系统语言并内置多语言选择与回退机制；统一设置页稳定 ID 导航与搜索。
+- **真实高并发下载与本地下载器交接**：内置下载调度器支持 `1–12` 章节 / `1–128` 全局图片并发、流式零 Base64 直写与 HTTP `429 Retry-After` 释放许可退避；支持自由选择本地外部下载器并自定义章节交接参数，集成 Mister Download Manager CLI 顺序 CBZ 流式下载与偏好变更保活，离线章节支持直接在资源管理器打开目录。
+- **实验性功能与 `.hime` 应用拓展框架**：在「关于」页连续点击版本号 10 次即可解锁「实验性功能」；新增独立于图源 APK/JAR 的 `.hime` 应用拓展机制，支持主题背景、多语言包扩展、声明式功能页与受限 `hime-script/1` 沙盒，附 3 个可安装示例包（`night_study_bg`、`reading_timer`、`zh_hk_locale`）及 [中文开发教程](docs/HIME_PLUGIN_GUIDE_zh-CN.md)。
+- **图像增强升级**：在阅读器内新增快捷面板并与设置页实时联动；新增降噪、明暗（Gamma）、自定义预设（最多 12 组）、重做、预览图平移与长按对比原图。
+- **图源生态、备份与引擎稳定性优化**：移除插件仓库信任固定与安装信任弹窗以回归经典操作体验；修复仓库目录拉取与本地 APK/JAR 图标及元数据提取；修复图源设置摘要占位符重叠、重复值显示与数值滑块；恢复 Keiyoushi 扩展所需的具名 OkHttp 拦截器；批量书架查询、SQLite 索引与封面 LRU 缓存；完善 WebView2 能力上报与内联章节 HTML 基址加载；保护共享书库目录并修复 `.tachibk` 备份字段往返完整性；对齐 Windows 版本元数据至 `1.0.4+46210`。
 
 ## 核心功能
 
@@ -61,10 +72,11 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 ### 图源与扩展
 
 - **聚合全局搜索**：自定义图源选择与优先级顺序，结果顺序可控。
-- **扩展仓库与插件安全**：支持 HTTPS JSON、gzip JSON 与二进制 ProtoBuf 索引；仓库面板支持语言 / 状态 / NSFW 筛选。自动更新使用 Google `apksig` 执行 APK / JAR 密码学验签与发行者 SHA-256 指纹固定，校验失败时拒绝安装（fail-closed）。
-- **网络与验证**：每 worker 隔离 OkHttp 磁盘缓存、Zstd / Brotli / Gzip 压缩、代理透传、全局自定义 User-Agent、保守请求节流与瞬态 GET 重试；内置 Windows WebView2 验证窗口与 Cookie 管理器。
+- **扩展仓库与插件管理**：支持 HTTPS JSON、gzip JSON 与二进制 ProtoBuf 索引；仓库面板支持语言 / 状态 / NSFW 筛选与本地 APK / JAR 导入（自动提取图标与元数据）。已回归经典 Yomihime 交互体验，移除仓库信任固定与安装信任弹窗。
+- **`.hime` 应用拓展框架**（实验性功能）：与漫画图源 APK/JAR 分开管理，支持自定义主题背景、多语言包扩展、声明式页面与受限 `hime-script/1` 沙盒脚本（逐次 RPC 权限门控），提供安装预览、权限变更重授、回滚、安全模式自动停用与日志查看。开发文档见 [docs/HIME_PLUGIN_GUIDE_zh-CN.md](docs/HIME_PLUGIN_GUIDE_zh-CN.md)，规范见 `docs/hime/`。
+- **网络与验证**：每 worker 隔离 OkHttp 磁盘缓存、Zstd / Brotli / Gzip 压缩、代理透传、全局自定义 User-Agent、保守请求节流与瞬态 GET 重试；恢复 Keiyoushi 扩展所需的具名 OkHttp 拦截器；内置 Windows WebView2 验证窗口与 Cookie 管理器，支持内联章节 HTML 基址加载。
 
-> 插件以当前 Windows 用户权限运行，无操作系统级沙箱隔离，请仅安装来自可信源的插件。
+> 图源插件（APK / JAR）以当前 Windows 用户权限运行，无操作系统级沙箱隔离，请仅安装来自可信源的插件。
 
 ### 原生桌面阅读器
 
@@ -80,7 +92,7 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 
 ### 下载、同步与隐私
 
-- **离线下载与导出**：FIFO 队列（暂停 / 恢复 / 取消 / 重试失败 / 清空 / 上下重排 / 重建全库下载）、受管目录隔离防误删、自定义下载目录、可选 CBZ 存储与内嵌 `ComicInfo.xml`、单章节导出 CBZ / PDF、全库 CSV 导出、已安装插件导出为 `.jar`。
+- **离线下载与导出**：FIFO 队列（暂停 / 恢复 / 取消 / 重试失败 / 清空 / 上下重排 / 重建全库下载）、受管目录隔离防误删、自定义下载目录、可选 CBZ 存储与内嵌 `ComicInfo.xml`、在资源管理器打开离线章节目录、单章节导出 CBZ / PDF、全库 CSV 导出、已安装插件导出为 `.jar`。实验性并发下载支持 `1–12` 章节 / `1–128` 全局图片并发与流式直写，并支持交接本地外部下载器（含 Mister Download Manager CLI 顺序 CBZ 流式下载）。
 - **WebDAV 同步与备份**：强 ETag + `If-Match` 条件写入、原子回滚、时钟偏移检测、指数退避、连接测试与进度回调；定时自动备份默认保留最新 10 份。
 - **旧版迁移**：导入 / 导出 Tachiyomi / Suwayomi `.tachibk` 备份，仅新增不覆盖。
 - **追踪服务**：AniList、Bangumi、MyAnimeList、Kitsu、MangaUpdates、Shikimori、MangaBaka 共 7 大服务，支持搜索绑定、进度上报与远端拉取合并；另支持 KOReader 进度同步。
@@ -109,7 +121,7 @@ Yomihime-native 由 [Yomihime](https://github.com/bainiao0706/Yomihime) 演进�
 | Java 依赖 | 需运行服务器环境 | 随包 `jlink` 裁剪 JRE 21，无需系统安装 Java |
 | 浏览器验证 | 后端内置 / 外置流程 | 原生 Windows WebView2，隔离 profile、按域名校验 Cookie |
 | AVIF 解码 | `flutter_avif` | 优先 Windows WIC 原生解码，失败安全回退 |
-| 安全与验签 | 基础插件管理 | `apksig` 验签 + 指纹固定 fail-closed、受管目录隔离、DPAPI 加密凭据与 PIN |
+| 安全与隔离 | 基础插件管理 | 受管目录隔离防误删、DPAPI 加密凭据与 PIN、`.hime` 拓展独立权限与受限 `hime-script/1` 沙盒 |
 | 远程服务模式 | 支持连接远程 Suwayomi | 聚焦纯本地独立运行；旧版数据可通过 `.tachibk` 单向迁入 |
 
 ## 技术架构
@@ -160,8 +172,10 @@ CI 正式构建见 `.github/workflows/build.yml`：固定使用 Eclipse Temurin 
 ## 已知限制
 
 - 个别站点可能对桌面端 WebView2 执行拦截，相关图源的实站阅读可能受限；本项目不做绕过处理。
-- WebDAV、KOReader 与追踪服务的真实个人账号联调状态以各服务实际可用性为准。
-- 插件无操作系统级沙箱隔离，请仅安装可信来源的插件。
+- Windows WebView2（`flutter_inappwebview_windows`）对 `WebResourceRequested` 硬编码 `isForMainFrame = true`（已标记 `mainFrameReliable: false`），JS Bridge 为异步 `Promise`，无隔离脚本世界。
+- `.hime` 拓展当前为解释器级 `hime-script/1` 受限沙盒（非完整 QuickJS VM 或 OS 进程级沙盒），按设计禁止任意 Dart/DLL/FFI、网络、文件系统、SQLite、令牌与系统进程调用。
+- WebDAV、KOReader、7 大追踪服务与真实 `IDMan.exe` / 外部下载器在真实个人账号与实站环境下的联调状态以实际环境为准。
+- 图源插件（APK / JAR）无操作系统级沙箱隔离，请仅安装可信来源的插件。
 
 ## 适合谁
 
