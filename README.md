@@ -13,7 +13,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#系统要求)
 [![Architecture](https://img.shields.io/badge/architecture-一体化原生桌面应用-orange)](#系统架构)
 
-[下载](#下载与安装) · [v0.0.1 特性](#v001-版本特性) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
+[官网 · yomihime.org](https://yomihime.org/) · [下载](#下载与安装) · [v0.0.1 特性](#v001-版本特性) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
 
 </div>
 
