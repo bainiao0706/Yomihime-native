@@ -103,7 +103,7 @@ jobs:
           ./extensions/bilimanga_yomihime/build.ps1
           $dir = "frontend_flutter/build/windows/x64/runner/Release"
           Copy-Item extensions/bilimanga_yomihime/dist "$dir/examples" -Recurse
-          Copy-Item LICENSE,NOTICE,THIRD_PARTY_LICENSES,EMBEDDED.md,CHANGES.md $dir -Recurse
+          Copy-Item LICENSE,NOTICE,THIRD_PARTY_LICENSES,EMBEDDED.md,CHANGES.md,OFFICIAL.md $dir -Recurse
 
       - name: Test embedded library and extension worker
         working-directory: frontend_flutter
@@ -127,13 +127,18 @@ jobs:
           }
           New-Item -ItemType Directory -Path "..\dist-windows" -Force | Out-Null
           Compress-Archive -Path "$releaseDir\*" -DestinationPath "..\dist-windows\Yomihime-Windows-x64.zip" -Force
-          Get-Item "..\dist-windows\Yomihime-Windows-x64.zip" | Select-Object Name, Length
+          $zip = Get-Item "..\dist-windows\Yomihime-Windows-x64.zip"
+          $digest = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$($zip.FullName).sha256", "$digest  $($zip.Name)`n", [Text.Encoding]::ASCII)
+          $zip | Select-Object Name, Length
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yomihime-windows-x64
-          path: dist-windows/Yomihime-Windows-x64.zip
+          path: |
+            dist-windows/Yomihime-Windows-x64.zip
+            dist-windows/Yomihime-Windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -158,4 +163,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         # With asset arguments, gh uploads to a draft before publishing.
-        run: gh release create "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        shell: bash
+        working-directory: release-assets
+        run: |
+          zip=Yomihime-Windows-x64.zip
+          sha256sum --check --strict "$zip.sha256"
+          digest=$(sha256sum "$zip" | cut -d ' ' -f 1)
+          notes=$(printf '%s\n\nSHA-256  `%s`' \
+            '[官网](https://yomihime.org/) · [原仓库](https://github.com/bainiao0706/Yomihime-native) · [镜像说明与下载校验](https://github.com/bainiao0706/Yomihime-native/blob/main/OFFICIAL.md)' "$digest")
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --notes "$notes"

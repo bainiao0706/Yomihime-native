@@ -17,6 +17,12 @@
 
 </div>
 
+> **官方来源 · 谢绝自动镜像**
+>
+> 请认准 [原仓库 bainiao0706/Yomihime-native](https://github.com/bainiao0706/Yomihime-native) 和 [官方发行页](https://github.com/bainiao0706/Yomihime-native/releases)。欢迎分享原链接，请勿自动搬运或冒充官方。此请求不改变开源许可。
+>
+> [查看镜像说明与 SHA-256 下载校验](https://github.com/bainiao0706/Yomihime-native/blob/main/OFFICIAL.md)
+
 ---
 
 ## 简介
@@ -166,7 +172,7 @@ Pop-Location
 .\tools\bundle-extensions.ps1
 
 $dir = (Resolve-Path frontend_flutter/build/windows/x64/runner/Release).Path
-Copy-Item LICENSE,NOTICE,CHANGES.md,EMBEDDED.md,THIRD_PARTY_LICENSES $dir -Recurse -Force
+Copy-Item LICENSE,NOTICE,CHANGES.md,EMBEDDED.md,OFFICIAL.md,THIRD_PARTY_LICENSES $dir -Recurse -Force
 Remove-Item "$dir\yomihime_wic.lib","$dir\yomihime_wic.exp" -ErrorAction SilentlyContinue
 ```
 
