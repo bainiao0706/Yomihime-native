@@ -10,7 +10,7 @@ Windows 上的桌面漫画阅读器，解压就能用。
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#系统要求)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
-[官网](https://yomihime.org/) · [下载](https://github.com/bainiao0706/Yomihime-native/releases/tag/v0.0.2) · [截图](#截图) · [v0.0.2 变化](#v002-变化) · [功能](#功能) · [从源码构建](#从源码构建)
+[官网](https://yomihime.org/) · [下载](https://github.com/bainiao0706/Yomihime-native/releases/tag/v0.0.2) · [截图](#截图) · [功能](#功能) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -40,7 +40,7 @@ Yomihime-native 是由旧版 [Yomihime](https://github.com/bainiao0706/Yomihime)
 | --- | --- |
 | ![图源与聚合搜索](docs/images/search.png) | ![设置与 .hime 拓展](docs/images/settings.png) |
 
-### 手柄模式与新页面
+### 手柄模式
 
 | 手柄书架 | 详情页与试读 |
 | --- | --- |
@@ -53,18 +53,6 @@ Yomihime-native 是由旧版 [Yomihime](https://github.com/bainiao0706/Yomihime)
 | 外观设置 | 手柄与系统设置 |
 | --- | --- |
 | ![外观设置](docs/images/console-appearance.png) | ![手柄与系统设置](docs/images/console-settings.png) |
-
-## v0.0.2 变化
-
-相比 `v0.0.1`，这一版主要改了下面这些地方：
-
-- **手柄大屏模式**：书架、详情、快捷预览、阅读器、统计、更新日历、文件浏览和设置页都适配了 Xbox 手柄操作。加了快捷轮盘（`LT / RT`）、返回原焦点位置记忆、水平同行优先导航、长列表继续往下滑不弹回顶部；`LB / RB` 在详情页优先翻试读页，在主界面切页签时焦点框会先隐藏，推方向键进内容再显示。
-- **Bangumi / AniList 评分卡片**：详情页可以看评分、排名和标签，也能手动搜条目换绑；展开和收起加了平滑过渡，随时可以打断。
-- **相关推荐重做**：参考 Komikku 改成「社区推荐 / 书架相似 / 跨源搜索」三种模式。社区推荐合并了 Bangumi 关联条目、同标签高分作品和 AniList 投票推荐，默认隐藏书架里已有的，点开未收藏的作品直接跳全局搜源。本地推荐改成了按作者、归一化题材和简介匹配，不再拿无关同图源漫画凑数。
-- **AI 漫画翻译与图像增强**：加了本地视觉 CLI 和 MCP 翻译流程，附带独立的翻译进度窗口；补了 DirectML GPU 加速准备脚本；继续修了一些阅读器加载和图片缓存问题。
-- **日常体验与修复**：弹窗、抽屉、菜单和页面切换动画更跟手，也支持系统减弱动态效果。加了语言国旗角标、仓库名识别、备份完整性校验和日志脱敏。
-
-完整代码差异见 [v0.0.1...v0.0.2](https://github.com/bainiao0706/Yomihime-native/compare/v0.0.1...v0.0.2)。
 
 ## 功能
 
