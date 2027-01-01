@@ -62,7 +62,6 @@ Iterable<String> _candidatePaths() sync* {
     '/system/lib/module',
     '/vendor/lib64',
     '/vendor/lib',
-    '/data/local/tmp',
   ];
 
   for (final dir in searchDirs) {

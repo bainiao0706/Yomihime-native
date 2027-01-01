@@ -22,7 +22,8 @@ bool canHandle(String text){
 
 bool handleAppLinks(Uri uri, {bool showMessageWhenError = true}){
   LogManager.addLog(LogLevel.info, "App Link", "Open Link $uri");
-  var context = App.mainNavigatorKey?.currentContext ?? App.globalContext!;
+  var context = App.mainNavigatorKey?.currentContext ?? App.globalContext;
+  if (context == null) return false;
   switch(uri.host){
     case "e-hentai.org":
     case "exhentai.org":

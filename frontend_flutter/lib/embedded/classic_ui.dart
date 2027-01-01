@@ -15,6 +15,7 @@ import 'package:pica_comic/suwayomi/suwayomi_context_menu.dart';
 
 import 'package:url_launcher/url_launcher.dart';
 import 'extension_host.dart';
+import 'lang_flag.dart';
 import 'library.dart';
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 
@@ -169,6 +170,20 @@ bool _isAmoledSurface(BuildContext context) {
   return theme.brightness == Brightness.dark &&
       (theme.scaffoldBackgroundColor == Colors.black ||
           theme.colorScheme.surface == Colors.black);
+}
+
+/// Centers a page body horizontally and constrains its maximum width.
+Widget classicCenteredBody({
+  required Widget child,
+  double maxWidth = 1040,
+}) {
+  return Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: child,
+    ),
+  );
 }
 
 /// Shared card surface color matching the classic Suwayomi UI palette.
@@ -618,6 +633,8 @@ class ClassicMangaCard extends StatefulWidget {
     this.inLibrary = false,
     this.langBadge,
     this.sourceBadge,
+    this.sourceIconPath,
+    this.sourceIconUrl,
     this.categoryTag,
     this.showTitleOverlay = true,
     this.showSourceBadge = false,
@@ -640,6 +657,8 @@ class ClassicMangaCard extends StatefulWidget {
   final bool inLibrary;
   final String? langBadge;
   final String? sourceBadge;
+  final String? sourceIconPath;
+  final String? sourceIconUrl;
   final String? categoryTag;
   final bool showTitleOverlay;
   final bool showSourceBadge;
@@ -688,6 +707,77 @@ class _ClassicMangaCardState extends State<ClassicMangaCard> {
         ),
       ),
     );
+  }
+
+  Widget _buildSourceBadge(Color darkPill) {
+    final label = widget.sourceBadge!;
+    final path = widget.sourceIconPath?.trim() ?? '';
+    final url = widget.sourceIconUrl?.trim() ?? '';
+    final isHttp = url.startsWith('http://') || url.startsWith('https://');
+
+    if (path.isEmpty && !isHttp) {
+      return Flexible(child: _badgePill(label, darkPill, Colors.white));
+    }
+
+    Widget errorTextFallback() => ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 96),
+          child: _badgePill(label, darkPill, Colors.white),
+        );
+
+    Widget iconFrame(Widget child) => Tooltip(
+          message: label,
+          child: Container(
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: darkPill,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.22),
+                width: 0.6,
+              ),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black38,
+                  blurRadius: 4,
+                  offset: Offset(0, 1),
+                ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: child,
+            ),
+          ),
+        );
+
+    Widget networkIcon() => Image.network(
+          url,
+          width: 18,
+          height: 18,
+          cacheWidth: 48,
+          cacheHeight: 48,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          frameBuilder: (_, child, __, ___) => iconFrame(child),
+          errorBuilder: (_, __, ___) => errorTextFallback(),
+        );
+
+    if (path.isNotEmpty) {
+      return Image.file(
+        io.File(path),
+        width: 18,
+        height: 18,
+        cacheWidth: 48,
+        cacheHeight: 48,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        frameBuilder: (_, child, __, ___) => iconFrame(child),
+        errorBuilder: (_, __, ___) =>
+            isHttp ? networkIcon() : errorTextFallback(),
+      );
+    }
+
+    return networkIcon();
   }
 
   @override
@@ -920,23 +1010,37 @@ class _ClassicMangaCardState extends State<ClassicMangaCard> {
                                   if (widget.isLocal && (hasLang || hasSource))
                                     const SizedBox(width: 3),
                                   if (hasLang)
-                                    Flexible(
-                                      child: _badgePill(
-                                        widget.langBadge!,
-                                        darkPill,
-                                        Colors.white,
+                                    Container(
+                                      padding: const EdgeInsets.all(2.5),
+                                      decoration: BoxDecoration(
+                                        color: darkPill,
+                                        borderRadius: BorderRadius.circular(5),
+                                        border: Border.all(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.22),
+                                          width: 0.6,
+                                        ),
+                                        boxShadow: const [
+                                          BoxShadow(
+                                            color: Colors.black38,
+                                            blurRadius: 4,
+                                            offset: Offset(0, 1),
+                                          ),
+                                        ],
+                                      ),
+                                      child: Tooltip(
+                                        message:
+                                            langDisplayName(widget.langBadge!),
+                                        child: LanguageFlagIcon(
+                                          lang: widget.langBadge!,
+                                          width: 18,
+                                          height: 12,
+                                        ),
                                       ),
                                     ),
                                   if (hasLang && hasSource)
-                                    const SizedBox(width: 3),
-                                  if (hasSource)
-                                    Flexible(
-                                      child: _badgePill(
-                                        widget.sourceBadge!,
-                                        darkPill,
-                                        Colors.white,
-                                      ),
-                                    ),
+                                    const SizedBox(width: 4),
+                                  if (hasSource) _buildSourceBadge(darkPill),
                                 ],
                               ),
                             ),

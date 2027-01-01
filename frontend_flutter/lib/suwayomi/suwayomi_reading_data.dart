@@ -74,7 +74,17 @@ class SuwayomiReadingData extends ReadingData {
   String get historySubTitle => manga.sourceName;
 
   @override
-  FavoriteType get favoriteType => FavoriteType(sourceKey.hashCode);
+  FavoriteType get favoriteType => FavoriteType(_stableSourceHash(sourceKey));
+
+  static int _stableSourceHash(String input) {
+    // FNV-1a 32-bit hash for deterministic cross-run FavoriteType ids.
+    var hash = 0x811c9dc5;
+    for (final unit in input.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0x7fffffff;
+    }
+    return hash;
+  }
 
   @override
   bool get downloaded => false;
@@ -96,8 +106,10 @@ class SuwayomiReadingData extends ReadingData {
     return false;
   }
 
-  final _resolving = <int>{};
+  final _resolvingGenerations = <int, int>{};
+  final _unresolvedConflicts = <int>{};
   int _loadGeneration = 0;
+  bool _disposed = false;
 
   @override
   void invalidateEpisodeLoad() {
@@ -122,8 +134,10 @@ class SuwayomiReadingData extends ReadingData {
     final service = SuwayomiService.instance;
     final generation = ++_loadGeneration;
     final choosePage = chooseRemotePage;
-    bool isCurrent() => generation == _loadGeneration && _isSessionCurrent;
-    _resolving.add(chapter.id);
+    bool isCurrent() =>
+        !_disposed && generation == _loadGeneration && _isSessionCurrent;
+    _unresolvedConflicts.remove(chapter.id);
+    _resolvingGenerations[chapter.id] = generation;
     try {
       final result = await _sessionClient.fetchReaderChapter(chapter.id,
           skipProgressSync: !recordHistory);
@@ -138,9 +152,12 @@ class SuwayomiReadingData extends ReadingData {
         final remote = conflict.remotePage.clamp(0, pages.length - 1);
         final chooseRemote = await choosePage?.call(
             page + 1, remote + 1, conflict.device);
-        if (chooseRemote == null) return const Res.error('尚未选择阅读进度，请重试');
         if (!isCurrent() || !recordHistory) {
           return const Res.error('阅读会话已变化，请重试');
+        }
+        if (chooseRemote == null) {
+          _unresolvedConflicts.add(chapter.id);
+          return const Res.error('尚未选择阅读进度，请重试');
         }
         if (chooseRemote) page = remote;
         await _sessionClient.saveReadingProgress(
@@ -148,7 +165,6 @@ class SuwayomiReadingData extends ReadingData {
         if (!isCurrent()) return const Res.error('阅读会话已变化，请重试');
       }
       _chapters[ep - 1] = result.chapter.copyWith(lastPageRead: page);
-      _resolving.remove(chapter.id);
       if (recordHistory && isCurrent()) {
         TranslationStore().recordChapterPageCount(
             sourceKey, id, chapter.id.toString(), pages.length);
@@ -159,6 +175,10 @@ class SuwayomiReadingData extends ReadingData {
       return Res(pages);
     } catch (e) {
       return Res.error(e.toString());
+    } finally {
+      if (_resolvingGenerations[chapter.id] == generation) {
+        _resolvingGenerations.remove(chapter.id);
+      }
     }
   }
 
@@ -177,12 +197,18 @@ class SuwayomiReadingData extends ReadingData {
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     invalidateEpisodeLoad();
     _progressTimer?.cancel();
     _progressTimer = null;
     if (!recordHistory || !_isSessionCurrent) {
       _clearPendingProgress();
       return;
+    }
+    // Ensure any in-flight chapter completion also triggers history/library refresh.
+    for (final chapterId in _finishing.keys.toList()) {
+      _finishing[chapterId] = true;
     }
     _flushPendingProgress(refreshAfter: true);
   }
@@ -195,12 +221,17 @@ class SuwayomiReadingData extends ReadingData {
     bool immediate = false,
     bool isTwoPage = false,
   }) {
-    if (!recordHistory || !_isSessionCurrent) {
+    if (_disposed || !recordHistory || !_isSessionCurrent) {
       _clearPendingProgress();
       return;
     }
     final chapter = _chapters.elementAtOrNull(ep - 1);
-    if (chapter == null || totalPages <= 0 || _resolving.contains(chapter.id)) return;
+    if (chapter == null ||
+        totalPages <= 0 ||
+        _resolvingGenerations.containsKey(chapter.id) ||
+        _unresolvedConflicts.contains(chapter.id)) {
+      return;
+    }
     if (_pendingChapterId != null && _pendingChapterId != chapter.id) {
       _progressTimer?.cancel();
       _progressTimer = null;

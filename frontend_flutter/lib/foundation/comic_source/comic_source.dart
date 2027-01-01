@@ -274,44 +274,47 @@ class ComicSource {
   /// `comic.resetWebFallback`）。
   Future<void> resetWebFallback() async {
     try {
-      await JsEngine().runCode("""
-        var s = ComicSource.sources.$key;
+      await JsEngine().runWithSourceKey(key, () => JsEngine().runCode("""
+        var s = ComicSource.sources[${jsonEncode(key)}];
         if (s && s.comic && typeof s.comic.resetWebFallback === 'function') {
           s.comic.resetWebFallback();
         }
-      """);
+      """));
     } catch (_) {
       // 源未实现 resetWebFallback 或 JS 调用失败时静默忽略
     }
   }
 
-  bool _isSaving = false;
-  bool _haveWaitingTask = false;
+  Future<void> _saveChain = Future.value();
+  bool _saveDirty = false;
+  bool _saveScheduled = false;
 
-  Future<void> saveData() async {
-    if (_haveWaitingTask) return;
-    while (_isSaving) {
-      _haveWaitingTask = true;
-      await Future.delayed(const Duration(milliseconds: 20));
-      _haveWaitingTask = false;
+  Future<void> saveData() {
+    _saveDirty = true;
+    if (_saveScheduled) {
+      return _saveChain;
     }
-    _isSaving = true;
-    try {
-      var file = File("${App.dataPath}/comic_source/$key.data");
-      if (!await file.exists()) {
-        await file.create(recursive: true);
+    _saveScheduled = true;
+    _saveChain = _saveChain.then((_) async {
+      try {
+        while (_saveDirty) {
+          _saveDirty = false;
+          try {
+            var file = File("${App.dataPath}/comic_source/$key.data");
+            await file.parent.create(recursive: true);
+            final tmp = File("${file.path}.tmp");
+            await tmp.writeAsString(jsonEncode(data), flush: true);
+            await tmp.rename(file.path);
+          } catch (e, s) {
+            log("Failed to save data of $key: $e\n$s", "ComicSource",
+                LogLevel.error);
+          }
+        }
+      } finally {
+        _saveScheduled = false;
       }
-      final tmp = File("${file.path}.tmp");
-      await tmp.writeAsString(jsonEncode(data), flush: true);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      await tmp.rename(file.path);
-    } catch (e, s) {
-      log("Failed to save data of $key: $e\n$s", "ComicSource", LogLevel.error);
-    } finally {
-      _isSaving = false;
-    }
+    });
+    return _saveChain;
   }
 
   Future<bool> reLogin() async {

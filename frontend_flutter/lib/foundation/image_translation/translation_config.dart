@@ -32,6 +32,34 @@ class TranslationConfig {
   static const sourceKeyName = 'imageTranslationSource';
   static const targetKeyName = 'imageTranslationTarget';
   static const inpaintKeyName = 'imageTranslationInpaintMode';
+  static const afterSaveActionKey = 'imageTranslationAfterSaveAction';
+  static const autoTranslateOnReadKey = 'imageTranslationAutoTranslateOnRead';
+  static const useGpuKey = 'imageTranslationUseGpu';
+  static const gpuDeviceIdKey = 'imageTranslationGpuDeviceId';
+
+  /// Whether Windows local OCR prefers DirectML GPU acceleration (falls back
+  /// to CPU automatically when unavailable or unsupported). Defaults to `true`.
+  static bool get useGpu => appdata.translationSettings[useGpuKey] != false;
+
+  /// DirectML adapter index when GPU acceleration is enabled (default `0`).
+  static int get gpuDeviceId =>
+      (appdata.translationSettings[gpuDeviceIdKey] as num?)?.toInt() ?? 0;
+
+  /// Whether opening/flipping pages automatically queues untranslated pages
+  /// when AI translation is enabled for the comic. Defaults to `false` so
+  /// translation only runs when the user right-clicks "翻译本页".
+  static bool get autoTranslateOnRead =>
+      appdata.translationSettings[autoTranslateOnReadKey] == true;
+
+  /// Post-translation save behavior: `'ask'` (default), `'auto'`, or `'off'`.
+  static String get afterSaveAction {
+    final value = appdata.translationSettings[afterSaveActionKey] as String?;
+    return switch (value) {
+      'auto' => 'auto',
+      'off' => 'off',
+      _ => 'ask',
+    };
+  }
 
   /// Resolves the config for one comic.
   ///

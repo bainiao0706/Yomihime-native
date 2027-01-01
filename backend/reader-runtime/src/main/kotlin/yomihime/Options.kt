@@ -13,6 +13,32 @@ import kotlin.math.roundToInt
 
 private const val UNSUPPORTED_BUTTON_REASON = "该按钮依赖原生界面事件，当前内置版暂不支持触发"
 
+private val SENSITIVE_PREF_REGEX = Regex(
+    "(password|passwd|pwd|secret|token|cookie|api[_\\-. ]?key|auth|bearer|credential|session)",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun isSensitiveEditTextPreference(pref: EditTextPreference): Boolean {
+    val key = pref.key.orEmpty()
+    val title = pref.title?.toString().orEmpty()
+    if (SENSITIVE_PREF_REGEX.containsMatchIn(key) || SENSITIVE_PREF_REGEX.containsMatchIn(title)) {
+        return true
+    }
+    val inputType = runCatching {
+        val m = pref.javaClass.getMethod("getInputType")
+        (m.invoke(pref) as? Number)?.toInt()
+    }.getOrNull()
+    if (inputType != null) {
+        val variation = inputType and 0x0ff0
+        // TYPE_TEXT_VARIATION_PASSWORD (0x80), TYPE_TEXT_VARIATION_VISIBLE_PASSWORD (0x90),
+        // TYPE_TEXT_VARIATION_WEB_PASSWORD (0xe0), TYPE_NUMBER_VARIATION_PASSWORD (0x10 with TYPE_CLASS_NUMBER 0x02)
+        if (variation == 0x80 || variation == 0x90 || variation == 0xe0 || ((inputType and 0x0f) == 0x02 && variation == 0x10)) {
+            return true
+        }
+    }
+    return false
+}
+
 private fun isSeekBarPreference(pref: Preference): Boolean {
     var cls: Class<*>? = pref.javaClass
     while (cls != null && cls != Preference::class.java) {
@@ -117,8 +143,11 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
     screen.sharedPreferences = source.sourcePreferences()
     source.setupPreferenceScreen(screen)
     if (edit != null) {
-        val p = screen.preferences.single { it.key == edit.getValue("key").jsonPrimitive.content }
-        require(p.isEnabled && p.javaClass.name == edit.getValue("class").jsonPrimitive.content)
+        val key = edit.getValue("key").jsonPrimitive.content
+        val cls = edit.getValue("class").jsonPrimitive.content
+        val p = screen.preferences.firstOrNull { it.key == key && it.javaClass.name == cls }
+            ?: throw IllegalArgumentException("Preference not found: key='$key', class='$cls'")
+        require(p.isEnabled) { "Preference '$key' is disabled" }
         val raw = edit.getValue("value")
         val value: Any = when (p) {
             is TwoStatePreference -> raw.jsonPrimitive.boolean
@@ -126,7 +155,13 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                 require(p.entryValues.orEmpty().map { it.toString() }.containsAll(set))
             }
             is ListPreference -> raw.jsonPrimitive.content.also { v -> require(p.entryValues.orEmpty().any { it.toString() == v }) }
-            is EditTextPreference -> raw.jsonPrimitive.content
+            is EditTextPreference -> {
+                val text = raw.jsonPrimitive.content
+                if (isSensitiveEditTextPreference(p) && text.isEmpty()) {
+                    return JsonPrimitive(true)
+                }
+                text
+            }
             else -> if (isSeekBarPreference(p)) {
                 val rawMin = reflectInt(p, "getMin") ?: 0
                 val rawMax = reflectInt(p, "getMax") ?: 100
@@ -185,7 +220,14 @@ fun preferences(app: Application, source: HttpSource, edit: JsonObject?): JsonEl
                     }
                     is EditTextPreference -> {
                         put("type", "text")
-                        put("value", value?.toString().orEmpty())
+                        val rawStr = value?.toString().orEmpty()
+                        if (isSensitiveEditTextPreference(pref)) {
+                            put("sensitive", true)
+                            put("hasValue", rawStr.isNotEmpty())
+                            put("value", "")
+                        } else {
+                            put("value", rawStr)
+                        }
                     }
                     else -> {
                         if (isSeekBarPreference(pref)) {
@@ -271,12 +313,22 @@ fun importSession(source: HttpSource, session: JsonObject): Int {
             ?.trim()
             ?.removePrefix(".")
             ?.takeIf { it.isNotEmpty() }
+        if (normalizedDomain != null) {
+            val topPrivate = url.topPrivateDomain()?.lowercase()
+            if (topPrivate != null) {
+                if (normalizedDomain != topPrivate && !normalizedDomain.endsWith(".$topPrivate")) {
+                    return@mapNotNull null
+                }
+            } else if (normalizedDomain != url.host.lowercase()) {
+                return@mapNotNull null
+            }
+        }
         val builder = Cookie.Builder()
         if (normalizedDomain != null) {
             try {
                 builder.domain(normalizedDomain)
             } catch (_: IllegalArgumentException) {
-                builder.hostOnlyDomain(url.host)
+                return@mapNotNull null
             }
         } else {
             builder.hostOnlyDomain(url.host)

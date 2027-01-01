@@ -39,7 +39,7 @@ jobs:
 
       - name: Build extension runtime and test source
         working-directory: backend
-        run: .\gradlew.bat -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar :reader-runtime:test -x ktlintFormat
+        run: .\gradlew.bat --no-daemon -Pembedded :reader-runtime:installDist :reader-runtime:fixtureJar :reader-runtime:test -x ktlintFormat
 
       - name: Cache Flutter SDK
         id: flutter-cache
@@ -60,6 +60,9 @@ jobs:
             throw 'Flutter SDK archive checksum does not match.'
           }
           tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract Flutter SDK archive (exit $LASTEXITCODE)."
+          }
 
       - name: Add Flutter to PATH
         shell: pwsh
@@ -82,25 +85,23 @@ jobs:
         working-directory: frontend_flutter
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
-          $out = flutter analyze --no-pub lib/embedded lib/suwayomi lib/pages/reader/comic_reading_page.dart lib/main.dart 2>&1
-          $out | Write-Host
-          $issues = $out | Select-String -Pattern '^\s*(error|warning)\s'
-          if ($issues) {
-            Write-Error "Flutter analyze found errors or warnings."
-            exit 1
-          }
-          exit 0
+          flutter analyze --no-pub --no-fatal-infos lib/embedded lib/hime lib/suwayomi lib/pages/reader/comic_reading_page.dart lib/main.dart
+          exit $LASTEXITCODE
 
       - name: Build Windows Release
         working-directory: frontend_flutter
         run: flutter build windows --release
 
-      - name: Include Java runtime, optional source and notices
+      - name: Verify packaged Java runtime and add optional source and notices
         shell: pwsh
         run: |
-          ./tools/bundle-extensions.ps1
+          if (!(Test-Path frontend_flutter/build/windows/x64/runner/Release/plugins-jvm/jre/bin/java.exe)) {
+            throw 'Missing bundled extension runtime'
+          }
           ./extensions/bilimanga_yomihime/build.ps1
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "Failed to build bundled example extension (exit $LASTEXITCODE)."
+          }
           $dir = "frontend_flutter/build/windows/x64/runner/Release"
           Copy-Item extensions/bilimanga_yomihime/dist "$dir/examples" -Recurse
           Copy-Item LICENSE,NOTICE,THIRD_PARTY_LICENSES,EMBEDDED.md,CHANGES.md,OFFICIAL.md $dir -Recurse
@@ -113,6 +114,7 @@ jobs:
           $env:Path = "$dir;$env:Path"
           $env:YOMIHIME_PLUGIN_BUNDLE = "$dir/plugins-jvm"
           flutter test --no-pub
+          exit $LASTEXITCODE
 
       - name: Package Windows release
         working-directory: frontend_flutter

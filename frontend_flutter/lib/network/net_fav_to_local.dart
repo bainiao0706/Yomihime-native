@@ -49,6 +49,7 @@ Future<List<T>> getFavorites<T extends Object>(BuildContext context,
     }
   }
 
+  bool canceled = false;
   await showDialog(
       barrierDismissible: false,
       context: context,
@@ -67,6 +68,7 @@ Future<List<T>> getFavorites<T extends Object>(BuildContext context,
                     if (snapshot.hasError) {
                       Future.microtask(() {
                         if (!context.mounted) return;
+                        canceled = true;
                         context.pop();
                         if (kDebugMode) {
                           print(snapshot.error);
@@ -79,7 +81,9 @@ Future<List<T>> getFavorites<T extends Object>(BuildContext context,
                         snapshot.data?.$1 == snapshot.data?.$2) {
                       Future.delayed(
                         const Duration(milliseconds: 200),
-                        context.pop,
+                        () {
+                          if (context.mounted) context.pop();
+                        },
                       );
                     }
                     return Center(
@@ -91,12 +95,14 @@ Future<List<T>> getFavorites<T extends Object>(BuildContext context,
                 child: TextButton(
                   child: Text("取消".tl),
                   onPressed: () {
+                    canceled = true;
                     App.back(context);
                   },
                 ),
               )
             ],
           ));
+  if (canceled) return [];
   return comics;
 }
 
@@ -110,6 +116,9 @@ void startConvert<T extends Object>(
     bool agreeSync,
     Object syncData) async {
   List<T> comics = await getFavorites(context, getFavoriteFunc, interval, null);
+  if (comics.isEmpty) {
+    return;
+  }
   var name = folderName;
   int i = 0;
   while (LocalFavoritesManager().folderNames.contains(name)) {
@@ -151,7 +160,7 @@ void startFolderSync<T extends Object>(
     showToast(message: "漫画源不支持网络收藏".tl);
     return;
   }
-  final total = int.parse(appdata.settings[71]);
+  final total = int.tryParse(appdata.settings[71]);
   List<BaseComic> comics = await getFavorites(
       context,
       (page) => loadComicObj.loadComic(fData, page, syncDataObj["folderId"]),

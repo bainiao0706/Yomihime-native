@@ -2,11 +2,11 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/image_enhance_shader.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/pages/reader/shader_image.dart';
+import 'package:pica_comic/suwayomi/gamepad_file_browser.dart';
 import 'package:pica_comic/utils/translations.dart';
 
 const double _previewAspect = 4 / 3;
@@ -102,10 +102,19 @@ class _ImageEnhancePreviewState extends State<ImageEnhancePreview> {
     ui.Image? decoded;
     ui.Image? cropped;
     try {
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.image,
+      final path = await pickFileAdaptive(
+        context,
+        title: '选择预览图片'.tl,
+        allowedExtensions: const [
+          'png',
+          'jpg',
+          'jpeg',
+          'webp',
+          'gif',
+          'bmp',
+          'avif',
+        ],
       );
-      final path = result?.files.firstOrNull?.path;
       if (path == null || path.isEmpty || !mounted) return;
       final bytes = await File(path).readAsBytes();
       codec = await ui.instantiateImageCodec(bytes);

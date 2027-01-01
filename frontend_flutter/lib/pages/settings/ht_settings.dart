@@ -29,8 +29,9 @@ class _HtSettingsState extends State<HtSettings> {
   }
 
   Future<List<String>> _getApiList() async {
+    final dio = Dio();
     try {
-      var res = await Dio().get<String>(
+      var res = await dio.get<String>(
         kHtApiListUrl,
         options: Options(responseType: ResponseType.plain)
       );
@@ -48,6 +49,8 @@ class _HtSettingsState extends State<HtSettings> {
       }
     } catch (e) {
       // ignore
+    } finally {
+      dio.close();
     }
     return [];
   }
@@ -81,7 +84,9 @@ class _HtSettingsState extends State<HtSettings> {
               ListTile(
                 title: Text("手动输入".tl),
                 onTap: () async {
-                  Navigator.of(context).pop(await _manualInputApiHost(context));
+                  final input = await _manualInputApiHost(context);
+                  if (!context.mounted) return;
+                  Navigator.of(context).pop(input);
                 },
               ),
             ],
@@ -99,15 +104,19 @@ class _HtSettingsState extends State<HtSettings> {
     );
 
     if (choose != null) {
-      if (!choose.contains("https://")) {
+      choose = choose.trim();
+      if (choose.startsWith("http://")) {
+        choose = "https://${choose.substring(7)}";
+      } else if (!choose.startsWith("https://")) {
         choose = "https://$choose";
       }
-      if(!choose.isURL){
+      if (!choose.isURL) {
         showToast(message: "Invalid URL");
         return;
       }
       appdata.settings[31] = choose;
       appdata.updateSettings();
+      if (!mounted) return;
       setState(() {});
     }
   }
@@ -145,13 +154,18 @@ class _HtApiOptionRowState extends State<_HtApiOptionRow> {
   }
 
   Future<int> _ping(String url) async {
+    final dio = Dio();
     try {
       var stopwatch = Stopwatch()..start();
-      await Dio().head("https://$url", options: Options(validateStatus: (s) => true)).timeout(const Duration(seconds: 2));
+      await dio
+          .head("https://$url", options: Options(validateStatus: (s) => true))
+          .timeout(const Duration(seconds: 2));
       stopwatch.stop();
       return stopwatch.elapsedMilliseconds;
     } catch (e) {
       return 9999;
+    } finally {
+      dio.close();
     }
   }
 

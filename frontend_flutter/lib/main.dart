@@ -1,3 +1,4 @@
+import 'package:pica_comic/components/input_mode.dart';
 import 'foundation/app_languages.dart';
 import 'dart:async';
 
@@ -35,6 +36,8 @@ import 'package:pica_comic/pages/main_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_input_config.dart';
 import 'package:pica_comic/suwayomi/suwayomi_privacy_advanced_pages.dart';
 import 'package:pica_comic/suwayomi/xbox_gamepad_service.dart';
+import 'package:pica_comic/suwayomi/gamepad_overlay.dart';
+import 'package:pica_comic/suwayomi/pad_route_tracker.dart';
 import 'package:pica_comic/utils/block_screenshot.dart';
 import 'package:pica_comic/utils/mouse_listener.dart';
 import 'package:pica_comic/utils/ohos_device_info.dart';
@@ -53,11 +56,53 @@ void main(List<String> args) {
   }
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
-    await ImageEnhanceShader.instance.preload();
-    await LiquidGlassWidgets.initialize();
-    await init();
-    // Resolve app lock and privacy settings before rendering any books.
-    await SuwayomiService.instance.init(preferencesOnly: true);
+    try {
+      await ImageEnhanceShader.instance.preload();
+    } catch (e, s) {
+      LogManager.addLog(
+        LogLevel.warning,
+        "Startup",
+        "Failed to preload ImageEnhanceShader: $e\n$s",
+      );
+    }
+    try {
+      await LiquidGlassWidgets.initialize();
+    } catch (e, s) {
+      LogManager.addLog(
+        LogLevel.warning,
+        "Startup",
+        "Failed to initialize LiquidGlassWidgets: $e\n$s",
+      );
+    }
+    try {
+      await init();
+      // Resolve app lock and privacy settings before rendering any books.
+      await SuwayomiService.instance.init(preferencesOnly: true);
+    } catch (e, s) {
+      LogManager.addLog(
+        LogLevel.error,
+        "Startup",
+        "Fatal initialization error: $e\n$s",
+      );
+      runApp(
+        MaterialApp(
+          title: 'Yomihime',
+          debugShowCheckedModeBanner: false,
+          home: Scaffold(
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: SelectableText(
+                  'Failed to initialize app:\n$e',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     await _initHimePluginsSafely();
     FlutterError.onError = (details) {
       LogManager.addLog(LogLevel.error, "Unhandled Exception",
@@ -67,13 +112,29 @@ void main(List<String> args) {
     setNetworkProxy();
     String? initialWidgetAction;
     if (PlatformUtils.isOhos) {
-      await OhosWidgetService.instance.initialize();
-      unawaited(HistoryManager().syncOhosWidgetHistory());
-      initialWidgetAction = OhosWidgetService.instance.takePendingAction();
+      try {
+        await OhosWidgetService.instance.initialize();
+        unawaited(HistoryManager().syncOhosWidgetHistory());
+        initialWidgetAction = OhosWidgetService.instance.takePendingAction();
+      } catch (e, s) {
+        LogManager.addLog(
+          LogLevel.warning,
+          "Startup",
+          "Failed to initialize OHOS widget bridge: $e\n$s",
+        );
+      }
     } else if (App.isAndroid) {
-      await AndroidWidgetService.instance.initialize();
-      unawaited(HistoryManager().syncOhosWidgetHistory());
-      initialWidgetAction = AndroidWidgetService.instance.takePendingAction();
+      try {
+        await AndroidWidgetService.instance.initialize();
+        unawaited(HistoryManager().syncOhosWidgetHistory());
+        initialWidgetAction = AndroidWidgetService.instance.takePendingAction();
+      } catch (e, s) {
+        LogManager.addLog(
+          LogLevel.warning,
+          "Startup",
+          "Failed to initialize Android widget bridge: $e\n$s",
+        );
+      }
     }
     runApp(MyApp(initialWidgetAction: initialWidgetAction));
     if (App.isDesktop) {
@@ -178,18 +239,25 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   void hideContent() {
     if (hideContentOverlay != null) return;
-    hideContentOverlay = OverlayEntry(
-        builder: (context) => Container(
-              width: MediaQuery.of(context).size.width,
-              height: MediaQuery.of(context).size.height,
-              color: Theme.of(context).colorScheme.surface,
-            ));
-    OverlayWidget.addOverlay(hideContentOverlay!);
+    final overlay = App.navigatorKey.currentState?.overlay;
+    if (overlay == null) return;
+    final entry = OverlayEntry(
+      builder: (context) => Container(
+        width: MediaQuery.of(context).size.width,
+        height: MediaQuery.of(context).size.height,
+        color: Theme.of(context).colorScheme.surface,
+      ),
+    );
+    overlay.insert(entry);
+    hideContentOverlay = entry;
   }
 
   void showContent() {
+    final entry = hideContentOverlay;
     hideContentOverlay = null;
-    OverlayWidget.removeAll();
+    if (entry != null && entry.mounted) {
+      entry.remove();
+    }
   }
 
   @override
@@ -227,10 +295,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         service.lockAppNow();
       }
       if (state == AppLifecycleState.hidden && enableAuth) {
-        if (!AuthPage.lock && enableAuth) {
+        final context = App.globalContext;
+        if (!AuthPage.lock && enableAuth && context != null) {
           AuthPage.initial = false;
           AuthPage.lock = true;
-          App.to(App.globalContext!, () => const AuthPage());
+          App.to(context, () => const AuthPage());
         }
       }
 
@@ -246,7 +315,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   @override
   void initState() {
     _initialWidgetAction = widget.initialWidgetAction;
-    MyApp.updater = () => setState(() => forceRebuild = true);
+    MyApp.updater = () {
+      if (mounted) {
+        setState(() => forceRebuild = true);
+      }
+    };
     time = DateTime.now();
     TagsTranslation.readData();
 
@@ -315,6 +388,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    MyApp.updater = null;
+    showContent();
     LabsConfig.instance.removeListener(_onHimeStateChanged);
     HimeRegistry.instance.removeListener(_onHimeStateChanged);
     WidgetsBinding.instance.removeObserver(this);
@@ -323,14 +398,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   Widget _buildRootPage() {
     Widget root(bool firstUse) {
+      final requireAuth =
+          appdata.settings.length > 13 && appdata.settings[13] == "1";
       if (firstUse &&
-          appdata.settings[13] != "1" &&
+          !requireAuth &&
           SuwayomiService.instance.isEmbeddedMode) {
         return const WelcomePage();
       }
       final initialWidgetAction = _initialWidgetAction;
       _initialWidgetAction = null;
-      return appdata.settings[13] == "1"
+      return requireAuth
           ? const AuthPage()
           : MainPage(initialWidgetAction: initialWidgetAction);
     }
@@ -374,14 +451,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   @override
   void didChangeLocales(List<Locale>? locales) {
-    if (mounted && appdata.settings[50].isEmpty) {
+    if (mounted &&
+        appdata.settings.length > 50 &&
+        appdata.settings[50].isEmpty) {
       setState(() => forceRebuild = true);
     }
   }
 
   @override
   void didChangePlatformBrightness() {
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   /// Bridges a `ColorScheme` returned by `flex_seed_scheme` (from
@@ -512,6 +591,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       borderRadius: BorderRadius.circular(10),
     );
     return ThemeData(
+      extensions: [InteractionTheme(enableBlur: enableLiquidGlassUi, enableLiquidGlass: enableLiquidGlassUi)],
       useMaterial3: true,
       colorScheme: scheme,
       brightness: scheme.brightness,
@@ -592,6 +672,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               ),
             ),
             if (locked) const Positioned.fill(child: SuwayomiAppLockOverlay()),
+            if (App.isWindows) const Positioned.fill(child: GamepadOverlay()),
           ],
         );
       },
@@ -704,7 +785,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           title: 'Yomihime',
           debugShowCheckedModeBanner: false,
           navigatorKey: App.navigatorKey,
-          navigatorObservers: [KazumiDialog.observer],
+          navigatorObservers: [KazumiDialog.observer, PadRouteTracker.instance.createObserver()],
           theme: fluent.FluentThemeData(
             accentColor: _accent(lightColor.primary),
             brightness: fluent.Brightness.light,
@@ -746,7 +827,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               );
             };
             if (widget != null) {
-              widget = _wrapRootAppLock(OverlayWidget(widget));
+              widget = InputTracker(child: _wrapRootAppLock(OverlayWidget(widget)));
               if (AppTranslation.isRtl(App.locale)) {
                 widget = Directionality(
                   textDirection: TextDirection.rtl,
@@ -803,7 +884,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         title: 'Yomihime',
         debugShowCheckedModeBanner: false,
         navigatorKey: App.navigatorKey,
-        navigatorObservers: [KazumiDialog.observer],
+        navigatorObservers: [KazumiDialog.observer, PadRouteTracker.instance.createObserver()],
         scrollBehavior: const _CustomScrollBehavior(),
         theme: _desktopTheme(lightColor),
         darkTheme: _desktopTheme(darkColor),
@@ -834,7 +915,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             );
           };
           if (widget != null) {
-            widget = _wrapRootAppLock(OverlayWidget(widget));
+            widget = InputTracker(child: _wrapRootAppLock(OverlayWidget(widget)));
             if (AppTranslation.isRtl(App.locale)) {
               widget = Directionality(
                 textDirection: TextDirection.rtl,
@@ -909,7 +990,6 @@ class _SystemUiProvider extends StatelessWidget {
         systemNavigationBarContrastEnforced: false,
       );
     }
-    SystemChrome.setSystemUIOverlayStyle(systemUiStyle);
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: systemUiStyle,
       child: child,

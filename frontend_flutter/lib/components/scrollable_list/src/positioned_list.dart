@@ -141,12 +141,14 @@ class _PositionedListState extends State<PositionedList> {
 
   final registeredElements = ValueNotifier<Set<Element>?>(null);
   late final ScrollController scrollController;
+  late final bool _ownsController;
 
   bool updateScheduled = false;
 
   @override
   void initState() {
     super.initState();
+    _ownsController = widget.controller == null;
     scrollController = widget.controller ?? ScrollController();
     scrollController.addListener(_schedulePositionNotificationUpdate);
     _schedulePositionNotificationUpdate();
@@ -155,6 +157,10 @@ class _PositionedListState extends State<PositionedList> {
   @override
   void dispose() {
     scrollController.removeListener(_schedulePositionNotificationUpdate);
+    if (_ownsController) {
+      scrollController.dispose();
+    }
+    registeredElements.dispose();
     super.dispose();
   }
 
@@ -310,16 +316,20 @@ class _PositionedListState extends State<PositionedList> {
     if (!updateScheduled) {
       updateScheduled = true;
       SchedulerBinding.instance.addPostFrameCallback((_) {
+        updateScheduled = false;
+        if (!mounted || !scrollController.hasClients) return;
+        final viewportDimension = scrollController.position.viewportDimension;
+        if (viewportDimension <= 0) return;
         final elements = registeredElements.value;
-        if (elements == null) {
-          updateScheduled = false;
-          return;
-        }
+        if (elements == null) return;
         final positions = <ItemPosition>[];
         RenderViewportBase? viewport;
         for (var element in elements) {
-          final RenderBox box = element.renderObject as RenderBox;
+          final renderObject = element.renderObject;
+          if (renderObject is! RenderBox || !renderObject.hasSize) continue;
+          final RenderBox box = renderObject;
           viewport ??= RenderAbstractViewport.of(box) as RenderViewportBase?;
+          if (viewport == null) continue;
           var anchor = 0.0;
           if (viewport is RenderViewport) {
             anchor = viewport.anchor;
@@ -330,40 +340,34 @@ class _PositionedListState extends State<PositionedList> {
           }
 
           final ValueKey<int> key = element.widget.key as ValueKey<int>;
-          // Skip this element if `box` has never been laid out.
-          if (!box.hasSize) continue;
           if (widget.scrollDirection == Axis.vertical) {
-            final reveal = viewport!.getOffsetToReveal(box, 0).offset;
+            final reveal = viewport.getOffsetToReveal(box, 0).offset;
             if (!reveal.isFinite) continue;
             final itemOffset =
                 reveal - viewport.offset.pixels + anchor * viewport.size.height;
             positions.add(ItemPosition(
                 index: key.value,
-                itemLeadingEdge: itemOffset.round() /
-                    scrollController.position.viewportDimension,
-                itemTrailingEdge: (itemOffset + box.size.height).round() /
-                    scrollController.position.viewportDimension));
+                itemLeadingEdge: itemOffset.round() / viewportDimension,
+                itemTrailingEdge:
+                    (itemOffset + box.size.height).round() / viewportDimension));
           } else {
             final itemOffset =
                 box.localToGlobal(Offset.zero, ancestor: viewport).dx;
             positions.add(ItemPosition(
                 index: key.value,
                 itemLeadingEdge: (widget.reverse
-                            ? scrollController.position.viewportDimension -
-                                (itemOffset + box.size.width)
+                            ? viewportDimension - (itemOffset + box.size.width)
                             : itemOffset)
                         .round() /
-                    scrollController.position.viewportDimension,
+                    viewportDimension,
                 itemTrailingEdge: (widget.reverse
-                            ? scrollController.position.viewportDimension -
-                                itemOffset
+                            ? viewportDimension - itemOffset
                             : (itemOffset + box.size.width))
                         .round() /
-                    scrollController.position.viewportDimension));
+                    viewportDimension));
           }
         }
         widget.itemPositionsNotifier?.itemPositions.value = positions;
-        updateScheduled = false;
       });
     }
   }

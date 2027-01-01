@@ -413,6 +413,8 @@ class FilledTabBar extends StatefulWidget {
 class _FilledTabBarState extends State<FilledTabBar> {
   late TabController _controller;
 
+  TabController? _listeningController;
+
   late List<GlobalKey> keys;
 
   static const _kTabHeight = 48.0;
@@ -437,23 +439,31 @@ class _FilledTabBarState extends State<FilledTabBar> {
 
   @override
   void dispose() {
-    _controller.animation?.removeListener(onTabChanged);
+    _listeningController?.animation?.removeListener(onTabChanged);
+    scrollController.dispose();
     super.dispose();
   }
 
   @override
   void didChangeDependencies() {
+    _listeningController?.animation?.removeListener(onTabChanged);
     _controller = widget.controller ?? DefaultTabController.of(context);
-    _controller.animation!.addListener(onTabChanged);
+    _listeningController = _controller;
+    _controller.animation?.addListener(onTabChanged);
     initPainter();
     super.didChangeDependencies();
   }
 
   @override
   void didUpdateWidget(covariant FilledTabBar oldWidget) {
+    if (widget.tabs.length != oldWidget.tabs.length) {
+      keys = widget.tabs.map((e) => GlobalKey()).toList();
+    }
     if (widget.controller != oldWidget.controller) {
+      _listeningController?.animation?.removeListener(onTabChanged);
       _controller = widget.controller ?? DefaultTabController.of(context);
-      _controller.animation!.addListener(onTabChanged);
+      _listeningController = _controller;
+      _controller.animation?.addListener(onTabChanged);
       initPainter();
     }
     super.didUpdateWidget(oldWidget);
@@ -467,7 +477,7 @@ class _FilledTabBarState extends State<FilledTabBar> {
       padding: tabPadding,
       radius: tabRadius,
     );
-    if (old != null) {
+    if (old != null && old.offsets != null && old.itemHeight != null) {
       painter!.update(old.offsets!, old.itemHeight!);
     }
   }
@@ -534,15 +544,20 @@ class _FilledTabBarState extends State<FilledTabBar> {
   }
 
   void updateScrollOffset(int i) {
-    // try to scroll to center the tab
-    final RenderBox tabBarBox =
-        tabBarKey.currentContext!.findRenderObject() as RenderBox;
+    if (!scrollController.hasClients || i < 0 || i + 1 >= offsets.length) {
+      return;
+    }
+    final tabBarContext = tabBarKey.currentContext;
+    if (tabBarContext == null) return;
+    final tabBarBox = tabBarContext.findRenderObject();
+    if (tabBarBox is! RenderBox || !tabBarBox.hasSize) return;
     final double tabLeft = offsets[i];
     final double tabRight = offsets[i + 1];
     final double tabWidth = tabRight - tabLeft;
     final double tabCenter = tabLeft + tabWidth / 2;
     final double tabBarWidth = tabBarBox.size.width;
-    final double scrollOffset = tabCenter - tabBarWidth / 2;
+    final double scrollOffset = (tabCenter - tabBarWidth / 2)
+        .clamp(0.0, scrollController.position.maxScrollExtent);
     if (scrollOffset == scrollController.offset) {
       return;
     }
@@ -635,7 +650,10 @@ class _RenderTabFlex extends RenderFlex {
       child = childParentData.nextSibling;
     }
     xOffsets.add(size.width);
-    callback(xOffsets, firstChild!.size.height);
+    final first = firstChild;
+    if (first != null) {
+      callback(xOffsets, first.size.height);
+    }
   }
 }
 
@@ -684,7 +702,7 @@ class _IndicatorPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (offsets == null || itemHeight == null) {
+    if (offsets == null || offsets!.length < 2 || itemHeight == null) {
       return;
     }
     final double index = controller.index.toDouble();
@@ -702,8 +720,13 @@ class _IndicatorPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) {
-    return false;
+  bool shouldRepaint(covariant _IndicatorPainter oldDelegate) {
+    return oldDelegate.controller != controller ||
+        oldDelegate.color != color ||
+        oldDelegate.padding != padding ||
+        oldDelegate.radius != radius ||
+        oldDelegate.offsets != offsets ||
+        oldDelegate.itemHeight != itemHeight;
   }
 }
 
@@ -733,6 +756,8 @@ class _AppTabBarState extends State<AppTabBar> {
 
   late TabController _controller;
 
+  TabController? _listeningController;
+
   late List<GlobalKey> keys;
 
   static const _kTabHeight = 48.0;
@@ -761,11 +786,12 @@ class _AppTabBarState extends State<AppTabBar> {
 
   @override
   void dispose() {
-    _controller.animation?.removeListener(onTabChanged);
+    _listeningController?.animation?.removeListener(onTabChanged);
+    scrollController.dispose();
     super.dispose();
   }
 
-  PageStorageBucket get bucket => PageStorage.of(context);
+  PageStorageBucket? get bucket => PageStorage.maybeOf(context);
 
   bool get _useGlassTabBar =>
       enableLiquidGlassUi &&
@@ -795,31 +821,39 @@ class _AppTabBarState extends State<AppTabBar> {
 
   @override
   void didChangeDependencies() {
+    _listeningController?.animation?.removeListener(onTabChanged);
     _controller = widget.controller ?? DefaultTabController.of(context);
+    _listeningController = _controller;
     initPainter();
     super.didChangeDependencies();
-    final legacyState = bucket.readState(context);
+    final storageBucket = bucket;
+    final legacyState = storageBucket?.readState(context);
     if (legacyState is int) {
-      bucket.writeState(context, null);
+      storageBucket?.writeState(context, null);
     }
-    var prevIndex = bucket.readState(
+    final rawPrevIndex = storageBucket?.readState(
       context,
       identifier: _selectedIndexStorageId,
-    ) as int?;
+    );
+    final prevIndex = rawPrevIndex is int ? rawPrevIndex : null;
     if (prevIndex != null &&
         prevIndex != _controller.index &&
         prevIndex >= 0 &&
         prevIndex < widget.tabs.length) {
       _controller.index = prevIndex;
     }
-    _controller.animation!.addListener(onTabChanged);
+    _controller.animation?.addListener(onTabChanged);
   }
 
   @override
   void didUpdateWidget(covariant AppTabBar oldWidget) {
+    if (widget.tabs.length != oldWidget.tabs.length) {
+      keys = widget.tabs.map((e) => GlobalKey()).toList();
+    }
     if (widget.controller != oldWidget.controller) {
-      _controller.animation?.removeListener(onTabChanged);
+      _listeningController?.animation?.removeListener(onTabChanged);
       _controller = widget.controller ?? DefaultTabController.of(context);
+      _listeningController = _controller;
       _controller.animation?.addListener(onTabChanged);
       initPainter();
     }
@@ -934,11 +968,17 @@ class _AppTabBarState extends State<AppTabBar> {
     }
   }
 
+  bool _glassScrollableResolvePending = false;
+
   Widget buildTabBar(BuildContext context, Widget? _) {
     if (_useGlassTabBar) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _resolveGlassScrollable();
-      });
+      if (_glassScrollable == null && !_glassScrollableResolvePending) {
+        _glassScrollableResolvePending = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _glassScrollableResolvePending = false;
+          if (mounted) _resolveGlassScrollable();
+        });
+      }
       final textStyle = DefaultTextStyle.of(context).style;
       final glassTabBar = Listener(
         key: _glassTabBarKey,
@@ -1042,7 +1082,7 @@ class _AppTabBarState extends State<AppTabBar> {
       updateScrollOffset(i);
     }
     previousIndex = i;
-    bucket.writeState(
+    bucket?.writeState(
       context,
       i,
       identifier: _selectedIndexStorageId,
@@ -1050,8 +1090,13 @@ class _AppTabBarState extends State<AppTabBar> {
   }
 
   void updateScrollOffset(int i) {
-    final RenderBox tabBarBox =
-        tabBarKey.currentContext!.findRenderObject() as RenderBox;
+    if (!scrollController.hasClients || i < 0 || i + 1 >= offsets.length) {
+      return;
+    }
+    final tabBarContext = tabBarKey.currentContext;
+    if (tabBarContext == null) return;
+    final tabBarBox = tabBarContext.findRenderObject();
+    if (tabBarBox is! RenderBox || !tabBarBox.hasSize) return;
     final double tabLeft = offsets[i];
     final double tabRight = offsets[i + 1];
     final double tabWidth = tabRight - tabLeft;
@@ -1077,7 +1122,7 @@ class _AppTabBarState extends State<AppTabBar> {
   }
 
   Widget buildTab(int i) {
-    final selected = i == _controller.animation?.value.round();
+    final selected = i == (_controller.animation?.value.round() ?? _controller.index);
     final content = KeyedSubtree(
       key: keys[i],
       child: Padding(
@@ -1176,34 +1221,53 @@ class TabViewBody extends StatefulWidget {
 }
 
 class _TabViewBodyState extends State<TabViewBody> {
-  late TabController _controller;
+  TabController? _controller;
 
   int _currentIndex = 0;
 
   void updateIndex() {
-    if (_controller.index != _currentIndex) {
+    final controller = _controller;
+    if (controller != null && controller.index != _currentIndex && mounted) {
       setState(() {
-        _currentIndex = _controller.index;
+        _currentIndex = controller.index;
       });
     }
+  }
+
+  void _attachController() {
+    final nextController = widget.controller ?? DefaultTabController.of(context);
+    if (_controller != nextController) {
+      _controller?.removeListener(updateIndex);
+      _controller = nextController;
+      _controller!.addListener(updateIndex);
+    }
+    _currentIndex = _controller!.index;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _controller = widget.controller ?? DefaultTabController.of(context);
-    _currentIndex = _controller.index;
-    _controller.addListener(updateIndex);
+    _attachController();
+  }
+
+  @override
+  void didUpdateWidget(covariant TabViewBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _attachController();
+    }
   }
 
   @override
   void dispose() {
+    _controller?.removeListener(updateIndex);
     super.dispose();
-    _controller.removeListener(updateIndex);
   }
 
   @override
   Widget build(BuildContext context) {
-    return widget.children[_currentIndex];
+    if (widget.children.isEmpty) return const SizedBox.shrink();
+    final index = _currentIndex.clamp(0, widget.children.length - 1);
+    return widget.children[index];
   }
 }

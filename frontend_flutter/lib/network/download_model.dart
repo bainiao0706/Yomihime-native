@@ -114,6 +114,11 @@ abstract class DownloadingItem with _TransferSpeedMixin {
 
   int _downloadingEp = 0;
 
+  /// Episodes whose directories were newly created by this active task
+  /// (used so stop() never wipes previously completed chapters).
+  final Set<int> _newlyStartedEps = <int>{};
+  final Set<String> _countedPageKeys = <String>{};
+
   /// index of downloading episode
   ///
   /// Attention, this is used for array indexing, so it starts with 0
@@ -135,13 +140,20 @@ abstract class DownloadingItem with _TransferSpeedMixin {
       return;
     }
     var dio = logDio();
-    var res = await dio.get<Uint8List>(cover,
-        options: Options(responseType: ResponseType.bytes, headers: headers));
-    if (file.existsSync()) {
-      file.deleteSync();
+    try {
+      var res = await dio.get<Uint8List>(cover,
+          options: Options(responseType: ResponseType.bytes, headers: headers));
+      final data = res.data;
+      if (data == null || data.isEmpty) {
+        throw Exception("Empty cover image data");
+      }
+      await file.parent.create(recursive: true);
+      final tmp = File("${file.path}.tmp");
+      await tmp.writeAsBytes(data, flush: true);
+      await tmp.rename(file.path);
+    } finally {
+      dio.close(force: true);
     }
-    file.createSync(recursive: true);
-    file.writeAsBytesSync(res.data!);
   }
 
   /// retry when error
@@ -228,7 +240,9 @@ abstract class DownloadingItem with _TransferSpeedMixin {
         },
       );
     } finally {
-      _inFlightKeys.remove(taskKey);
+      if (_runtimeKey == key) {
+        _inFlightKeys.remove(taskKey);
+      }
     }
   }
 
@@ -331,6 +345,12 @@ abstract class DownloadingItem with _TransferSpeedMixin {
       while (_downloadingEp < links!.length && currentKey == _runtimeKey) {
         int ep = links!.keys.elementAt(_downloadingEp);
         var urls = links![ep]!;
+        if (haveEps) {
+          final epDir = Directory("$path/$ep");
+          if (!epDir.existsSync()) {
+            _newlyStartedEps.add(ep);
+          }
+        }
         if (index < 0 || index > urls.length) {
           index = 0;
         }
@@ -342,7 +362,9 @@ abstract class DownloadingItem with _TransferSpeedMixin {
           if (_hasExistingPageFile(ep, index)) {
             _downloading.remove(taskKey);
             index++;
-            _downloadedNum = (_downloadedNum + 1).clamp(0, totalPages);
+            if (_countedPageKeys.add(taskKey) && _downloadedNum < totalPages) {
+              _downloadedNum = (_downloadedNum + 1).clamp(0, totalPages);
+            }
             continue;
           }
           if (_downloading[taskKey]?.isFinished == true &&
@@ -370,12 +392,15 @@ abstract class DownloadingItem with _TransferSpeedMixin {
           _downloading.remove(taskKey);
           _existingStemsCache[ep]?.add(index.toString());
           index++;
-          _downloadedNum = (_downloadedNum + 1).clamp(0, totalPages);
+          if (_countedPageKeys.add(taskKey)) {
+            _downloadedNum = (_downloadedNum + 1).clamp(0, totalPages);
+          }
           updateInfo?.call();
         }
         if (currentKey != _runtimeKey) return;
         _downloading.clear();
         _existingStemsCache.remove(ep);
+        _newlyStartedEps.remove(ep);
         index = 0;
         _downloadingEp++;
         updateInfo?.call();
@@ -383,7 +408,7 @@ abstract class DownloadingItem with _TransferSpeedMixin {
 
       // finish downloading
       if (currentKey != _runtimeKey) return;
-      if (DownloadManager().downloading.firstOrNull != this) return;
+      if (!identical(DownloadManager().downloading.firstOrNull, this)) return;
       _stopAllTasks();
       onFinish?.call();
     } catch (e, s) {
@@ -425,11 +450,11 @@ abstract class DownloadingItem with _TransferSpeedMixin {
     _existingStemsCache.clear();
     notifications.endProgress();
     if (downloadManager.isExists(id)) {
-      if (links == null) return;
-      var comicPath = "$path/";
-      for (var ep in links!.keys.toList()) {
+      if (directory == null || directory!.isEmpty) return;
+      final comicPath = "$path/";
+      for (final ep in _newlyStartedEps.toList()) {
         try {
-          var dir = Directory(comicPath + ep.toString());
+          final dir = Directory(comicPath + ep.toString());
           if (dir.existsSync()) {
             dir.deleteSync(recursive: true);
           }
@@ -438,6 +463,7 @@ abstract class DownloadingItem with _TransferSpeedMixin {
               LogLevel.warning, "Download", "Failed to delete ep dir: $e");
         }
       }
+      _newlyStartedEps.clear();
     } else if (directory != null && directory!.isNotEmpty) {
       try {
         var dir = Directory(path);
@@ -496,7 +522,8 @@ abstract class DownloadingItem with _TransferSpeedMixin {
         links![int.parse(key)] = List<String>.from(value);
       });
     }
-    directory = map["directory"];
+    final stored = map["directory"] as String?;
+    directory = stored == null ? null : validateChildName(stored);
     // Resume verifies completed pages directly from disk via _getExistingStems,
     // so we don't allocate stale finished wrappers for legacy finishedTasks.
   }
@@ -647,10 +674,14 @@ class _ImageDownloadWrapper {
             } catch (_) {}
             return;
           }
-          if (await file.exists()) {
-            await file.delete();
+          try {
+            await tmpFile.rename(file.path);
+          } on FileSystemException {
+            if (await file.exists()) {
+              await file.delete();
+            }
+            await tmpFile.rename(file.path);
           }
-          await tmpFile.rename(file.path);
           isFinished = true;
           _settle();
         } catch (e) {

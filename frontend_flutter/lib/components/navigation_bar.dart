@@ -135,7 +135,7 @@ class NaviPaneState extends State<NaviPane>
         widget.observer.routes.isEmpty ? null : widget.observer.routes.last;
     final position = (route == null ? null : _routeScrollPositions[route]) ??
         _lastScrollPosition;
-    if (position == null || !position.hasPixels) {
+    if (position == null || !position.hasPixels || !position.hasContentDimensions) {
       return;
     }
     position.animateTo(
@@ -174,30 +174,40 @@ class NaviPaneState extends State<NaviPane>
   }
 
   double get visibleSideBarWidth =>
-      widget.observer.inSettingsShell || App.isFluent
+      XboxGamepadService.instance.console.value || widget.observer.inSettingsShell || App.isFluent
           ? 0
           : _kFoldedSideBarWidth * ((controller.value - 1.0).clamp(0.0, 1.0)) +
               (_kSideBarWidth - _kFoldedSideBarWidth) *
                   ((controller.value - 2.0).clamp(0.0, 1.0));
 
+  bool _navigationRefreshPending = false;
+
   void onNavigatorStateChange() {
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (mounted) setState(() {});
-      });
-    } else {
-      if (mounted) setState(() {});
+    final activeRoutes = widget.observer.routes.toSet();
+    _routeScrollPositions.removeWhere((route, _) => !activeRoutes.contains(route));
+    if (_lastScrollPosition != null &&
+        !_routeScrollPositions.containsValue(_lastScrollPosition)) {
+      final topRoute =
+          widget.observer.routes.isEmpty ? null : widget.observer.routes.last;
+      _lastScrollPosition =
+          topRoute == null ? null : _routeScrollPositions[topRoute];
     }
-    onRebuild(context);
+    // Initial didPush can run inside buildScope even when the scheduler is
+    // idle. Let the navigator finish updating before rebuilding its ancestor.
+    if (_navigationRefreshPending) return;
+    _navigationRefreshPending = true;
+    scheduleMicrotask(() {
+      _navigationRefreshPending = false;
+      if (mounted) setState(() {});
+    });
   }
 
   void updatePage(int index) {
-    for (var listener in _naviItemTapListeners) {
+    for (var listener in List.of(_naviItemTapListeners)) {
       listener(index);
     }
     if (widget.observer.routes.length > 1) {
-      widget.navigatorKey.currentState!.popUntil((route) => route.isFirst);
+      widget.navigatorKey.currentState?.popUntil((route) => route.isFirst);
     }
     setState(() {
       currentPage = index;
@@ -213,18 +223,29 @@ class NaviPaneState extends State<NaviPane>
       upperBound: 3,
       vsync: this,
     );
+    XboxGamepadService.instance.console.addListener(_shellChanged);
     widget.observer.addListener(onNavigatorStateChange);
     _statusBarTapObserver =
         StatusBarTapObserver(onTap: _scrollCurrentPageToTop).register();
     super.initState();
   }
 
+  late final HeroController _heroController =
+      MaterialApp.createMaterialHeroController();
+
   @override
   void dispose() {
+    XboxGamepadService.instance.console.removeListener(_shellChanged);
     _statusBarTapObserver.dispose();
     controller.dispose();
+    _heroController.dispose();
     widget.observer.removeListener(onNavigatorStateChange);
     super.dispose();
+  }
+
+  void _shellChanged() {
+    setState(() {});
+    mainViewUpdateHandler?.call();
   }
 
   bool _hasResolvedLayoutTarget = false;
@@ -299,6 +320,8 @@ class NaviPaneState extends State<NaviPane>
 
   @override
   Widget build(BuildContext context) {
+    final isConsole = XboxGamepadService.instance.console.value;
+    if (App.isFluent && isConsole) return buildMainView();
     final inSettings = widget.observer.inSettingsShell;
     if (App.isFluent) {
       if (inSettings) return buildMainView();
@@ -378,7 +401,7 @@ class NaviPaneState extends State<NaviPane>
                     child: fluent.IconButton(
                       icon: const Icon(fluent.FluentIcons.back, size: 16),
                       onPressed: () {
-                        widget.navigatorKey.currentState!.pop();
+                        widget.navigatorKey.currentState?.pop();
                       },
                     ),
                   )
@@ -450,7 +473,7 @@ class NaviPaneState extends State<NaviPane>
             right: math.max(mq.viewPadding.right, mq.systemGestureInsets.right),
           )
         : EdgeInsets.zero;
-    onRebuild(context);
+    if (!isConsole) onRebuild(context);
     bool internalCanPop = widget.observer.routes.length > 1;
     bool rootCanPop = Navigator.of(context).canPop();
     return PopScope(
@@ -466,8 +489,9 @@ class NaviPaneState extends State<NaviPane>
       },
       child: _NaviPopScope(
         action: () {
-          if (App.mainNavigatorKey!.currentState!.canPop()) {
-            App.mainNavigatorKey!.currentState!.maybePop();
+          final navState = App.mainNavigatorKey?.currentState;
+          if (navState != null && navState.canPop()) {
+            navState.maybePop();
           } else {
             SystemNavigator.pop();
           }
@@ -482,7 +506,7 @@ class NaviPaneState extends State<NaviPane>
                 Positioned.fill(
                   child: buildMainView(),
                 ),
-                if (!inSettings)
+                if (!inSettings && !isConsole)
                   Positioned(
                     left:
                         _kFoldedSideBarWidth * ((value - 2.0).clamp(-1.0, 0.0)),
@@ -496,7 +520,7 @@ class NaviPaneState extends State<NaviPane>
                   ),
               ],
             );
-            if (sideInsets != EdgeInsets.zero) {
+            if (!isConsole && sideInsets != EdgeInsets.zero) {
               content = Padding(
                 padding: sideInsets,
                 child: content,
@@ -512,7 +536,7 @@ class NaviPaneState extends State<NaviPane>
   Widget buildMainView() {
     final theme = Theme.of(context);
     return HeroControllerScope(
-      controller: MaterialApp.createMaterialHeroController(),
+      controller: _heroController,
       child: NavigatorPopHandler(
         onPopWithResult: (result) {
           if (!widget.locked) {
@@ -528,7 +552,7 @@ class NaviPaneState extends State<NaviPane>
             child: NotificationListener<ScrollNotification>(
               onNotification: _recordScrollPosition,
               child: Navigator(
-                observers: [widget.observer],
+                observers: [widget.observer, PadRouteTracker.instance.createObserver()],
                 key: widget.navigatorKey,
                 onGenerateInitialRoutes: (navigator, initialRoute) {
                   final routes = <Route<dynamic>>[
@@ -1136,11 +1160,13 @@ class _SingleBottomNaviWidget extends StatefulWidget {
 class _SingleBottomNaviWidgetState extends State<_SingleBottomNaviWidget>
     with SingleTickerProviderStateMixin {
   late AnimationController controller;
+  late CurvedAnimation _curvedAnimation;
 
   bool isHovering = false;
 
   @override
   void dispose() {
+    _curvedAnimation.dispose();
     controller.dispose();
     super.dispose();
   }
@@ -1165,12 +1191,13 @@ class _SingleBottomNaviWidgetState extends State<_SingleBottomNaviWidget>
       vsync: this,
       duration: _fastAnimationDuration,
     );
+    _curvedAnimation = CurvedAnimation(parent: controller, curve: Curves.ease);
   }
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: CurvedAnimation(parent: controller, curve: Curves.ease),
+      animation: _curvedAnimation,
       builder: (context, child) {
         return MouseRegion(
           cursor: SystemMouseCursors.click,
@@ -1292,7 +1319,9 @@ class NaviObserver extends NavigatorObserver implements Listenable {
   @override
   void didPop(Route route, Route? previousRoute) {
     _settingsRoutes.remove(route);
-    routes.removeLast();
+    if (routes.isNotEmpty) {
+      routes.removeLast();
+    }
     notifyListeners();
   }
 
@@ -1332,7 +1361,7 @@ class NaviObserver extends NavigatorObserver implements Listenable {
   }
 
   void notifyListeners() {
-    for (var listener in listeners) {
+    for (var listener in List.of(listeners)) {
       listener();
     }
   }
@@ -1388,13 +1417,25 @@ class _NaviMainView extends StatefulWidget {
 
 class _NaviMainViewState extends State<_NaviMainView> {
   NaviPaneState get state => widget.state;
+  late final VoidCallback _updateHandler;
 
   @override
   void initState() {
-    state.mainViewUpdateHandler = () {
-      setState(() {});
-    };
     super.initState();
+    _updateHandler = () {
+      if (mounted) {
+        setState(() {});
+      }
+    };
+    state.mainViewUpdateHandler = _updateHandler;
+  }
+
+  @override
+  void dispose() {
+    if (identical(state.mainViewUpdateHandler, _updateHandler)) {
+      state.mainViewUpdateHandler = null;
+    }
+    super.dispose();
   }
 
   @override
@@ -1402,12 +1443,13 @@ class _NaviMainViewState extends State<_NaviMainView> {
     if (App.isFluent) {
       return state.buildMainViewContent();
     }
+    final isConsole = XboxGamepadService.instance.console.value;
     return AnimatedBuilder(
       animation: state.controller,
       builder: (context, _) {
-        var shouldShowAppBar = state.controller.value < 2;
+        var shouldShowAppBar = !isConsole && state.controller.value < 2;
         var useLiquidGlassBottomBar =
-            state.shouldUseLiquidGlassBottomNavigation;
+            !isConsole && state.shouldUseLiquidGlassBottomNavigation;
         final mainContent = AnimatedSwitcher(
           duration: _fastAnimationDuration,
           child: state.buildMainViewContent(),
@@ -1416,7 +1458,7 @@ class _NaviMainViewState extends State<_NaviMainView> {
         // The Navigator now covers the full screen so that its Overlay
         // (used by GlassMenu) also covers the full screen. The content
         // must be padded to avoid overlapping with the sidebar.
-        final leftPadding = state.visibleSideBarWidth;
+        final leftPadding = isConsole ? 0.0 : state.visibleSideBarWidth;
         return Padding(
           padding: EdgeInsets.only(left: leftPadding),
           child: Scaffold(

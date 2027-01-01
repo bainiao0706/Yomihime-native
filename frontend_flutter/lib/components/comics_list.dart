@@ -23,34 +23,52 @@ class ComicsPageLogic<T> extends StateController {
 
   bool showFloatingButton = true;
 
+  int _requestToken = 0;
+
   void get(Future<Res<List<T>>> Function(int) getComics) async {
     if (loadingData) return;
     loadingData = true;
-    Future.microtask(() => update());
+    final token = _requestToken;
+    Future.microtask(() {
+      if (token == _requestToken) update();
+    });
     if (comics == null) {
-      var res = await getComics(1);
-      if (res.error) {
-        message = res.errorMessage;
-      } else {
-        comics = res.data;
-        dividedComics = {};
-        dividedComics![1] = res.data;
-        if (res.subData is int) {
-          maxPage = res.subData;
+      try {
+        var res = await getComics(1);
+        if (token != _requestToken) return;
+        if (res.error) {
+          message = res.errorMessage;
+        } else {
+          comics = res.data;
+          dividedComics = {};
+          dividedComics![1] = res.data;
+          if (res.subData is int) {
+            maxPage = res.subData;
+          }
+          if (res.data.isEmpty) {
+            maxPage = 1;
+          }
         }
-        if (res.data.isEmpty) {
-          maxPage = 1;
-        }
+      } catch (e) {
+        if (token != _requestToken) return;
+        message = e.toString();
       }
       loading = false;
       loadingData = false;
       update();
     } else {
-      var res = await getComics(current);
-      if (res.error) {
-        message = res.errorMessage;
-      } else {
-        dividedComics![current] = res.data;
+      try {
+        var res = await getComics(current);
+        if (token != _requestToken) return;
+        if (res.error) {
+          message = res.errorMessage;
+        } else {
+          dividedComics ??= {};
+          dividedComics![current] = res.data;
+        }
+      } catch (e) {
+        if (token != _requestToken) return;
+        message = e.toString();
       }
       loading = false;
       loadingData = false;
@@ -64,38 +82,55 @@ class ComicsPageLogic<T> extends StateController {
     if (maxPage != null && current >= maxPage!) return;
     if (loadingData) return;
     loadingData = true;
-    Future.microtask(() => update());
-    var res = await getComics(current + 1);
-    if (res.error) {
-      showToast(message: res.errorMessage!);
-    } else {
-      if (res.subData is int) {
-        maxPage = res.subData;
-      }
-      if (res.data.isEmpty) {
-        _emptyPageCount++;
-        if (_emptyPageCount > 3 && maxPage == null) {
-          // 某些漫画源不会返回总页数, 而app的网络代码会根据用户设置进行屏蔽操作
-          // 空页面既可能是因为没有更多页面, 也可能是因为被屏蔽了
-          // 如果连续3次加载空页面, 则认为已经加载完毕
-          maxPage = current;
-        }
-        // 等待一会儿再加载, 避免因为某些错误导致无限加载
-        await Future.delayed(const Duration(seconds: 1));
+    final token = _requestToken;
+    Future.microtask(() {
+      if (token == _requestToken) update();
+    });
+    try {
+      var res = await getComics(current + 1);
+      if (token != _requestToken) return;
+      if (res.error) {
+        showToast(message: res.errorMessage ?? "Network Error".tl);
       } else {
-        _emptyPageCount = 0;
-        comics!.addAll(res.data);
+        if (res.subData is int) {
+          maxPage = res.subData;
+        }
+        if (res.data.isEmpty) {
+          _emptyPageCount++;
+          if (_emptyPageCount > 3 && maxPage == null) {
+            // 某些漫画源不会返回总页数, 而app的网络代码会根据用户设置进行屏蔽操作
+            // 空页面既可能是因为没有更多页面, 也可能是因为被屏蔽了
+            // 如果连续3次加载空页面, 则认为已经加载完毕
+            maxPage = current;
+          }
+          // 等待一会儿再加载, 避免因为某些错误导致无限加载
+          await Future.delayed(const Duration(seconds: 1));
+          if (token != _requestToken) return;
+        } else {
+          _emptyPageCount = 0;
+          comics ??= [];
+          comics!.addAll(res.data);
+        }
+        current++;
       }
+    } catch (e) {
+      if (token != _requestToken) return;
+      showToast(message: e.toString());
     }
-    current++;
     loadingData = false;
     update();
   }
 
   @override
   void refresh() {
+    _requestToken++;
     loading = true;
+    loadingData = false;
     comics = null;
+    dividedComics = null;
+    current = 1;
+    maxPage = null;
+    _emptyPageCount = 0;
     message = null;
     update();
   }
@@ -197,12 +232,11 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
         init: ComicsPageLogic<T>(),
         tag: tag,
         builder: (logic) {
-          if (logic.dividedComics?[logic.current] == null &&
-              logic.message == null &&
-              appdata.settings[25] != "0") {
-            logic.loading = true;
-          }
-          if (logic.loading) {
+          final needsPageLoad = logic.loading ||
+              (logic.dividedComics?[logic.current] == null &&
+                  logic.message == null &&
+                  appdata.settings[25] != "0");
+          if (needsPageLoad) {
             logic.get(getComics);
             return Column(
               children: [
@@ -229,16 +263,17 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
             );
           } else {
             if (appdata.settings[25] == "0") {
+              final sourceComics = logic.comics ?? <T>[];
               List<T> comics = [];
               if (appdata.appSettings.fullyHideBlockedWorks) {
-                for (var comic in logic.comics!) {
+                for (var comic in sourceComics) {
                   if (isBlocked(comic) == null &&
                       (!applyReadFilter || !shouldHideReadInList(comic))) {
                     comics.add(comic);
                   }
                 }
               } else {
-                for (var comic in logic.comics!) {
+                for (var comic in sourceComics) {
                   if (!applyReadFilter || !shouldHideReadInList(comic)) {
                     comics.add(comic);
                   }
@@ -292,16 +327,17 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
                 ],
               );
             } else {
+              final sourceComics = logic.dividedComics?[logic.current] ?? <T>[];
               List<T> comics = [];
               if (appdata.appSettings.fullyHideBlockedWorks) {
-                for (var comic in logic.dividedComics![logic.current]!) {
+                for (var comic in sourceComics) {
                   if (isBlocked(comic) == null &&
                       (!applyReadFilter || !shouldHideReadInList(comic))) {
                     comics.add(comic);
                   }
                 }
               } else {
-                for (var comic in logic.dividedComics![logic.current]!) {
+                for (var comic in sourceComics) {
                   if (!applyReadFilter || !shouldHideReadInList(comic)) {
                     comics.add(comic);
                   }

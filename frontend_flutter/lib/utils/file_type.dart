@@ -7,7 +7,11 @@ class FileType {
 
   const FileType(this.ext, this.mime);
 
-  static fromExtension(String ext) {}
+  static FileType fromExtension(String ext) {
+    final normalized = ext.startsWith('.') ? ext.substring(1) : ext;
+    final mime = lookupMimeType('file.$normalized');
+    return FileType('.$normalized', mime ?? 'application/octet-stream');
+  }
 }
 
 FileType detectFileType(List<int> data) {

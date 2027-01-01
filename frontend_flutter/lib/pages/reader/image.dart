@@ -108,7 +108,6 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    assert(_imageStream != null);
     WidgetsBinding.instance.removeObserver(this);
     _stopListeningToStream();
     _completerHandle?.dispose();
@@ -185,6 +184,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
         _handleImageFrame,
         onChunk: _handleImageChunk,
         onError: (Object error, StackTrace? stackTrace) {
+          if (!mounted) return;
           setState(() {
             _lastException = error;
           });
@@ -195,6 +195,10 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   }
 
   void _handleImageFrame(ImageInfo imageInfo, bool synchronousCall) {
+    if (!mounted) {
+      imageInfo.dispose();
+      return;
+    }
     setState(() {
       _replaceImage(info: imageInfo);
       _loadingProgress = null;
@@ -239,6 +243,9 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
 
     if (_isListeningToStream) {
       _imageStream!.removeListener(_getListener());
+    } else {
+      _completerHandle?.dispose();
+      _completerHandle = null;
     }
 
     // Dependency and widget changes already schedule a build, as does retry.
@@ -289,6 +296,10 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   }
 
   void _retry() {
+    PaintingBinding.instance.imageCache.evict(widget.image);
+    if (widget._source != widget.image) {
+      PaintingBinding.instance.imageCache.evict(widget._source);
+    }
     setState(() {
       _loadingProgress = null;
       _lastException = null;

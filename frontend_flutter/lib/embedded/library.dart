@@ -4,7 +4,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math' show Random, max;
+import 'dart:math' show Random, log, max, min, sqrt;
 import 'dart:ui' as ui;
 import 'dart:typed_data' show BytesBuilder;
 
@@ -239,6 +239,15 @@ class _DynamicSemaphore {
     return completer.future;
   }
 
+  Future<T> withPermit<T>(Future<T> Function() work) async {
+    await acquire();
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
   void release() {
     if (_active > 0) {
       _active--;
@@ -278,6 +287,47 @@ class DownloadTask {
   String route = '';
 }
 
+enum PluginOpKind { install, update, uninstall }
+
+enum PluginOpPhase { queued, running }
+
+class PluginOpState {
+  const PluginOpState({
+    required this.key,
+    required this.name,
+    required this.kind,
+    required this.phase,
+  });
+
+  final String key;
+  final String name;
+  final PluginOpKind kind;
+  final PluginOpPhase phase;
+
+  String get label => switch ((phase, kind)) {
+        (PluginOpPhase.queued, _) => '排队中',
+        (PluginOpPhase.running, PluginOpKind.install) => '安装中…',
+        (PluginOpPhase.running, PluginOpKind.update) => '更新中…',
+        (PluginOpPhase.running, PluginOpKind.uninstall) => '卸载中…',
+      };
+}
+
+class _PluginOpItem<T> {
+  _PluginOpItem({
+    required this.key,
+    required this.name,
+    required this.kind,
+    required this.task,
+    required this.completer,
+  });
+
+  final String key;
+  final String name;
+  final PluginOpKind kind;
+  final Future<T> Function() task;
+  final Completer<T> completer;
+}
+
 class Library extends ChangeNotifier {
   final bool Function(bool manual)? shouldSyncProgress;
   final MdmAdapter mdm;
@@ -291,27 +341,28 @@ class Library extends ChangeNotifier {
     home.createSync(recursive: true);
     db = openSqliteDatabase(p.join(home.path, 'library.sqlite3'));
     try {
-      db.execute('PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;');
-    } catch (_) {}
-    this.host = host ??
-        ExtensionHost(
-          home,
-          bundle: bundle,
-          proxyProvider: () => proxyHttpOverrides?.proxyStr,
-          userAgentProvider: () => (
-            ua: _disposed ? '' : option('net.ua'),
-            force: !_disposed && option('net.uaForce') == '1',
-          ),
-          conservativeProvider: () =>
-              !_disposed && option('net.conservative') == '1',
-          conservativeIntervalMsProvider: () =>
-              _disposed ? 800 : conservativeIntervalMs,
-          conservativeThrottleImagesProvider: () =>
-              !_disposed && conservativeThrottleImages,
-          onDiagnostic: (line) =>
-              LogManager.addLog(LogLevel.info, 'ExtensionWorker', line),
-        );
-    db.execute('''
+      try {
+        db.execute('PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;');
+      } catch (_) {}
+      this.host = host ??
+          ExtensionHost(
+            home,
+            bundle: bundle,
+            proxyProvider: () => proxyHttpOverrides?.proxyStr,
+            userAgentProvider: () => (
+              ua: _disposed ? '' : option('net.ua'),
+              force: !_disposed && option('net.uaForce') == '1',
+            ),
+            conservativeProvider: () =>
+                !_disposed && option('net.conservative') == '1',
+            conservativeIntervalMsProvider: () =>
+                _disposed ? 800 : conservativeIntervalMs,
+            conservativeThrottleImagesProvider: () =>
+                !_disposed && conservativeThrottleImages,
+            onDiagnostic: (line) =>
+                LogManager.addLog(LogLevel.info, 'ExtensionWorker', line),
+          );
+      db.execute('''
       CREATE TABLE IF NOT EXISTS plugins(jar TEXT PRIMARY KEY, label TEXT NOT NULL, runtime INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS one_runtime ON plugins(runtime) WHERE runtime=1;
       CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL,
@@ -358,21 +409,31 @@ class Library extends ChangeNotifier {
         sort_asc INTEGER NOT NULL DEFAULT 0
       );
     ''');
-    _ensureColumn('books', 'unfavorited', 'INTEGER NOT NULL DEFAULT 0');
-    _ensureColumn('chapter_meta', 'scanlator', "TEXT NOT NULL DEFAULT ''");
-    _ensureColumn('chapter_meta', 'uploaded', 'INTEGER NOT NULL DEFAULT 0');
-    _ensureColumn('chapter_meta', 'status_updated', 'INTEGER NOT NULL DEFAULT 0');
-    _sweepOrphanedStagingDirsSync();
-    unawaited(_sweepStaleWorkerHttpCaches().catchError((_) => 0));
-    _globalImageSemaphore = _DynamicSemaphore(effectiveGlobalImageConcurrency);
-    _unregisterLabsResetHook = LabsConfig.instance.registerResetHook(() async {
-      if (_disposed) return;
-      setOption('labs.download.enabled', '0');
-      setOption('dl.mode', 'builtin');
-      _syncGlobalImageSemaphoreLimit();
-      _changed();
-      _pushWorkerDownloadLimits();
-    });
+      _ensureColumn('books', 'unfavorited', 'INTEGER NOT NULL DEFAULT 0');
+      _ensureColumn('books', 'favorite_updated', 'INTEGER NOT NULL DEFAULT 0');
+      _ensureColumn('chapter_meta', 'scanlator', "TEXT NOT NULL DEFAULT ''");
+      _ensureColumn('chapter_meta', 'uploaded', 'INTEGER NOT NULL DEFAULT 0');
+      _ensureColumn(
+          'chapter_meta', 'status_updated', 'INTEGER NOT NULL DEFAULT 0');
+      _ensureColumn(
+          'chapter_meta', 'history_cleared', 'INTEGER NOT NULL DEFAULT 0');
+      _sweepOrphanedStagingDirsSync();
+      unawaited(_sweepStaleWorkerHttpCaches().catchError((_) => 0));
+      _globalImageSemaphore = _DynamicSemaphore(effectiveGlobalImageConcurrency);
+      _unregisterLabsResetHook = LabsConfig.instance.registerResetHook(() async {
+        if (_disposed) return;
+        setOption('labs.download.enabled', '0');
+        setOption('dl.mode', 'builtin');
+        _syncGlobalImageSemaphoreLimit();
+        _changed();
+        _pushWorkerDownloadLimits();
+      });
+    } catch (_) {
+      try {
+        db.dispose();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   void _ensureColumn(String table, String column, String definition) {
@@ -397,6 +458,7 @@ class Library extends ChangeNotifier {
   VoidCallback? _unregisterLabsResetHook;
   int _activeChapters = 0;
   int _peakChapters = 0;
+  int _activeStreamingChapters = 0;
   int _activeStreamingImageRequests = 0;
   int _peakStreamingImageRequests = 0;
   int _completedPages = 0;
@@ -405,6 +467,150 @@ class Library extends ChangeNotifier {
   final _pendingAutoDelete = <int>{};
   final _stopping = <String>{};
   final _pluginLock = Lock();
+  final _pluginOpQueue = Queue<_PluginOpItem<dynamic>>();
+  final _pluginOps = <String, PluginOpState>{};
+  final _pluginOpFutures = <String, Future<dynamic>>{};
+  final _pluginOpCompleters = <String, Completer<dynamic>>{};
+  bool _pluginOpDraining = false;
+
+  @visibleForTesting
+  Future<JsonMap> Function(JsonMap entry)? installEntryRunner;
+
+  @visibleForTesting
+  Future<void> Function(String jar)? uninstallRunner;
+
+  static String pluginOpKey({String? pkg, String? jar}) {
+    final trimmedPkg = (pkg ?? '').trim();
+    if (trimmedPkg.isNotEmpty) return trimmedPkg;
+    return (jar ?? '').trim();
+  }
+
+  PluginOpState? pluginOpState(String key) => _pluginOps[key.trim()];
+
+  bool get hasPendingPluginOps => _pluginOps.isNotEmpty;
+
+  int get pendingPluginOpCount => _pluginOps.length;
+
+  Future<JsonMap> enqueueInstallEntry(
+    JsonMap entry, {
+    bool isUpdate = false,
+  }) {
+    if (_disposed) {
+      return Future<JsonMap>.error(StateError('已关闭'));
+    }
+    final key = pluginOpKey(
+      pkg: entry['pkg']?.toString(),
+      jar: entry['apk']?.toString(),
+    );
+    if (key.isNotEmpty && _pluginOps.containsKey(key)) {
+      final existing = _pluginOpFutures[key];
+      if (existing is Future<JsonMap>) return existing;
+      if (existing != null) {
+        return existing.then((value) =>
+            value is JsonMap ? value : <String, dynamic>{});
+      }
+    }
+    final cleanedName = _cleanExtensionName((entry['name'] ?? '').toString());
+    final name = cleanedName.isNotEmpty ? cleanedName : key;
+    final kind = isUpdate ? PluginOpKind.update : PluginOpKind.install;
+    final completer = Completer<JsonMap>();
+    final item = _PluginOpItem<JsonMap>(
+      key: key,
+      name: name,
+      kind: kind,
+      task: () => installEntryRunner != null
+          ? installEntryRunner!(entry)
+          : installEntry(entry),
+      completer: completer,
+    );
+    _pluginOps[key] = PluginOpState(
+      key: key,
+      name: name,
+      kind: kind,
+      phase: PluginOpPhase.queued,
+    );
+    _pluginOpFutures[key] = completer.future;
+    _pluginOpCompleters[key] = completer;
+    _pluginOpQueue.add(item);
+    _changed();
+    unawaited(_drainPluginOpQueue());
+    return completer.future;
+  }
+
+  Future<void> enqueueUninstall(
+    String jar, {
+    String? pkg,
+    String? name,
+  }) {
+    if (_disposed) {
+      return Future<void>.error(StateError('已关闭'));
+    }
+    final key = pluginOpKey(pkg: pkg, jar: jar);
+    if (key.isNotEmpty && _pluginOps.containsKey(key)) {
+      final existing = _pluginOpFutures[key];
+      if (existing is Future<void>) return existing;
+    }
+    final cleanedName = _cleanExtensionName((name ?? '').trim());
+    final resolvedName = cleanedName.isNotEmpty
+        ? cleanedName
+        : (jar.trim().isNotEmpty ? p.basename(jar.trim()) : key);
+    final completer = Completer<void>();
+    final item = _PluginOpItem<void>(
+      key: key,
+      name: resolvedName,
+      kind: PluginOpKind.uninstall,
+      task: () => uninstallRunner != null
+          ? uninstallRunner!(jar)
+          : uninstall(jar),
+      completer: completer,
+    );
+    _pluginOps[key] = PluginOpState(
+      key: key,
+      name: resolvedName,
+      kind: PluginOpKind.uninstall,
+      phase: PluginOpPhase.queued,
+    );
+    _pluginOpFutures[key] = completer.future;
+    _pluginOpCompleters[key] = completer;
+    _pluginOpQueue.add(item);
+    _changed();
+    unawaited(_drainPluginOpQueue());
+    return completer.future;
+  }
+
+  Future<void> _drainPluginOpQueue() async {
+    if (_pluginOpDraining) return;
+    _pluginOpDraining = true;
+    try {
+      while (_pluginOpQueue.isNotEmpty && !_disposed) {
+        final item = _pluginOpQueue.removeFirst();
+        _pluginOps[item.key] = PluginOpState(
+          key: item.key,
+          name: item.name,
+          kind: item.kind,
+          phase: PluginOpPhase.running,
+        );
+        _changed();
+        try {
+          final result = await item.task();
+          if (!item.completer.isCompleted) {
+            item.completer.complete(result);
+          }
+        } catch (e, st) {
+          if (!item.completer.isCompleted) {
+            item.completer.completeError(e, st);
+          }
+        } finally {
+          _pluginOps.remove(item.key);
+          _pluginOpFutures.remove(item.key);
+          _pluginOpCompleters.remove(item.key);
+          _changed();
+        }
+      }
+    } finally {
+      _pluginOpDraining = false;
+    }
+  }
   final _syncLock = Lock();
   Timer? _timer;
   bool _running = false;
@@ -842,7 +1048,14 @@ class Library extends ChangeNotifier {
     _changed();
   }
 
-  Future<int> exportTachibk(String path) => host.writeBackup(path, snapshot());
+  Future<int> exportTachibk(String path, {bool? includeHidden}) =>
+      host.writeBackup(
+        path,
+        snapshot(
+          includeHidden: includeHidden ?? hiddenCategoriesUnlocked,
+          includeUnfavorited: false,
+        ),
+      );
 
   List<DownloadTask> get downloadQueue {
     if (_downloadQueue.isEmpty || hiddenCategoriesUnlocked) {
@@ -881,11 +1094,20 @@ class Library extends ChangeNotifier {
   }
 
   void enqueueDownload(JsonMap book, JsonMap ch) {
-    if (!_enqueueSingle(book, ch)) return;
-    _changed();
-    if (!_downloadsPaused) {
-      unawaited(_drainDownloadQueue());
+    enqueueChapters(book, [ch]);
+  }
+
+  int enqueueChapters(JsonMap book, Iterable<JsonMap> chapters,
+      {int? limit}) {
+    var added = 0;
+    for (final ch in chapters) {
+      if (_enqueueSingle(book, ch)) added++;
+      if (limit != null && limit > 0 && added >= limit) break;
     }
+    if (added == 0) return 0;
+    _changed();
+    if (!_downloadsPaused) unawaited(_drainDownloadQueue());
+    return added;
   }
 
   int enqueueUnreadDownloads(int bookId, {int? limit}) =>
@@ -895,29 +1117,9 @@ class Library extends ChangeNotifier {
     final bookRow =
         rows('SELECT * FROM books WHERE id=?', [bookId]).firstOrNull;
     if (bookRow == null || bookRow['source'] == 'local') return 0;
-    final candidates = <JsonMap>[];
-    for (final ch in chapters(bookId)) {
-      if (ch['active'] != 1 || (unreadOnly && ch['finished'] == 1)) continue;
-      if (_isOfflineComplete(ch['offline'] as String?)) continue;
-      final int id = ch['id'] as int;
-      if (downloads.containsKey(id)) continue;
-      final existing =
-          _downloadQueue.where((t) => t.chapterId == id).firstOrNull;
-      if (existing != null && existing.status != 'failed') continue;
-      candidates.add(ch);
-      if (limit != null && limit > 0 && candidates.length >= limit) break;
-    }
-    var added = 0;
-    for (final ch in candidates) {
-      if (_enqueueSingle(bookRow, ch)) added++;
-    }
-    if (added > 0) {
-      _changed();
-      if (!_downloadsPaused) {
-        unawaited(_drainDownloadQueue());
-      }
-    }
-    return added;
+    final candidates = chapters(bookId).where((ch) =>
+        ch['active'] == 1 && (!unreadOnly || ch['finished'] != 1));
+    return enqueueChapters(bookRow, candidates, limit: limit);
   }
 
   void pauseDownloads() {
@@ -1419,7 +1621,17 @@ class Library extends ChangeNotifier {
       } catch (_) {}
       rethrow;
     }
-    if (!_disposed) notifyListeners();
+    if (!_disposed) {
+      try {
+        notifyListeners();
+      } catch (e, st) {
+        LogManager.addLog(
+          LogLevel.error,
+          'EmbeddedLibrary',
+          'notifyListeners failed after commit: $e\n$st',
+        );
+      }
+    }
     return result;
   }
 
@@ -1739,7 +1951,7 @@ class Library extends ChangeNotifier {
     ''');
     final metaByJar = <String, JsonMap>{};
     for (final row in rows(
-        "SELECT key, value FROM options WHERE key LIKE 'plugin.meta.%'")) {
+        "SELECT key, value FROM options WHERE substr(key, 1, 12) = 'plugin.meta.'")) {
       final key = (row['key'] as String?) ?? '';
       final raw = (row['value'] as String?) ?? '';
       if (!key.startsWith('plugin.meta.') || raw.isEmpty) continue;
@@ -1789,6 +2001,7 @@ class Library extends ChangeNotifier {
         'runtime': row['runtime'],
         'name': name,
         'pkg': pkg,
+        'repo': (row['pkg_repo'] ?? '').toString().trim(),
         'version': version,
         'code': code,
         'lang': lang,
@@ -2082,42 +2295,84 @@ class Library extends ChangeNotifier {
   }
 
   void _purgeNativeHistorySync({Iterable<String>? targets}) {
+    final targetList = targets?.toSet().toList();
+    unawaited(_purgeNativeHistoryAsync(targets: targetList));
+  }
+
+  Future<void> _purgeNativeHistoryAsync({List<String>? targets}) async {
     String? dbPath;
     try {
       final dataPath = App.dataPath;
       if (dataPath.isNotEmpty) {
         dbPath = '$dataPath/history.db';
       }
-    } catch (_) {
+    } catch (e, st) {
+      LogManager.addLog(
+        LogLevel.error,
+        'EmbeddedLibrary',
+        'Failed to resolve history.db path: $e\n$st',
+      );
       return;
     }
     if (dbPath == null) return;
     final file = File(dbPath);
-    if (file.existsSync()) {
-      Database? historyDb;
+    if (await file.exists()) {
       try {
-        historyDb = openSqliteDatabase(dbPath);
-        if (targets == null) {
-          historyDb.execute("DELETE FROM history WHERE target LIKE 'native-%'");
-        } else {
-          for (final target in targets) {
-            historyDb.execute('DELETE FROM history WHERE target = ?', [target]);
+        await DatabaseGateway.instance.isolateOp(dbPath, (historyDb) {
+          final hasTable = historyDb
+              .select(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history';",
+              )
+              .isNotEmpty;
+          if (!hasTable) return;
+          if (targets == null) {
+            historyDb.execute(
+                "DELETE FROM history WHERE substr(target, 1, 7) = 'native-'");
+          } else if (targets.isNotEmpty) {
+            historyDb.execute('BEGIN IMMEDIATE');
+            try {
+              const chunkSize = 400;
+              for (var i = 0; i < targets.length; i += chunkSize) {
+                final end = i + chunkSize < targets.length
+                    ? i + chunkSize
+                    : targets.length;
+                final chunk = targets.sublist(i, end);
+                final placeholders = List.filled(chunk.length, '?').join(',');
+                historyDb.execute(
+                  'DELETE FROM history WHERE target IN ($placeholders)',
+                  chunk,
+                );
+              }
+              historyDb.execute('COMMIT');
+            } catch (_) {
+              try {
+                historyDb.execute('ROLLBACK');
+              } catch (_) {}
+              rethrow;
+            }
           }
-        }
-      } catch (_) {
-        // Ignore if history.db schema is absent or unavailable.
-      } finally {
-        try {
-          historyDb?.dispose();
-        } catch (_) {}
+        });
+      } catch (e, st) {
+        LogManager.addLog(
+          LogLevel.error,
+          'EmbeddedLibrary',
+          'Failed to purge native history: $e\n$st',
+        );
       }
     }
     try {
       final manager = HistoryManager.cache;
       if (manager != null) {
-        unawaited(manager.updateCache().catchError((_) {}));
+        await manager.updateCache();
+        await manager.syncOhosWidgetHistory();
       }
-    } catch (_) {}
+    } catch (e, st) {
+      LogManager.addLog(
+        LogLevel.error,
+        'EmbeddedLibrary',
+        'Failed to refresh history cache/widget after purge: $e\n$st',
+      );
+    }
   }
 
   void clearHistory({int? bookId, int? chapterId, Iterable<int>? bookIds}) {
@@ -2129,6 +2384,11 @@ class Library extends ChangeNotifier {
         final row = rows('SELECT book FROM chapters WHERE id=?', [chapterId])
             .firstOrNull;
         db.execute('UPDATE chapters SET visited=0 WHERE id=?', [chapterId]);
+        db.execute(
+          '''INSERT INTO chapter_meta(chapter,history_cleared) VALUES(?,?)
+             ON CONFLICT(chapter) DO UPDATE SET history_cleared=max(history_cleared,excluded.history_cleared)''',
+          [chapterId, now],
+        );
         if (row != null && row['book'] is int) {
           final bId = row['book'] as int;
           final remaining = rows(
@@ -2162,10 +2422,32 @@ class Library extends ChangeNotifier {
           targetsToPurge!.add('native-$id');
         }
       } else {
-        setOption('history.clearedAt', '$now');
-        db.execute(
-            'UPDATE chapters SET visited=0 WHERE visited>0 AND book IN ($visibleBookIdsSql)');
-        purgeAllNative = true;
+        final hasHiddenBooks = !hiddenCategoriesUnlocked &&
+            rows(
+              'SELECT 1 FROM membership m JOIN category_meta cm ON cm.category=m.category WHERE cm.is_hidden!=0 AND m.book IS NOT NULL LIMIT 1',
+            ).isNotEmpty;
+        if (!hasHiddenBooks) {
+          setOption('history.clearedAt', '$now');
+          db.execute(
+              'UPDATE chapters SET visited=0 WHERE visited>0 AND book IN ($visibleBookIdsSql)');
+          purgeAllNative = true;
+        } else {
+          final visibleBooks = rows(
+            'SELECT id, source, url FROM books WHERE id IN ($visibleBookIdsSql)',
+          );
+          targetsToPurge = <String>[];
+          for (final bRow in visibleBooks) {
+            final id = bRow['id'] as int;
+            final source = bRow['source'] as String? ?? '';
+            final url = bRow['url'] as String? ?? '';
+            if (source.isNotEmpty && url.isNotEmpty) {
+              setOption('history.cleared.$source::$url', '$now');
+            }
+            targetsToPurge!.add('native-$id');
+          }
+          db.execute(
+              'UPDATE chapters SET visited=0 WHERE visited>0 AND book IN ($visibleBookIdsSql)');
+        }
       }
     });
     if (purgeAllNative) {
@@ -2196,6 +2478,7 @@ class Library extends ChangeNotifier {
     if (ids.isEmpty) return;
     final fav = value ? 1 : 0;
     final unfav = value ? 0 : 1;
+    final now = _now;
     _transaction(() {
       for (final id in ids) {
         if (value &&
@@ -2203,8 +2486,9 @@ class Library extends ChangeNotifier {
                 .isNotEmpty) {
           _assignDefaultCategory(id);
         }
-        db.execute('UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
-            [fav, unfav, id]);
+        db.execute(
+            'UPDATE books SET favorite=?, unfavorited=?, favorite_updated=? WHERE id=?',
+            [fav, unfav, now, id]);
       }
     });
   }
@@ -2953,10 +3237,10 @@ class Library extends ChangeNotifier {
 
   Future<int> clearAllSessions() => _pluginLock.synchronized(() async {
         final allSessionRows = rows(
-          "SELECT key, value FROM options WHERE key LIKE 'secret.session.%'",
+          "SELECT key, value FROM options WHERE substr(key, 1, 15) = 'secret.session.'",
         );
         final profileRows = rows(
-          "SELECT key FROM options WHERE key LIKE 'profile.%'",
+          "SELECT key FROM options WHERE substr(key, 1, 8) = 'profile.'",
         );
         final installedSourceRows = rows('SELECT id FROM sources');
         final sourcesToRotate = <String>{};
@@ -2983,7 +3267,8 @@ class Library extends ChangeNotifier {
         }
         if (allSessionRows.isNotEmpty || sourcesToRotate.isNotEmpty) {
           _transaction(() {
-            db.execute("DELETE FROM options WHERE key LIKE 'secret.session.%'");
+            db.execute(
+                "DELETE FROM options WHERE substr(key, 1, 15) = 'secret.session.'");
             for (final src in sourcesToRotate) {
               final current = int.tryParse(option('profile.$src', '0')) ?? 0;
               setOption('profile.$src', '${current + 1}');
@@ -3378,12 +3663,16 @@ class Library extends ChangeNotifier {
     required bool mergeExisting,
     required bool importNotes,
     required bool importTracks,
+    bool restoreFavorites = false,
+    bool manualRestore = false,
   }) {
     final total = data['total'];
     final rawBooks = data['books'];
     if (total is! int || total < 0 || rawBooks is! List) {
       throw const FormatException('备份数据格式无效');
     }
+    final localGlobalClearedAt =
+        manualRestore ? 0 : _globalHistoryClearedAt();
     int added = 0;
     int merged = 0;
     int skipped = 0;
@@ -3417,7 +3706,7 @@ class Library extends ChangeNotifier {
         }
       }
       final existing = rows(
-        'SELECT id FROM books WHERE source=? AND url=?',
+        'SELECT id, favorite, unfavorited FROM books WHERE source=? AND url=?',
         [source, url],
       );
       final isExisting = existing.isNotEmpty;
@@ -3427,14 +3716,32 @@ class Library extends ChangeNotifier {
         continue;
       }
       final int bookId;
+      final now = _now;
       if (isExisting) {
         bookId = existing.first['id'] as int;
+        final backupIsFav = b['favorite'] != 0 && b['favorite'] != false;
+        final localFav = (existing.first['favorite'] as int?) ?? 1;
+        final localUnfav = (existing.first['unfavorited'] as int?) ?? 0;
+        if (backupIsFav && (localFav == 0 || localUnfav != 0)) {
+          if (localUnfav != 0 && !restoreFavorites) {
+            skippedReasons.add('跳过恢复收藏：$title（用户已手动取消收藏）');
+          } else {
+            db.execute(
+              'UPDATE books SET favorite=1, unfavorited=0, favorite_updated=? WHERE id=?',
+              [now, bookId],
+            );
+          }
+        }
       } else {
-        db.execute('INSERT INTO books(source,url,title,cover) VALUES (?,?,?,?)',
-            [source, url, title, b['cover'] ?? '']);
+        db.execute(
+            'INSERT INTO books(source,url,title,cover,favorite,unfavorited,favorite_updated) VALUES (?,?,?,?,1,0,?)',
+            [source, url, title, b['cover'] ?? '', now]);
         bookId = db.lastInsertRowId;
       }
       _mergeLabels(bookId, (b['labels'] as List?) ?? const []);
+      final localBookClearedAt =
+          manualRestore ? 0 : _bookHistoryClearedAt(source, url);
+      final bookClearedAt = max(localGlobalClearedAt, localBookClearedAt);
       for (final (i, ch) in chapters.cast<JsonMap>().indexed) {
         if (ch['url'] is! String ||
             (ch['url'] as String).isEmpty ||
@@ -3454,10 +3761,20 @@ class Library extends ChangeNotifier {
         final chBookmark = ch['bookmark'] as int;
         if (isExisting) {
           final localCh = rows(
-            'SELECT id, page, visited, finished, bookmark FROM chapters WHERE book=? AND url=?',
+            '''SELECT c.id, c.page, c.visited, c.finished, c.bookmark,
+                      coalesce(m.history_cleared, 0) AS history_cleared
+               FROM chapters c
+               LEFT JOIN chapter_meta m ON m.chapter=c.id
+               WHERE c.book=? AND c.url=?''',
             [bookId, chUrl],
           ).firstOrNull;
           if (localCh == null) {
+            final effectiveVisited = (!manualRestore &&
+                    bookClearedAt > 0 &&
+                    chVisited > 0 &&
+                    chVisited <= bookClearedAt)
+                ? 0
+                : chVisited;
             db.execute(
               '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
                  VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
@@ -3468,7 +3785,7 @@ class Library extends ChangeNotifier {
                 i,
                 0,
                 chPage,
-                chVisited,
+                effectiveVisited,
                 chFinished,
                 chBookmark,
               ],
@@ -3478,10 +3795,20 @@ class Library extends ChangeNotifier {
             final localVisited = (localCh['visited'] as int?) ?? 0;
             final localFinished = (localCh['finished'] as int?) ?? 0;
             final localBookmark = (localCh['bookmark'] as int?) ?? 0;
+            final localChCleared =
+                manualRestore ? 0 : ((localCh['history_cleared'] as int?) ?? 0);
+            final chClearedAt = max(bookClearedAt, localChCleared);
+            final effectiveChVisited = (!manualRestore &&
+                    chClearedAt > 0 &&
+                    chVisited > 0 &&
+                    chVisited <= chClearedAt)
+                ? 0
+                : chVisited;
             final nextFinished = max(localFinished, chFinished);
             final nextBookmark = max(localBookmark, chBookmark);
-            final nextVisited = max(localVisited, chVisited);
-            final nextPage = chVisited > localVisited ? chPage : localPage;
+            final nextVisited = max(localVisited, effectiveChVisited);
+            final nextPage =
+                effectiveChVisited > localVisited ? chPage : localPage;
             if (nextFinished != localFinished ||
                 nextBookmark != localBookmark ||
                 nextVisited != localVisited ||
@@ -3490,9 +3817,22 @@ class Library extends ChangeNotifier {
                 'UPDATE chapters SET page=?, visited=?, finished=?, bookmark=? WHERE id=?',
                 [nextPage, nextVisited, nextFinished, nextBookmark, localCh['id']],
               );
+              if (nextFinished != localFinished) {
+                db.execute(
+                  '''INSERT INTO chapter_meta(chapter,status_updated) VALUES(?,?)
+                     ON CONFLICT(chapter) DO UPDATE SET status_updated=max(status_updated,excluded.status_updated)''',
+                  [localCh['id'], now],
+                );
+              }
             }
           }
         } else {
+          final effectiveVisited = (!manualRestore &&
+                  bookClearedAt > 0 &&
+                  chVisited > 0 &&
+                  chVisited <= bookClearedAt)
+              ? 0
+              : chVisited;
           db.execute(
             '''INSERT INTO chapters(book,url,name,ordinal,added,page,visited,finished,bookmark)
                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(book,url) DO NOTHING''',
@@ -3503,7 +3843,7 @@ class Library extends ChangeNotifier {
               i,
               0,
               chPage,
-              chVisited,
+              effectiveVisited,
               chFinished,
               chBookmark,
             ],
@@ -3608,6 +3948,8 @@ class Library extends ChangeNotifier {
     bool mergeExisting = false,
     bool importNotes = true,
     bool importTracks = true,
+    bool restoreFavorites = false,
+    bool manualRestore = false,
     bool verifyOriginalUnchanged = true,
   }) async {
     if (!await plan.snapshotFile.exists()) {
@@ -3636,6 +3978,8 @@ class Library extends ChangeNotifier {
           mergeExisting: mergeExisting,
           importNotes: importNotes,
           importTracks: importTracks,
+          restoreFavorites: restoreFavorites,
+          manualRestore: manualRestore,
         ));
     return {
       'backupPath': localBackup.path,
@@ -3662,6 +4006,8 @@ class Library extends ChangeNotifier {
     bool mergeExisting = false,
     bool importNotes = true,
     bool importTracks = true,
+    bool restoreFavorites = false,
+    bool manualRestore = false,
   }) async {
     if (await File(path).exists()) {
       final plan = await createBackupImportPlan(path);
@@ -3671,6 +4017,8 @@ class Library extends ChangeNotifier {
           mergeExisting: mergeExisting,
           importNotes: importNotes,
           importTracks: importTracks,
+          restoreFavorites: restoreFavorites,
+          manualRestore: manualRestore,
           verifyOriginalUnchanged: true,
         );
       } finally {
@@ -3683,6 +4031,8 @@ class Library extends ChangeNotifier {
           mergeExisting: mergeExisting,
           importNotes: importNotes,
           importTracks: importTracks,
+          restoreFavorites: restoreFavorites,
+          manualRestore: manualRestore,
         ));
   }
 
@@ -3778,6 +4128,67 @@ class Library extends ChangeNotifier {
     });
   }
 
+  int _upsertBookWithChaptersInTx(
+    JsonMap info,
+    List<JsonMap> items, {
+    bool favorite = true,
+  }) {
+    final String source = info['source'], url = info['url'];
+    final existed = rows(
+      'SELECT id FROM books WHERE source=? AND url=? AND favorite=1',
+      [source, url],
+    ).isNotEmpty;
+    final now = _now;
+    final fav = favorite ? 1 : 0;
+    final favUpdated = favorite ? now : 0;
+    db.execute(
+        '''INSERT INTO books(source,url,title,cover,favorite,favorite_updated) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(source,url) DO UPDATE SET title=excluded.title,cover=excluded.cover,favorite=${favorite ? '1' : 'books.favorite'},unfavorited=${favorite ? '0' : 'books.unfavorited'},favorite_updated=${favorite ? 'CASE WHEN books.favorite=0 OR books.unfavorited!=0 THEN excluded.favorite_updated ELSE books.favorite_updated END' : 'books.favorite_updated'}''',
+        [source, url, info['title'], info['cover'] ?? '', fav, favUpdated]);
+    final int id =
+        rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
+            .single['id'];
+    if (!existed && favorite) {
+      _assignDefaultCategory(id);
+    }
+    db.execute('UPDATE chapters SET active=0 WHERE book=?', [id]);
+    final time = _now;
+    for (final (index, item) in items.indexed) {
+      db.execute(
+          '''INSERT INTO chapters(book,url,name,ordinal,added) VALUES(?,?,?,?,?)
+        ON CONFLICT(book,url) DO UPDATE SET active=1,ordinal=excluded.ordinal,name=excluded.name''',
+          [id, item['url'], item['name'], index, time]);
+      final number = item['number'];
+      final rawScanlator = item['scanlator'];
+      final scanlator = rawScanlator is String ? rawScanlator : null;
+      final rawUploaded = item['uploaded'];
+      final uploaded = rawUploaded is int
+          ? rawUploaded
+          : rawUploaded is num
+              ? rawUploaded.toInt()
+              : null;
+      if (number != null || scanlator != null || uploaded != null) {
+        db.execute(
+            '''INSERT INTO chapter_meta(chapter,number,scanlator,uploaded)
+               SELECT id,?,coalesce(?,''),coalesce(?,0) FROM chapters WHERE book=? AND url=?
+               ON CONFLICT(chapter) DO UPDATE SET
+                 number=coalesce(excluded.number,chapter_meta.number),
+                 scanlator=CASE WHEN ? IS NOT NULL THEN excluded.scanlator ELSE chapter_meta.scanlator END,
+                 uploaded=CASE WHEN ? IS NOT NULL THEN excluded.uploaded ELSE chapter_meta.uploaded END''',
+            [
+              number,
+              scanlator,
+              uploaded,
+              id,
+              item['url'],
+              scanlator,
+              uploaded,
+            ]);
+      }
+    }
+    return id;
+  }
+
   Future<int> add(JsonMap info, {bool favorite = true}) async {
     final String source = info['source'], url = info['url'];
     final List<JsonMap> items = source == 'local'
@@ -3786,59 +4197,8 @@ class Library extends ChangeNotifier {
                 {'op': 'chapters', 'url': url, 'title': info['title']}) as List)
             .cast<JsonMap>();
     if (items.isEmpty) throw StateError('没有找到章节，保留原有目录');
-    return _transaction(() {
-      final existed = rows(
-        'SELECT id FROM books WHERE source=? AND url=? AND favorite=1',
-        [source, url],
-      ).isNotEmpty;
-      final fav = favorite ? 1 : 0;
-      db.execute(
-          '''INSERT INTO books(source,url,title,cover,favorite) VALUES(?,?,?,?,?)
-        ON CONFLICT(source,url) DO UPDATE SET title=excluded.title,cover=excluded.cover,favorite=${favorite ? '1' : 'books.favorite'},unfavorited=${favorite ? '0' : 'books.unfavorited'}''',
-          [source, url, info['title'], info['cover'] ?? '', fav]);
-      final int id =
-          rows('SELECT id FROM books WHERE source=? AND url=?', [source, url])
-              .single['id'];
-      if (!existed && favorite) {
-        _assignDefaultCategory(id);
-      }
-      db.execute('UPDATE chapters SET active=0 WHERE book=?', [id]);
-      final time = _now;
-      for (final (index, item) in items.indexed) {
-        db.execute(
-            '''INSERT INTO chapters(book,url,name,ordinal,added) VALUES(?,?,?,?,?)
-          ON CONFLICT(book,url) DO UPDATE SET active=1,ordinal=excluded.ordinal,name=excluded.name''',
-            [id, item['url'], item['name'], index, time]);
-        final number = item['number'];
-        final rawScanlator = item['scanlator'];
-        final scanlator = rawScanlator is String ? rawScanlator : null;
-        final rawUploaded = item['uploaded'];
-        final uploaded = rawUploaded is int
-            ? rawUploaded
-            : rawUploaded is num
-                ? rawUploaded.toInt()
-                : null;
-        if (number != null || scanlator != null || uploaded != null) {
-          db.execute(
-              '''INSERT INTO chapter_meta(chapter,number,scanlator,uploaded)
-                 SELECT id,?,coalesce(?,''),coalesce(?,0) FROM chapters WHERE book=? AND url=?
-                 ON CONFLICT(chapter) DO UPDATE SET
-                   number=coalesce(excluded.number,chapter_meta.number),
-                   scanlator=CASE WHEN ? IS NOT NULL THEN excluded.scanlator ELSE chapter_meta.scanlator END,
-                   uploaded=CASE WHEN ? IS NOT NULL THEN excluded.uploaded ELSE chapter_meta.uploaded END''',
-              [
-                number,
-                scanlator,
-                uploaded,
-                id,
-                item['url'],
-                scanlator,
-                uploaded,
-              ]);
-        }
-      }
-      return id;
-    });
+    return _transaction(
+        () => _upsertBookWithChaptersInTx(info, items, favorite: favorite));
   }
 
   Future<List<JsonMap>> pages(JsonMap book, JsonMap ch) async {
@@ -3931,14 +4291,20 @@ class Library extends ChangeNotifier {
   }
 
   Future<({Uint8List bytes, String filePath})> imageWithPath(
-      JsonMap book, JsonMap ch, JsonMap page, int index) async {
+      JsonMap book, JsonMap ch, JsonMap page, int index,
+      {bool useCache = true}) async {
     if (page['offline'] != null) {
       final chapterId = ch['id'] is int ? ch['id'] as int : null;
       if (chapterId != null) beginChapterRead(chapterId);
       try {
         if (page['entry'] != null) {
-          return await imageWithPath(const {'source': 'local'},
-              {'url': page['offline']}, {'url': page['entry']}, index);
+          return await imageWithPath(
+            const {'source': 'local'},
+            {'url': page['offline']},
+            {'url': page['entry']},
+            index,
+            useCache: useCache,
+          );
         }
         final String offlinePath = page['offline'] as String;
         final file = File(offlinePath);
@@ -3959,6 +4325,9 @@ class Library extends ChangeNotifier {
       final bytes = await _readAsync(path, name);
       if (Directory(path).existsSync()) {
         return (bytes: bytes, filePath: name);
+      }
+      if (!useCache) {
+        return (bytes: bytes, filePath: '');
       }
       final key = _localArchiveImageKey(path, name);
       final fileName = 'local-$key.img';
@@ -3988,6 +4357,10 @@ class Library extends ChangeNotifier {
                 ? cachePath
                 : '',
       );
+    }
+    if (!useCache) {
+      final bytes = await image(book, ch, page, index, useCache: false);
+      return (bytes: bytes, filePath: '');
     }
     final key = _onlineImageKey(book, ch, page, index);
     final bytes = await image(book, ch, page, index);
@@ -4200,7 +4573,6 @@ class Library extends ChangeNotifier {
     JsonMap page,
     int index,
   ) async {
-    await _imageDecodeSemaphore.acquire();
     try {
       final codec = isAvifBytes(data)
           ? await decodeAvifToCodec(data)
@@ -4224,10 +4596,11 @@ class Library extends ChangeNotifier {
         } catch (_) {}
       }
       throw FormatException('第 ${index + 1} 页无法解码，下载未保存');
-    } finally {
-      _imageDecodeSemaphore.release();
     }
   }
+
+  final downloadProgress = ValueNotifier<int>(0);
+  Timer? _progressTimer;
 
   void _updateDownloadProgress(int chapterId, double nextProgress) {
     final clamped = nextProgress.clamp(0.0, 1.0);
@@ -4237,7 +4610,12 @@ class Library extends ChangeNotifier {
         t.progress = clamped;
       }
     }
-    if (!_disposed) notifyListeners();
+    // Only progress widgets need page updates. Queue state changes stay immediate.
+    if (_disposed || _progressTimer != null) return;
+    _progressTimer = Timer(const Duration(milliseconds: 150), () {
+      _progressTimer = null;
+      downloadProgress.value++;
+    });
   }
 
   Future<bool> _tryStreamingDownload({
@@ -4257,6 +4635,24 @@ class Library extends ChangeNotifier {
                 stage.resolveSymbolicLinksSync()))) {
       return false;
     }
+    final sourceId = book['source'].toString();
+    final resolved = await _pluginLock.synchronized(() async {
+      final row =
+          rows('SELECT jar FROM sources WHERE id=?', [sourceId]).firstOrNull;
+      if (row == null) return null;
+      final runtime = _runtime;
+      final jar = row['jar'] as String;
+      if (_stopping.contains(jar) || _stopping.contains(runtime)) {
+        throw StateError('插件正在停用');
+      }
+      final state = secret('session.$sourceId');
+      return (
+        jar: jar,
+        runtime: runtime,
+        profileId: option('profile.$sourceId', '0'),
+        sessionState: state.isEmpty ? null : jsonDecode(state) as JsonMap,
+      );
+    });
     final taskId =
         'ch-$chapterId-${DateTime.now().microsecondsSinceEpoch}-${Random().nextInt(1 << 20)}';
     final pagesPayload = <JsonMap>[
@@ -4269,12 +4665,16 @@ class Library extends ChangeNotifier {
     ];
     try {
       await host.dlEnqueue(
-        source: book['source'].toString(),
+        source: sourceId,
         taskId: taskId,
         outputDir: stage.path,
         pages: pagesPayload,
         maxChapters: effectiveDownloadChapters,
         maxGlobalImages: effectiveGlobalImageConcurrency,
+        jar: resolved?.jar,
+        runtime: resolved?.runtime,
+        profileId: resolved?.profileId ?? '0',
+        session: resolved == null ? null : () => resolved.sessionState,
       );
     } catch (e) {
       if (_isUnsupportedStreamingError(e) ||
@@ -4285,11 +4685,11 @@ class Library extends ChangeNotifier {
     }
 
     var lastReportedCompleted = -1;
-    var activeUpdated = false;
+    var streamingActive = true;
+    _activeStreamingChapters++;
     try {
       while (true) {
         if (_disposed || _cancelledDownloads.contains(chapterId)) {
-          unawaited(host.dlCancel(taskId).catchError((_) => <String, dynamic>{}));
           throw const _DownloadCancelled();
         }
         final status = await host.dlStatus(taskId);
@@ -4303,7 +4703,6 @@ class Library extends ChangeNotifier {
           status['globalPeakRequests'] ?? status['peakRequests'],
         );
         _activeStreamingImageRequests = globalActive;
-        activeUpdated = true;
         if (globalPeak > _peakStreamingImageRequests) {
           _peakStreamingImageRequests = globalPeak;
         }
@@ -4312,17 +4711,21 @@ class Library extends ChangeNotifier {
           _updateDownloadProgress(chapterId, .85 * completed / total);
         }
         if (state == 'not_found') {
+          streamingActive = false;
           // The worker restarted or dropped this job. Retry via page requests.
           _updateDownloadProgress(chapterId, 0);
           return false;
         }
         if (state == 'completed') {
+          streamingActive = false;
           break;
         }
         if (state == 'cancelled') {
+          streamingActive = false;
           throw const _DownloadCancelled();
         }
         if (state == 'failed') {
+          streamingActive = false;
           final rawErrors = status['errors'];
           final errors = switch (rawErrors) {
             List list => list
@@ -4342,33 +4745,48 @@ class Library extends ChangeNotifier {
         if (state != 'queued' && state != 'running') {
           throw StateError('下载器返回未知任务状态：$state');
         }
-        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
       }
 
       for (var i = 0; i < list.length; i++) {
         if (_disposed || _cancelledDownloads.contains(chapterId)) {
           throw const _DownloadCancelled();
         }
-        final imgFile = File(p.join(stage.path, '$i.img'));
-        if (!imgFile.existsSync()) {
-          throw FormatException('第 ${i + 1} 页文件缺失，下载未保存');
-        }
-        final data = await imgFile.readAsBytes();
-        if (data.isEmpty) {
-          throw FormatException('第 ${i + 1} 页文件为空，下载未保存');
-        }
-        await _validateImageBytes(data, book, ch, list[i], i);
-        if (cbzExts != null) {
-          final ext = _sniffImageExtension(data);
-          if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
-          cbzExts[i] = ext;
-        }
+        // Reserve a decode slot before loading a potentially large image.
+        await _imageDecodeSemaphore.withPermit(() async {
+          if (_disposed || _cancelledDownloads.contains(chapterId)) {
+            throw const _DownloadCancelled();
+          }
+          final imgFile = File(p.join(stage.path, '$i.img'));
+          if (!await imgFile.exists()) {
+            throw FormatException('第 ${i + 1} 页文件缺失，下载未保存');
+          }
+          final data = await imgFile.readAsBytes();
+          if (data.isEmpty) {
+            throw FormatException('第 ${i + 1} 页文件为空，下载未保存');
+          }
+          await _validateImageBytes(data, book, ch, list[i], i);
+          if (cbzExts != null) {
+            final ext = _sniffImageExtension(data);
+            if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
+            cbzExts[i] = ext;
+          }
+        });
       }
       _completedPages += list.length;
       _updateDownloadProgress(chapterId, .90);
       return true;
     } finally {
-      if (activeUpdated) {
+      if (streamingActive && !_disposed && host.hasActiveWorker) {
+        try {
+          await host
+              .dlCancel(taskId)
+              .timeout(const Duration(seconds: 3))
+              .catchError((_) => <String, dynamic>{});
+        } catch (_) {}
+      }
+      _activeStreamingChapters = max(0, _activeStreamingChapters - 1);
+      if (_activeStreamingChapters == 0) {
         _activeStreamingImageRequests = 0;
       }
     }
@@ -4444,6 +4862,17 @@ class Library extends ChangeNotifier {
 
       reportRoute(
           adapter != null && !useExternal ? '未找到 $label，使用内置下载' : '正在下载图片');
+      // Create one placeholder at a time per active chapter. Only verified
+      // pages contribute to progress, and the stage stays private until commit.
+      for (var i = 0; i < list.length; i++) {
+        if (_disposed || _cancelledDownloads.contains(id)) {
+          throw const _DownloadCancelled();
+        }
+        await File(p.join(staging.path, '$i.img')).create(exclusive: true);
+      }
+      if (_disposed || _cancelledDownloads.contains(id)) {
+        throw const _DownloadCancelled();
+      }
       final handledByStreaming = await _tryStreamingDownload(
         chapterId: id,
         book: book,
@@ -4473,7 +4902,6 @@ class Library extends ChangeNotifier {
             if (i >= list.length) return;
             final page = list[i];
             try {
-              late Uint8List data;
               var retries = 0;
               while (true) {
                 await _globalImageSemaphore.acquire();
@@ -4484,14 +4912,40 @@ class Library extends ChangeNotifier {
                     firstError ??= const _DownloadCancelled();
                     return;
                   }
-                  data = await image(book, ch, page, i, useCache: false);
-                  break;
-                } catch (e) {
-                  retryDelay = _extractRateLimitRetryDelay(e);
-                  if (retryDelay == null || retries >= 3) {
-                    rethrow;
+                  // Keep the permit until the bytes are decoded and persisted.
+                  // Otherwise 12 chapters can retain 12 times the global limit.
+                  late Uint8List data;
+                  try {
+                    data = await image(book, ch, page, i, useCache: false);
+                  } catch (e) {
+                    retryDelay = _extractRateLimitRetryDelay(e);
+                    if (retryDelay == null || retries >= 3) rethrow;
+                    retries++;
                   }
-                  retries++;
+                  if (retryDelay == null) {
+                    if (firstError != null) return;
+                    if (_disposed || _cancelledDownloads.contains(id)) {
+                      firstError ??= const _DownloadCancelled();
+                      return;
+                    }
+                    await _imageDecodeSemaphore.withPermit(
+                        () => _validateImageBytes(data, book, ch, page, i));
+                    if (firstError != null) return;
+                    if (_disposed || _cancelledDownloads.contains(id)) {
+                      firstError ??= const _DownloadCancelled();
+                      return;
+                    }
+                    await File(p.join(staging.path, '$i.img')).writeAsBytes(data, flush: true);
+                    if (cbzExts != null) {
+                      final ext = _sniffImageExtension(data);
+                      if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
+                      cbzExts[i] = ext;
+                    }
+                    completed++;
+                    _completedPages++;
+                    _updateDownloadProgress(id, .90 * completed / list.length);
+                    break;
+                  }
                 } finally {
                   _globalImageSemaphore.release();
                 }
@@ -4502,26 +4956,6 @@ class Library extends ChangeNotifier {
                 }
                 await Future<void>.delayed(retryDelay);
               }
-              if (firstError != null) return;
-              if (_disposed || _cancelledDownloads.contains(id)) {
-                firstError ??= const _DownloadCancelled();
-                return;
-              }
-              await _validateImageBytes(data, book, ch, page, i);
-              if (firstError != null) return;
-              if (_disposed || _cancelledDownloads.contains(id)) {
-                firstError ??= const _DownloadCancelled();
-                return;
-              }
-              await File(p.join(staging.path, '$i.img')).writeAsBytes(data, flush: true);
-              if (cbzExts != null) {
-                final ext = _sniffImageExtension(data);
-                if (ext == '.img') throw const FormatException('无法识别 CBZ 图片格式');
-                cbzExts[i] = ext;
-              }
-              completed++;
-              _completedPages++;
-              _updateDownloadProgress(id, .90 * completed / list.length);
             } catch (e, st) {
               firstError ??= e;
               firstStack ??= st;
@@ -4661,6 +5095,11 @@ class Library extends ChangeNotifier {
     }
   }
 
+  void checkpoint() {
+    if (_disposed) return;
+    db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
@@ -4668,6 +5107,8 @@ class Library extends ChangeNotifier {
     _unregisterLabsResetHook?.call();
     _unregisterLabsResetHook = null;
     _timer?.cancel();
+    _progressTimer?.cancel();
+    downloadProgress.dispose();
     _scheduledCoverBatches.clear();
     for (final queue in _pendingCovers.values) {
       for (final req in queue) {
@@ -4677,9 +5118,21 @@ class Library extends ChangeNotifier {
       }
     }
     _pendingCovers.clear();
+    _pluginOpQueue.clear();
+    _pluginOps.clear();
+    _pluginOpFutures.clear();
+    for (final completer in _pluginOpCompleters.values.toList()) {
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('已关闭'));
+      }
+    }
+    _pluginOpCompleters.clear();
     _clearCoverMemoryCache();
     _clearPageMemoryCache();
     unawaited(host.close());
+    try {
+      db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch (_) {}
     db.dispose();
     super.dispose();
   }

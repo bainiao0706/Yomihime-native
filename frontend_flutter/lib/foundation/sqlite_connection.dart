@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:sqlite3/sqlite3.dart';
@@ -36,6 +37,17 @@ Future<T> withDatabase<T>(
   }
 }
 
+/// Builds a standalone SQLite file including committed WAL frames, even if
+/// another connection holds an older read transaction.
+void snapshotDatabase(String source, String target) {
+  final db = openSqliteDatabase(source, mode: OpenMode.readOnly);
+  try {
+    db.execute('VACUUM INTO ?', [target]);
+  } finally {
+    db.dispose();
+  }
+}
+
 class DatabaseGateway {
   DatabaseGateway._();
 
@@ -58,6 +70,13 @@ class DatabaseGateway {
     final done = Completer<void>();
     _tail = done.future;
     return previous.then((_) => op()).whenComplete(done.complete);
+  }
+
+  Future<void> checkpoint(String path) async {
+    if (!await File(path).exists()) return;
+    await isolateOp(path, (db) {
+      db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+    });
   }
 
   Future<T> runExclusive<T>(Future<T> Function() op) async {

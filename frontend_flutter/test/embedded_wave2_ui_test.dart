@@ -517,7 +517,9 @@ void main() {
     await tester.tap(find.text('相关推荐'));
     await tester.pumpAndSettle();
     expect(fakeHost.searches, 0);
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await pumpRealIo(tester);
     await tester.pumpAndSettle();
     expect(fakeHost.searches, greaterThan(0));
@@ -753,6 +755,9 @@ void main() {
         scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
+      if (link == '更新日历') {
+        expect(find.text('相关推荐'), findsNothing);
+      }
       await tester.tap(find.text(link).first);
       await pumpRealIo(tester);
       await tester.pumpAndSettle();

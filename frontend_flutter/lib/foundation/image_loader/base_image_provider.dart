@@ -84,7 +84,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
 
       if (data!.isEmpty) {
         _removeCache(key.key);
-        await CacheManager().delete(this.key);
+        await deleteCache();
         throw Exception("Empty image data");
       }
 
@@ -107,7 +107,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
             return codec;
           } catch (fallbackError) {
             _removeCache(key.key);
-            await CacheManager().delete(this.key);
+            await deleteCache();
             throw Exception('$msg (引擎回退错误: $fallbackError)');
           }
         }
@@ -131,7 +131,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
           'ImageDecode',
           '图片解码失败 (${data.length}B, header=[$headerHex]): $e',
         );
-        await CacheManager().delete(this.key);
+        await deleteCache();
         Object error = e;
         if (data.length < 2 * 1024) {
           // data is too short, it's likely that the data is text, not image
@@ -198,6 +198,12 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   Future<Uint8List> load(StreamController<ImageChunkEvent> chunkEvents);
 
   String get key;
+
+  /// Key used for disk cache lookup/eviction in [CacheManager].
+  String get cacheKey => key;
+
+  /// Deletes the backing disk cache entry for this image provider.
+  Future<void> deleteCache() => CacheManager().delete(cacheKey);
 
   @override
   bool operator ==(Object other) {

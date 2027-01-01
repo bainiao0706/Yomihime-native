@@ -298,13 +298,9 @@ extension Catalog on Library {
         db.execute('DELETE FROM repositories WHERE url=?', [url]);
         db.execute('DELETE FROM options WHERE key=?', ['repo.signers.$url']);
         final prefix = 'pkg.signers.$url::';
-        final escapedPrefix = prefix
-            .replaceAll(r'\', r'\\')
-            .replaceAll('%', r'\%')
-            .replaceAll('_', r'\_');
         db.execute(
-          "DELETE FROM options WHERE key LIKE ? ESCAPE '\\'",
-          ['$escapedPrefix%'],
+          'DELETE FROM options WHERE substr(key, 1, length(?)) = ?',
+          [prefix, prefix],
         );
       });
   void autoUpdate(String url, bool enabled) => _transaction(() => db.execute(
@@ -1499,7 +1495,8 @@ extension Catalog on Library {
     final targetSource = ((book['source'] as String?) ?? '').trim();
     final targetUrl = ((book['url'] as String?) ?? '').trim();
     final targetTitle = (book['title'] as String?) ?? '';
-    final targetFeatures = _titleFeatures(targetTitle);
+    final targetTitleTokens = _meaningfulRecTokens(targetTitle);
+    final targetTitleWords = _significantRecWords(targetTitle);
     final memberships = _loadMembershipByBook();
     final hiddenCats =
         hiddenCategoriesUnlocked ? const <String>{} : _hiddenCategories();
@@ -1508,25 +1505,84 @@ extension Catalog on Library {
         : const <String>{};
     final targetMeta =
         targetId != null ? bookMeta(targetId) : const <String, dynamic>{};
-    final rawTargetAuthor = book['author'] ?? targetMeta['author'];
-    final targetAuthor =
-        (rawTargetAuthor is String ? rawTargetAuthor : '').trim().toLowerCase();
-    final rawTargetArtist = book['artist'] ?? targetMeta['artist'];
-    final targetArtist =
-        (rawTargetArtist is String ? rawTargetArtist : '').trim().toLowerCase();
+
+    final rawTargetAuthor = (book['author'] ?? targetMeta['author'] ?? '').toString();
+    final rawTargetArtist = (book['artist'] ?? targetMeta['artist'] ?? '').toString();
+    final targetCreators = {
+      ..._splitCreators(rawTargetAuthor),
+      ..._splitCreators(rawTargetArtist),
+    };
+    final targetDesc = (book['description'] ?? targetMeta['description'] ?? '').toString();
+    final targetDescTokens = _meaningfulRecTokens(targetDesc);
+    final rawTargetGenres = book['genres'] is List
+        ? (book['genres'] as List).map((e) => e.toString())
+        : _parseRecGenres(targetMeta['genres']);
+    final targetTags = <String, String>{};
+    for (final g in rawTargetGenres) {
+      final norm = _normalizeRecTag(g);
+      if (norm != null) targetTags.putIfAbsent(norm, () => g.trim());
+    }
+
     final hideNsfw = !showNsfw;
     final adultSources = hideNsfw ? _adultSourceIds() : const <String>{};
     final genresByBook =
         hideNsfw ? _loadGenresByBook() : const <int, List<String>>{};
 
     final metaByBook = <int, JsonMap>{};
+    final normTagsByBook = <int, Set<String>>{};
+    final tagDocFreq = <String, int>{};
     for (final row in rows(
-        "SELECT book, author, artist FROM book_meta WHERE author != '' OR artist != ''")) {
+        'SELECT book, author, artist, genres, description, status FROM book_meta')) {
       final bookId = row['book'];
-      if (bookId is int) metaByBook[bookId] = row;
+      if (bookId is! int) continue;
+      metaByBook[bookId] = row;
+      final parsed = _parseRecGenres(row['genres']);
+      final normSet = <String>{};
+      for (final g in parsed) {
+        final norm = _normalizeRecTag(g);
+        if (norm != null) normSet.add(norm);
+      }
+      if (normSet.isNotEmpty) {
+        normTagsByBook[bookId] = normSet;
+        for (final t in normSet) {
+          tagDocFreq[t] = (tagDocFreq[t] ?? 0) + 1;
+        }
+      }
     }
 
+    // Read chapter counts so unread works get a light discovery tie-breaker.
+    final readByBook = <int, int>{};
+    for (final row in rows(
+        'SELECT book, SUM(CASE WHEN finished=1 OR page>0 THEN 1 ELSE 0 END) AS read_n FROM chapters GROUP BY book')) {
+      final bId = row['book'];
+      final n = row['read_n'];
+      if (bId is int && n is int) readByBook[bId] = n;
+    }
+
+    // Compute category sizes to skip catch-all default categories in real libraries.
+    final allBooksCount = books.length;
+    final catDocFreq = <String, int>{};
+    for (final m in memberships.values) {
+      for (final cat in m) {
+        catDocFreq[cat] = (catDocFreq[cat] ?? 0) + 1;
+      }
+    }
+    final skipCatchAllCats = allBooksCount >= 12;
+    final idfDenom = max(1, normTagsByBook.length);
+    double tagIdf(String tag) {
+      final df = tagDocFreq[tag] ?? 0;
+      return log((idfDenom + 1) / (df + 1)) + 1.0;
+    }
+
+    var targetTagNormSq = 0.0;
+    for (final t in targetTags.keys) {
+      final w = tagIdf(t);
+      targetTagNormSq += w * w;
+    }
+    final targetTagNorm = sqrt(targetTagNormSq);
+
     final scored = <JsonMap>[];
+    final fallbackSameSource = <JsonMap>[];
     for (final candidate in books) {
       if (hideNsfw && _isBookNsfw(candidate, genresByBook, adultSources)) {
         continue;
@@ -1548,64 +1604,135 @@ extension Catalog on Library {
         continue;
       }
 
-      var score = 0.0;
+      var contentScore = 0.0;
       final reasons = <String>[];
-
-      if (targetSource.isNotEmpty && cSource == targetSource) {
-        score += 2.0;
-        reasons.add('同图源');
-      }
-
-      if (targetCats.isNotEmpty && cId != null) {
-        final cCats = memberships[cId] ?? const <String>{};
-        final shared = targetCats
-            .intersection(cCats)
-            .where((cat) => !hiddenCats.contains(cat))
-            .toList()
-          ..sort();
-        if (shared.isNotEmpty) {
-          score += shared.length * 3.0;
-          reasons.add('同分类：${shared.join('、')}');
-        }
-      }
-
+      final cMeta = cId != null ? metaByBook[cId] : null;
       final cTitle = (candidate['title'] as String?) ?? '';
-      final cFeatures = _titleFeatures(cTitle);
-      if (targetFeatures.isNotEmpty && cFeatures.isNotEmpty) {
-        final overlap = targetFeatures.intersection(cFeatures).length;
-        if (overlap > 0) {
-          final denom = targetFeatures.length < cFeatures.length
-              ? targetFeatures.length
-              : cFeatures.length;
-          final bonus = ((overlap / denom).clamp(0.0, 1.0)) * 5.0;
-          score += bonus;
-          reasons.add('标题相似');
-        }
-      }
 
-      if ((targetAuthor.isNotEmpty || targetArtist.isNotEmpty) && cId != null) {
-        final cMeta = metaByBook[cId];
-        final cAuthor =
-            ((cMeta?['author'] as String?) ?? '').trim().toLowerCase();
-        final cArtist =
-            ((cMeta?['artist'] as String?) ?? '').trim().toLowerCase();
-        if ((targetAuthor.isNotEmpty && targetAuthor == cAuthor) ||
-            (targetArtist.isNotEmpty && targetArtist == cArtist)) {
-          score += 2.0;
+      // 1. Author / artist overlap (strongest signal).
+      if (targetCreators.isNotEmpty && cMeta != null) {
+        final cCreators = {
+          ..._splitCreators((cMeta['author'] ?? '').toString()),
+          ..._splitCreators((cMeta['artist'] ?? '').toString()),
+        };
+        if (targetCreators.intersection(cCreators).isNotEmpty) {
+          contentScore += 10.0;
           reasons.add('同作者/画师');
         }
       }
 
-      if (score <= 0) continue;
-      scored.add({
-        'id': cId,
-        'title': cTitle,
-        'cover': candidate['cover'] ?? '',
-        'source': cSource,
-        'reason': reasons.join(' · '),
-        'score': score,
-        'book': candidate,
-      });
+      // 2. IDF-weighted genre/tag cosine similarity.
+      if (targetTags.isNotEmpty && cId != null) {
+        final cTags = normTagsByBook[cId];
+        if (cTags != null && cTags.isNotEmpty) {
+          final sharedTags = targetTags.keys.where(cTags.contains).toList();
+          if (sharedTags.isNotEmpty) {
+            var dot = 0.0;
+            var cNormSq = 0.0;
+            for (final t in cTags) {
+              final w = tagIdf(t);
+              cNormSq += w * w;
+              if (targetTags.containsKey(t)) dot += w * w;
+            }
+            final cNorm = sqrt(cNormSq);
+            final cosine = (targetTagNorm > 0 && cNorm > 0)
+                ? (dot / (targetTagNorm * cNorm)).clamp(0.0, 1.0)
+                : 0.0;
+            sharedTags.sort((a, b) => tagIdf(b).compareTo(tagIdf(a)));
+            final overlapBonus = min(4.0, sharedTags.length * 1.2);
+            contentScore += cosine * 12.0 + overlapBonus;
+            final labels =
+                sharedTags.take(2).map((t) => targetTags[t] ?? t).join('、');
+            reasons.add('题材：$labels');
+          }
+        }
+      }
+
+      // 3. Synopsis / description meaningful keyword overlap.
+      if (targetDescTokens.length >= 3 && cMeta != null) {
+        final cDescTokens =
+            _meaningfulRecTokens((cMeta['description'] ?? '').toString());
+        if (cDescTokens.length >= 3) {
+          final descOverlap = targetDescTokens.intersection(cDescTokens).length;
+          if (descOverlap >= 3) {
+            final dice =
+                (2.0 * descOverlap) / (targetDescTokens.length + cDescTokens.length);
+            if (dice >= 0.08) {
+              contentScore += min(5.0, dice * 18.0);
+              reasons.add('简介相似');
+            }
+          }
+        }
+      }
+
+      // 4. Stricter title similarity (rejects weak single generic bigram hits).
+      if (targetTitleTokens.isNotEmpty) {
+        final cTitleTokens = _meaningfulRecTokens(cTitle);
+        final cTitleWords = _significantRecWords(cTitle);
+        final overlap = targetTitleTokens.intersection(cTitleTokens).length;
+        final sharedWord =
+            targetTitleWords.intersection(cTitleWords).isNotEmpty;
+        if (overlap >= 2 || sharedWord) {
+          final denom = targetTitleTokens.length + cTitleTokens.length;
+          final dice = denom > 0 ? (2.0 * overlap) / denom : 0.0;
+          if (dice >= 0.14 || sharedWord) {
+            contentScore += min(4.5, max(1.2, dice * 6.5));
+            reasons.add('标题相似');
+          }
+        }
+      }
+
+      // 5. Shared user category (skip catch-all categories in real libraries).
+      if (targetCats.isNotEmpty && cId != null) {
+        final cCats = memberships[cId] ?? const <String>{};
+        final shared = targetCats
+            .intersection(cCats)
+            .where((cat) =>
+                !hiddenCats.contains(cat) &&
+                (!skipCatchAllCats ||
+                    (catDocFreq[cat] ?? 0) <= allBooksCount * 0.6))
+            .toList()
+          ..sort();
+        if (shared.isNotEmpty) {
+          contentScore += shared.length * 2.5;
+          reasons.add('同分类：${shared.join('、')}');
+        }
+      }
+
+      final sameSource = targetSource.isNotEmpty && cSource == targetSource;
+      final unread = cId != null && (readByBook[cId] ?? 0) == 0;
+
+      if (contentScore > 0) {
+        var finalScore = contentScore;
+        if (sameSource) {
+          finalScore += 0.4;
+          reasons.add('同图源');
+        }
+        if (unread) {
+          finalScore += 0.5;
+        }
+        scored.add({
+          'id': cId,
+          'title': cTitle,
+          'cover': candidate['cover'] ?? '',
+          'source': cSource,
+          'reason': reasons.join(' · '),
+          'score': finalScore,
+          'fallback': false,
+          'book': candidate,
+        });
+      } else if (sameSource && unread && allBooksCount >= 8) {
+        fallbackSameSource.add({
+          'id': cId,
+          'title': cTitle,
+          'cover': candidate['cover'] ?? '',
+          'source': cSource,
+          'reason': '同图源补充',
+          'score': 0.2,
+          'fallback': true,
+          'book': candidate,
+        });
+      }
     }
 
     scored.sort((a, b) {
@@ -1613,6 +1740,13 @@ extension Catalog on Library {
       if (scoreCmp != 0) return scoreCmp;
       return ((b['id'] as int?) ?? 0).compareTo((a['id'] as int?) ?? 0);
     });
+
+    // Only append a tiny same-source fallback when real content matches are sparse.
+    if (scored.length < 3 && fallbackSameSource.isNotEmpty && allBooksCount >= 8) {
+      fallbackSameSource.sort(
+          (a, b) => ((b['id'] as int?) ?? 0).compareTo((a['id'] as int?) ?? 0));
+      scored.addAll(fallbackSameSource.take(min(4, max(0, limit - scored.length))));
+    }
     return scored.take(limit).toList();
   }
 
@@ -2191,71 +2325,108 @@ extension Catalog on Library {
     bool keepTargetProgressOnConflict = true,
   }) async {
     final oldBook = rows(
-      'SELECT id, favorite, unfavorited FROM books WHERE id=?',
+      'SELECT id, favorite, unfavorited, favorite_updated FROM books WHERE id=?',
       [oldBookId],
     ).firstOrNull;
     if (oldBook == null) {
       throw StateError('原漫画不存在：$oldBookId');
     }
-    final oldFavoriteBefore = (oldBook['favorite'] as int?) ?? 1;
-    final oldUnfavoritedBefore = (oldBook['unfavorited'] as int?) ?? 0;
-    final targetSource = newBookInfo['source'] as String?;
-    final targetUrl = newBookInfo['url'] as String?;
-    final existingTarget = (targetSource != null && targetUrl != null)
-        ? rows(
-            'SELECT id, favorite, unfavorited FROM books WHERE source=? AND url=?',
-            [targetSource, targetUrl],
-          ).firstOrNull
-        : null;
-    final defCatBeforeAdd = defaultCategory;
-    final addedDefaultCategory = (existingTarget == null &&
-            defCatBeforeAdd.isNotEmpty &&
-            categories.contains(defCatBeforeAdd))
-        ? defCatBeforeAdd
-        : '';
-
-    final newBookId = await add(newBookInfo, favorite: true);
-    if (newBookId == oldBookId) return newBookId;
+    final targetSource = newBookInfo['source'] as String;
+    final targetUrl = newBookInfo['url'] as String;
+    final List<JsonMap> targetChapters = targetSource == 'local'
+        ? await _scanAsync(targetUrl)
+        : (await _call(targetSource, {
+            'op': 'chapters',
+            'url': targetUrl,
+            'title': newBookInfo['title'],
+          }) as List)
+            .cast<JsonMap>();
+    if (targetChapters.isEmpty) throw StateError('没有找到章节，保留原有目录');
+    if (_disposed) throw StateError('Library disposed');
 
     JsonMap? snapshotTrack(int bookId, String svc) {
       final t = serviceTrack(bookId, svc);
       if (t == null) return null;
       final hasMeta = _hasStoredMeta(bookId, svc);
       final progress = serviceTrackProgress(bookId, svc);
-      return {
+      final entry = <String, dynamic>{
         'media': t['media'],
         'synced': t['synced'],
         'syncedProgress': progress,
-        'title': t['title'],
+        'title': t['title'] ?? '',
         'hasMeta': hasMeta,
-        if (hasMeta) ...{
-          'status': t['status'],
-          'score': t['score'],
-          'startDate': t['startDate'],
-          'finishDate': t['finishDate'],
-          'private': t['private'],
-        },
       };
+      if (hasMeta) {
+        final rawMeta = svc == 'anilist'
+            ? _readJsonOption('track.anilist.meta.$bookId')
+            : _readJsonOption('track.$svc.$bookId');
+        if (rawMeta.containsKey('status')) {
+          final st = _normalizeOptionalStatus(rawMeta['status']);
+          if (st.isNotEmpty) entry['status'] = st;
+        }
+        if (rawMeta.containsKey('score')) {
+          entry['score'] = _asScore(rawMeta['score']);
+        }
+        if (rawMeta.containsKey('startDate')) {
+          entry['startDate'] = _normalizeDate(rawMeta['startDate']);
+        }
+        if (rawMeta.containsKey('finishDate')) {
+          entry['finishDate'] = _normalizeDate(rawMeta['finishDate']);
+        }
+        if (rawMeta.containsKey('private')) {
+          entry['private'] = rawMeta['private'] == true;
+        }
+      }
+      return entry;
     }
 
-    final oldTrackSnapshot = <String, JsonMap?>{
-      for (final svc in kTrackerServices) svc: snapshotTrack(oldBookId, svc),
-    };
-    final targetTrackSnapshot = <String, JsonMap?>{
-      for (final svc in kTrackerServices) svc: snapshotTrack(newBookId, svc),
-    };
+    return _transaction(() {
+      final existingTarget = rows(
+        'SELECT id FROM books WHERE source=? AND url=?',
+        [targetSource, targetUrl],
+      ).firstOrNull;
+      final defCatBeforeAdd = defaultCategory;
+      final addedDefaultCategory = (existingTarget == null &&
+              defCatBeforeAdd.isNotEmpty &&
+              categories.contains(defCatBeforeAdd))
+          ? defCatBeforeAdd
+          : '';
 
-    try {
-      return await Future.sync(() => _transaction(() {
-        if (migrateCategories) {
+      final newBookId = _upsertBookWithChaptersInTx(
+        newBookInfo,
+        targetChapters,
+        favorite: true,
+      );
+      if (newBookId == oldBookId) return newBookId;
+
+      final oldTrackSnapshot = <String, JsonMap?>{
+        for (final svc in kTrackerServices) svc: snapshotTrack(oldBookId, svc),
+      };
+      final targetTrackSnapshot = <String, JsonMap?>{
+        for (final svc in kTrackerServices) svc: snapshotTrack(newBookId, svc),
+      };
+
+      if (migrateCategories) {
           final oldCats = rows(
             'SELECT category FROM membership WHERE book=?',
             [oldBookId],
           );
+          final copiedCats = <String>{};
           for (final row in oldCats) {
+            final cat = row['category'] as String?;
+            if (cat == null || cat.isEmpty) continue;
+            copiedCats.add(cat);
             db.execute(
               'INSERT OR IGNORE INTO membership(book,category) VALUES(?,?)',
-              [newBookId, row['category']],
+              [newBookId, cat],
+            );
+          }
+          if (addedDefaultCategory.isNotEmpty &&
+              copiedCats.isNotEmpty &&
+              !copiedCats.contains(addedDefaultCategory)) {
+            db.execute(
+              'DELETE FROM membership WHERE book=? AND category=?',
+              [newBookId, addedDefaultCategory],
             );
           }
         }
@@ -2506,67 +2677,38 @@ extension Catalog on Library {
             final oldTrack = oldTrackSnapshot[svc];
             if (oldTrack == null) continue;
             final targetTrack = targetTrackSnapshot[svc];
-            if (targetTrack == null || !keepTargetProgressOnConflict) {
+            final migratedToTarget =
+                targetTrack == null || !keepTargetProgressOnConflict;
+            if (migratedToTarget) {
               _writeServiceTrackInTx(newBookId, svc, oldTrack);
             }
             if (removeOriginal) {
-              _deleteServiceTrackInTx(oldBookId, svc);
+              var preserveOldTrack = false;
+              if (targetTrack != null && keepTargetProgressOnConflict) {
+                final oldMedia = oldTrack['media'];
+                final targetMedia = targetTrack['media'];
+                final oldProgress = _asDouble(oldTrack['syncedProgress']) ??
+                    ((oldTrack['synced'] as num?)?.toDouble() ?? 0.0);
+                final targetProgress =
+                    _asDouble(targetTrack['syncedProgress']) ??
+                        ((targetTrack['synced'] as num?)?.toDouble() ?? 0.0);
+                preserveOldTrack =
+                    oldMedia != targetMedia || oldProgress > targetProgress;
+              }
+              if (!preserveOldTrack) {
+                _deleteServiceTrackInTx(oldBookId, svc);
+              }
             }
           }
         }
 
         if (removeOriginal) {
-          db.execute('UPDATE books SET favorite=0, unfavorited=1 WHERE id=?',
-              [oldBookId]);
+          db.execute(
+              'UPDATE books SET favorite=0, unfavorited=1, favorite_updated=? WHERE id=?',
+              [_now, oldBookId]);
         }
         return newBookId;
-      }));
-    } catch (_) {
-      try {
-        _transaction(() {
-          db.execute(
-            'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
-            [oldFavoriteBefore, oldUnfavoritedBefore, oldBookId],
-          );
-          if (existingTarget != null) {
-            db.execute(
-              'UPDATE books SET favorite=?, unfavorited=? WHERE id=?',
-              [
-                (existingTarget['favorite'] as int?) ?? 1,
-                (existingTarget['unfavorited'] as int?) ?? 0,
-                newBookId,
-              ],
-            );
-          } else {
-            db.execute(
-              'UPDATE books SET favorite=0, unfavorited=1 WHERE id=?',
-              [newBookId],
-            );
-            if (addedDefaultCategory.isNotEmpty) {
-              db.execute(
-                'DELETE FROM membership WHERE book=? AND category=?',
-                [newBookId, addedDefaultCategory],
-              );
-            }
-          }
-          for (final svc in kTrackerServices) {
-            final oldTrack = oldTrackSnapshot[svc];
-            if (oldTrack == null) {
-              _deleteServiceTrackInTx(oldBookId, svc);
-            } else {
-              _writeServiceTrackInTx(oldBookId, svc, oldTrack);
-            }
-            final targetTrack = targetTrackSnapshot[svc];
-            if (targetTrack == null) {
-              _deleteServiceTrackInTx(newBookId, svc);
-            } else {
-              _writeServiceTrackInTx(newBookId, svc, targetTrack);
-            }
-          }
-        });
-      } catch (_) {}
-      rethrow;
-    }
+      });
   }
 }
 
@@ -2865,20 +3007,179 @@ DateTime? _epochToDateTime(int raw) {
   return null;
 }
 
-Set<String> _titleFeatures(String title) {
-  final features = <String>{};
-  final lower = title.trim().toLowerCase();
-  if (lower.isEmpty) return features;
-  for (final token in lower.split(_titlePunctuation)) {
-    if (token.length >= 2) features.add(token);
+const _recNoiseTags = <String>{
+  '日本',
+  '漫画',
+  '日本漫画',
+  '连载中',
+  '已完结',
+  '未知',
+  '其他',
+  '全彩',
+  '彩色',
+  '长条',
+  'manga',
+  'comic',
+  'unknown',
+  'ongoing',
+  'completed',
+  'jp',
+  'cn',
+  'kr',
+};
+
+const _recTradToSimp = <String, String>{
+  '冒險': '冒险',
+  '愛情': '爱情',
+  '校園': '校园',
+  '輕小說': '轻小说',
+  '輕改': '轻改',
+  '輕改漫畫': '轻改漫画',
+  '戰鬥': '战斗',
+  '戰鬥熱血': '战斗热血',
+  '熱血': '热血',
+  '格鬥': '格斗',
+  '漫畫': '漫画',
+  '日本漫畫': '日本漫画',
+  '連載': '连载',
+  '連載中': '连载中',
+  '完結': '完结',
+  '已完結': '已完结',
+  '動畫': '动画',
+  '已動畫化': '已动画化',
+  '戀愛': '恋爱',
+  '歡樂': '欢乐',
+  '歡樂向': '欢乐向',
+  '懸疑': '悬疑',
+  '驚悚': '惊悚',
+  '後宮': '后宫',
+  '異世界': '异世界',
+  '轉生': '转生',
+  '偵探': '侦探',
+  '機戰': '机战',
+  '運動': '运动',
+  '歷史': '历史',
+  '治癒': '治愈',
+  '動作': '动作',
+  '戲劇': '戏剧',
+};
+
+const _recStopWords = <String>{
+  '的',
+  '了',
+  '在',
+  '是',
+  '我',
+  '你',
+  '他',
+  '她',
+  '们',
+  '与',
+  '和',
+  '也',
+  '都',
+  '就',
+  '不',
+  '人',
+  '有',
+  '会',
+  '这',
+  '那',
+  '个',
+  '一',
+  '之',
+  '为',
+  '中',
+  '上',
+  '下',
+  '第',
+  '话',
+  '卷',
+  '问题',
+  '故事',
+  '漫画',
+  'the',
+  'and',
+  'for',
+  'with',
+  'this',
+  'that',
+  'from',
+  'your',
+};
+
+final _recCreatorSep = RegExp(r'[,，、/&·;；+]+');
+final _recLatinWord = RegExp(r'[a-z0-9]{3,}');
+
+String? _normalizeRecTag(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  final mapped = _recTradToSimp[trimmed] ?? trimmed;
+  final lower = mapped.toLowerCase();
+  if (_recNoiseTags.contains(lower)) return null;
+  return lower;
+}
+
+List<String> _parseRecGenres(dynamic raw) {
+  if (raw is List) {
+    return raw.map((e) => e.toString()).where((e) => e.trim().isNotEmpty).toList();
   }
-  final compact = _normalizeTitle(lower);
-  if (compact.length == 1) {
-    features.add(compact);
-  } else {
-    for (var i = 0; i < compact.length - 1; i++) {
-      features.add(compact.substring(i, i + 2));
+  if (raw is String && raw.trim().isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .toList();
+      }
+    } catch (_) {
+      return raw
+          .split(_recCreatorSep)
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
     }
   }
-  return features;
+  return const [];
+}
+
+Set<String> _splitCreators(String raw) {
+  final cleaned = raw.trim().toLowerCase();
+  if (cleaned.isEmpty) return const {};
+  return cleaned
+      .split(_recCreatorSep)
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toSet();
+}
+
+Set<String> _significantRecWords(String text) {
+  final lower = text.trim().toLowerCase();
+  if (lower.isEmpty) return const {};
+  return _recLatinWord
+      .allMatches(lower)
+      .map((m) => m.group(0)!)
+      .where((w) => !_recStopWords.contains(w))
+      .toSet();
+}
+
+Set<String> _meaningfulRecTokens(String text) {
+  final out = <String>{};
+  final lower = text.trim().toLowerCase();
+  if (lower.isEmpty) return out;
+  for (final m in _recLatinWord.allMatches(lower)) {
+    final w = m.group(0)!;
+    if (!_recStopWords.contains(w)) out.add(w);
+  }
+  final compact = _normalizeTitle(lower);
+  for (var i = 0; i < compact.length - 1; i++) {
+    final bg = compact.substring(i, i + 2);
+    if (_recStopWords.contains(bg)) continue;
+    final c0 = bg[0];
+    final c1 = bg[1];
+    if (_recStopWords.contains(c0) && _recStopWords.contains(c1)) continue;
+    out.add(bg);
+  }
+  return out;
 }

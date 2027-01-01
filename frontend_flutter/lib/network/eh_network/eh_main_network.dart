@@ -137,7 +137,7 @@ class EhNetwork {
       }
 
       await getCookies(true);
-      if ((data.data).substring(0, 4) == "Your") {
+      if (data.data.startsWith("Your")) {
         dio.delete(url);
         return const Res(null,
             errorMessage: "Your IP address has been temporarily banned");
@@ -180,7 +180,7 @@ class EhNetwork {
           options: Options(headers: {
             "user-agent": webUA,
             ...?headers,
-            "host": Uri.parse(ehBaseUrl).host,
+            "host": Uri.parse(ehApiUrl).host,
             "Cookie": cookiesStr
           }));
       return Res(res.data);
@@ -216,7 +216,7 @@ class EhNetwork {
         validateStatus: (status) => status == 200 || status == 302,
         headers: {"user-agent": webUA, ...?headers});
 
-    var dio = logDio(options)..interceptors.add(LogInterceptor());
+    var dio = logDio(options);
     dio.interceptors.add(CookieManagerSql(cookieJar));
     try {
       var res = await dio.post<String>(url, data: data);
@@ -236,6 +236,8 @@ class EhNetwork {
         message = e.toString();
       }
       return Res(null, errorMessage: message ?? "Network Error");
+    } finally {
+      dio.close();
     }
   }
 
@@ -542,7 +544,7 @@ class EhNetwork {
             length ??= "";
             names.add("$name$length");
           }
-          if (names.length != 10) {
+          if (names.length > 10) {
             names = names.sublist(0, 10);
           }
           bool isSame = true;
@@ -821,6 +823,12 @@ class EhNetwork {
 
   Future<Res<String>> getReaderLink(String gLink, int page) async {
     var res = await _getReaderLinks(gLink, 1);
+    if (res.error) {
+      return Res.fromErrorRes(res);
+    }
+    if (res.data.isEmpty) {
+      return const Res.error("No reader links found");
+    }
     if (page <= res.data.length) {
       return Res(res.data[page - 1]);
     }
@@ -831,7 +839,11 @@ class EhNetwork {
     if (urlsRes.error) {
       return Res.fromErrorRes(urlsRes);
     }
-    return Res(urlsRes.data[(page - 1) % urlsOnePage]);
+    final idx = (page - 1) % urlsOnePage;
+    if (idx < 0 || idx >= urlsRes.data.length) {
+      return const Res.error("Reader page index out of bounds");
+    }
+    return Res(urlsRes.data[idx]);
   }
 
   /// page starts from 1
@@ -967,13 +979,15 @@ class EhNetwork {
           newKeywords.add(k);
         } else {
           var lr = k.split(':');
-          if (lr.length != 2 &&
+          if (lr.length != 2 ||
               !((lr[1].startsWith('"') && lr[1].endsWith('"')) ||
                   (lr[1].startsWith("'") && lr[1].endsWith("'")))) {
             newKeywords.add(k);
           } else {
             var key = lr[0];
-            var value = lr[1].substring(1, lr[1].length - 1);
+            var value = lr[1].length >= 2
+                ? lr[1].substring(1, lr[1].length - 1)
+                : lr[1];
             value = '${value.split(' | ').first}\$';
             newKeywords.add('$key:"$value"');
           }
@@ -981,7 +995,7 @@ class EhNetwork {
       }
       keyword = newKeywords.join(' ');
     }
-    var requestUrl = "$ehBaseUrl/?f_search=$keyword";
+    var requestUrl = "$ehBaseUrl/?f_search=${Uri.encodeQueryComponent(keyword)}";
     if (fCats != null) {
       requestUrl += "&f_cats=$fCats";
     }
@@ -1063,9 +1077,6 @@ class EhNetwork {
         "https://e-hentai.org/gallerypopups.php?gid=$gid&t=$token&act=addfav",
         "favcat=$id&favnote=&apply=Add+to+Favorites&update=1",
         headers: {"Content-Type": "application/x-www-form-urlencoded"});
-    if (res.error) {
-      return false;
-    }
     if (res.error || res.data.isEmpty || res.data[0] != "<") {
       return false;
     } else {
@@ -1079,7 +1090,7 @@ class EhNetwork {
         "https://e-hentai.org/gallerypopups.php?gid=$gid&t=$token&act=addfav",
         "favcat=favdel&favnote=&apply=Apply+Changes&update=1",
         headers: {"Content-Type": "application/x-www-form-urlencoded"});
-    if (res.error || res.data[0] != "<") {
+    if (res.error || res.data.isEmpty || res.data[0] != "<") {
       return false;
     } else {
       return true;
@@ -1262,11 +1273,20 @@ class EhNetwork {
       if (link == null) {
         return const Res.error("Failed to get download link");
       }
-      var res2 = await logDio().get<String>(link);
+      final dio = logDio();
+      final Response<String> res2;
+      try {
+        res2 = await dio.get<String>(link);
+      } finally {
+        dio.close();
+      }
       document = parse(res2.data);
       var link2 = document.querySelector("a")?.attributes["href"];
+      if (link2 == null || link2.isEmpty) {
+        return const Res.error("Failed to get archive download link");
+      }
       var host = Uri.parse(link).host;
-      return Res("https://$host$link2");
+      return Res(Uri.parse("https://$host").resolve(link2).toString());
     } catch (e) {
       return Res.error(e.toString());
     }

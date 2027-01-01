@@ -9,11 +9,11 @@
 开箱即用，告别前后端分离架构：
 界面、本地书库、阅读器、下载、同步与扩展运行全部集成在同一款原生桌面应用中，无需安装系统 Java，也无需单独启动或配置任何服务端。
 
-[![Release](https://img.shields.io/badge/release-v0.0.1-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v0.0.1)
+[![Release](https://img.shields.io/badge/release-v0.0.2-ff69b4)](https://github.com/bainiao0706/Yomihime-native/releases/tag/v0.0.2)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#系统要求)
 [![Architecture](https://img.shields.io/badge/architecture-一体化原生桌面应用-orange)](#系统架构)
 
-[官网 · yomihime.org](https://yomihime.org/) · [下载](#下载与安装) · [v0.0.1 特性](#v001-版本特性) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
+[官网 · yomihime.org](https://yomihime.org/) · [下载](#下载与安装) · [v0.0.2 特性](#v002-版本特性) · [功能](#核心功能) · [截图](#截图) · [构建](#从源码构建) · [致谢](#致谢)
 
 </div>
 
@@ -57,6 +57,16 @@
 | 图源与聚合搜索 | 实验性功能与 `.hime` 拓展 |
 | --- | --- |
 | ![图源与聚合搜索](docs/images/search.png) | ![实验性功能与 .hime 拓展](docs/images/settings.png) |
+
+## v0.0.2 版本特性
+
+基于 `v0.0.1` 一体化原生架构持续演进，主要变化如下：
+
+- **主机级 Xbox / PS5 / Switch 手柄大屏模式（新增）**：完整推出大屏主机态书架、详情页、快捷预览、阅读器、文件浏览器与设置页；配备物理弹簧焦点环、页签切换隐身驻留、顶栏/底栏防误选、多导航器路由与页签焦点记忆、水平同行优先与同列防回顶续滑、`LT / RT` 快捷轮盘、详情页 `LB / RB` 试读翻页以及 `L3` 光标模式切换。
+- **全链路统一动效内核（`AppMotion`）与桌面交互升级**：统一评分面板原位展开、弹窗、抽屉、上下文菜单、筛选面板与页面转场手感，支持随时打断反向与减弱动态效果模式；新增语言国旗标签与图源仓库名称识别。
+- **Bangumi / AniList 评分与 Komikku 风格双源社区推荐（新增）**：详情页新增 Bangumi / AniList 评分、排名与社区标签卡片（支持智能标题清洗与手动换绑）；相关推荐重构为「社区推荐 / 书架相似 / 跨源搜索」三模式，融合 Bangumi 关联作品/高分同标签与 AniList 社区投票推荐，默认隐藏已在书架作品并支持点击一键跨源全局搜源。
+- **AI 漫画翻译、MCP 工具链与 DirectML 图像增强（新增）**：新增本地视觉 CLI / MCP 漫画翻译支持与独立翻译活动监控窗口，新增 DirectML GPU 加速准备脚本，优化离线实时图像增强与阅读器加载竞态及图片缓存。
+- **Windows 原生稳定性、备份与隐私加固**：修复 Windows 窗口帧与渲染细节、强化扩展运行时下载调度与网络容错、增强备份文件完整性检查与合并回归保护、补齐日志隐私脱敏与百余项自动化回归测试。
 
 ## v0.0.1 版本特性
 
@@ -169,7 +179,7 @@ flutter pub get
 flutter build windows --release --no-pub -t lib/main.dart
 Pop-Location
 
-.\tools\bundle-extensions.ps1
+# Debug、Profile 和 Release 构建均会自动编译、打包并检查 plugins-jvm。
 
 $dir = (Resolve-Path frontend_flutter/build/windows/x64/runner/Release).Path
 Copy-Item LICENSE,NOTICE,CHANGES.md,EMBEDDED.md,OFFICIAL.md,THIRD_PARTY_LICENSES $dir -Recurse -Force

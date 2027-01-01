@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/labs_config.dart';
+import 'package:pica_comic/pages/settings/labs_settings_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_about_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -42,6 +43,24 @@ void main() {
       await tester.pump();
     }
   }
+
+  testWidgets('translation delegation is opt-in and resets when Labs closes',
+      (tester) async {
+    final labs = LabsConfig.instance;
+    await labs.unlock();
+    await tester.pumpWidget(
+      const MaterialApp(home: LabsSettingsPage(embedded: false)),
+    );
+    final toggle = find.widgetWithText(SwitchListTile, '图片翻译委派（CLI / MCP）');
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(labs.translationDelegation, isTrue);
+    await labs.lockAndResetDefaults();
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+  }, skip: !(Platform.isWindows || Platform.isLinux || Platform.isMacOS));
 
   group('LabsConfig', () {
     test('defaults to locked and loads persisted value idempotently', () async {

@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../utils/show_blurred_dialog.dart';
+import 'gamepad_console.dart';
+import 'gamepad_focus.dart';
 import 'suwayomi_client.dart';
 import 'suwayomi_service.dart';
+import 'xbox_gamepad_service.dart';
 
 const _statusFields = 'isLoggedIn serverAddress username';
 const _checksum = 'koreaderSyncChecksumMethod';
@@ -59,6 +62,11 @@ class _SuwayomiKoSyncPageState extends State<SuwayomiKoSyncPage> {
   @override
   void initState() {
     super.initState();
+    if (_service.isEmbeddedMode) {
+      _accountError = SuwayomiService.embeddedModeDisabledMessage;
+      _settingsError = SuwayomiService.embeddedModeDisabledMessage;
+      return;
+    }
     _refresh();
   }
 
@@ -84,6 +92,10 @@ class _SuwayomiKoSyncPageState extends State<SuwayomiKoSyncPage> {
     String failure,
     Future<void> Function(SuwayomiClient client) action,
   ) async {
+    if (_service.isEmbeddedMode) {
+      _notice(SuwayomiService.embeddedModeDisabledMessage);
+      return;
+    }
     if (_busy) return;
     final client = _service.client;
     setState(() => _busy = true);
@@ -384,6 +396,30 @@ class _SuwayomiKoSyncPageState extends State<SuwayomiKoSyncPage> {
     Map<String, String> options,
   ) {
     final value = _settings?[field] as String?;
+    if (XboxGamepadService.instance.console.value) {
+      final currentKey = options.containsKey(value) ? value! : '';
+      return PadActionRow(
+        icon: Icons.tune_outlined,
+        title: label,
+        trailingText: options[value] ?? '未选择',
+        onTap: _busy
+            ? null
+            : () async {
+                final chosen = await showPadChoiceDialog<String>(
+                  context: context,
+                  title: label,
+                  current: currentKey,
+                  options: [
+                    for (final option in options.entries)
+                      (value: option.key, label: option.value, subtitle: null),
+                  ],
+                );
+                if (chosen != null && mounted) {
+                  _saveSetting(field, chosen);
+                }
+              },
+      );
+    }
     return InputDecorator(
       decoration: InputDecoration(
         labelText: label,
@@ -412,172 +448,211 @@ class _SuwayomiKoSyncPageState extends State<SuwayomiKoSyncPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('KOReader 同步'),
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            onPressed: _busy ? null : _refresh,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          if (_busy) const LinearProgressIndicator(),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 640),
-                    child: Builder(
-                      builder: (context) {
-                        final colors = theme.colorScheme;
-                        final isAmoled = colors.surface == Colors.black;
-                        final isDark = colors.brightness == Brightness.dark;
-                        final shape = RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          side: BorderSide(
-                            color: colors.outlineVariant.withValues(
-                              alpha: isAmoled ? .62 : .42,
-                            ),
-                          ),
-                        );
-                        final cardColor = isAmoled
-                            ? const Color(0xFF0B0B0E)
-                            : colors.surfaceContainerLow;
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Card(
-                              margin: EdgeInsets.zero,
-                              elevation: 0,
-                              color: cardColor,
-                              shape: shape,
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: _account(),
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        final body = Column(
+          children: [
+            if (_busy) const LinearProgressIndicator(),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 640),
+                      child: Builder(
+                        builder: (context) {
+                          final colors = theme.colorScheme;
+                          final isAmoled = colors.surface == Colors.black;
+                          final isDark = colors.brightness == Brightness.dark;
+                          final shape = RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            side: BorderSide(
+                              color: colors.outlineVariant.withValues(
+                                alpha: isAmoled ? .62 : .42,
                               ),
                             ),
-                            const SizedBox(height: 12),
-                            Card(
-                              margin: EdgeInsets.zero,
-                              elevation: 0,
-                              color: cardColor,
-                              shape: shape,
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Container(
-                                          width: 30,
-                                          height: 30,
-                                          decoration: BoxDecoration(
-                                            color: colors.primary.withValues(
-                                              alpha: isDark ? .18 : .10,
-                                            ),
-                                            borderRadius:
-                                                BorderRadius.circular(9),
-                                          ),
-                                          child: Icon(
-                                            Icons.tune_outlined,
-                                            size: 17,
-                                            color: colors.primary,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Text(
-                                          '同步设置',
-                                          style: theme.textTheme.titleMedium
-                                              ?.copyWith(
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Divider(
-                                      height: 1,
-                                      color: colors.outlineVariant
-                                          .withValues(alpha: .35),
-                                    ),
-                                    const SizedBox(height: 14),
-                                    if (_settingsError case final error?)
-                                      Padding(
-                                        padding:
-                                            const EdgeInsets.only(bottom: 12),
-                                        child: Text(
-                                          error,
-                                          style: theme.textTheme.bodySmall
-                                              ?.copyWith(
-                                            color: colors.error,
-                                          ),
-                                        ),
-                                      ),
-                                    if (_settings != null) ...[
-                                      _settingMenu(_checksum, '校验方式', const {
-                                        'BINARY': '文件内容',
-                                        'FILENAME': '文件名',
-                                      }),
-                                      const SizedBox(height: 12),
-                                      _settingMenu(
-                                        _forward,
-                                        '远端进度较新时',
-                                        _strategies,
-                                      ),
-                                      const SizedBox(height: 12),
-                                      _settingMenu(
-                                        _backward,
-                                        '远端进度较旧时',
-                                        _strategies,
-                                      ),
-                                      const SizedBox(height: 12),
-                                      TextField(
-                                        controller: _toleranceInput,
-                                        enabled: !_busy,
-                                        keyboardType: const TextInputType
-                                            .numberWithOptions(
-                                          decimal: true,
-                                          signed: true,
-                                        ),
-                                        decoration: InputDecoration(
-                                          labelText: '进度容差',
-                                          helperText:
-                                              '使用 0–1 的比例，例如 0.05 表示 5%',
-                                          border: const OutlineInputBorder(),
-                                          isDense: true,
-                                          suffixIcon: IconButton(
-                                            tooltip: '保存进度容差',
-                                            onPressed:
-                                                _busy ? null : _saveTolerance,
-                                            icon: const Icon(Icons.check),
-                                          ),
-                                        ),
-                                        onSubmitted: (_) => _saveTolerance(),
-                                      ),
-                                    ],
-                                  ],
+                          );
+                          final cardColor = isAmoled
+                              ? const Color(0xFF0B0B0E)
+                              : colors.surfaceContainerLow;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Card(
+                                margin: EdgeInsets.zero,
+                                elevation: 0,
+                                color: cardColor,
+                                shape: shape,
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: _account(),
                                 ),
                               ),
-                            ),
-                          ],
-                        );
-                      },
+                              const SizedBox(height: 12),
+                              Card(
+                                margin: EdgeInsets.zero,
+                                elevation: 0,
+                                color: cardColor,
+                                shape: shape,
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Container(
+                                            width: 30,
+                                            height: 30,
+                                            decoration: BoxDecoration(
+                                              color: colors.primary.withValues(
+                                                alpha: isDark ? .18 : .10,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(9),
+                                            ),
+                                            child: Icon(
+                                              Icons.tune_outlined,
+                                              size: 17,
+                                              color: colors.primary,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Text(
+                                            '同步设置',
+                                            style: theme.textTheme.titleMedium
+                                                ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Divider(
+                                        height: 1,
+                                        color: colors.outlineVariant
+                                            .withValues(alpha: .35),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      if (_settingsError case final error?)
+                                        Padding(
+                                          padding:
+                                              const EdgeInsets.only(bottom: 12),
+                                          child: Text(
+                                            error,
+                                            style: theme.textTheme.bodySmall
+                                                ?.copyWith(
+                                              color: colors.error,
+                                            ),
+                                          ),
+                                        ),
+                                      if (_settings != null) ...[
+                                        _settingMenu(_checksum, '校验方式', const {
+                                          'BINARY': '文件内容',
+                                          'FILENAME': '文件名',
+                                        }),
+                                        const SizedBox(height: 12),
+                                        _settingMenu(
+                                          _forward,
+                                          '远端进度较新时',
+                                          _strategies,
+                                        ),
+                                        const SizedBox(height: 12),
+                                        _settingMenu(
+                                          _backward,
+                                          '远端进度较旧时',
+                                          _strategies,
+                                        ),
+                                        const SizedBox(height: 12),
+                                        TextField(
+                                          controller: _toleranceInput,
+                                          enabled: !_busy,
+                                          keyboardType: const TextInputType
+                                              .numberWithOptions(
+                                            decimal: true,
+                                            signed: true,
+                                          ),
+                                          decoration: InputDecoration(
+                                            labelText: '进度容差',
+                                            helperText:
+                                                '使用 0–1 的比例，例如 0.05 表示 5%',
+                                            border: const OutlineInputBorder(),
+                                            isDense: true,
+                                            suffixIcon: IconButton(
+                                              tooltip: '保存进度容差',
+                                              onPressed:
+                                                  _busy ? null : _saveTolerance,
+                                              icon: const Icon(Icons.check),
+                                            ),
+                                          ),
+                                          onSubmitted: (_) => _saveTolerance(),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
+          ],
+        );
+
+        if (isConsole) {
+          return PadShell(
+            pageTitle: 'KOReader 同步',
+            onBack: () => Navigator.of(context).maybePop(),
+            headerStatus: [
+              PadTile(
+                borderRadius: 999,
+                onTap: _busy ? () {} : _refresh,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.refresh,
+                        size: 18,
+                        color: _busy
+                            ? theme.disabledColor
+                            : theme.colorScheme.onSurface,
+                      ),
+                      const SizedBox(width: 6),
+                      const Text('刷新'),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            child: body,
+          );
+        }
+
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('KOReader 同步'),
+            actions: [
+              IconButton(
+                tooltip: '刷新',
+                onPressed: _busy ? null : _refresh,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
-        ],
-      ),
+          body: body,
+        );
+      },
     );
   }
 }

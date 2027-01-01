@@ -58,6 +58,9 @@ class LogManager {
       content = "${content.substring(0, maxLogLength)}...";
     }
 
+    final newLog = Log(level, title, content);
+    title = newLog.title;
+    content = newLog.content;
     if (kDebugMode) {
       switch (level) {
         case LogLevel.error:
@@ -68,8 +71,6 @@ class LogManager {
           debugPrint("$title: $content");
       }
     }
-
-    var newLog = Log(level, title, content);
 
     if (newLog == _logs.lastOrNull) {
       return;
@@ -106,22 +107,28 @@ class LogManager {
   static File? previousLogFile;
   static final List<String> _buffer = <String>[];
   static Timer? _flushTimer;
+  static Future<void> _flushChain = Future<void>.value();
+  static const int _maxLogFileBytes = 5 * 1024 * 1024;
 
   static void rotateLogFile(File? file) {
     flush();
     logFile = file;
     previousLogFile = null;
     if (file == null) return;
-    final previous = File('${file.path}.previous');
-    try {
-      if (previous.existsSync()) previous.deleteSync();
-      if (file.existsSync()) {
-        file.renameSync(previous.path);
-        previousLogFile = previous;
+    _flushChain = _flushChain.then((_) async {
+      final previous = File('${file.path}.previous');
+      try {
+        if (await previous.exists()) await previous.delete();
+        if (await file.exists()) {
+          await file.rename(previous.path);
+          previousLogFile = previous;
+        }
+      } catch (e) {
+        debugPrint('Failed to keep previous logs: $e');
       }
-    } catch (e) {
+    }).catchError((Object e) {
       debugPrint('Failed to keep previous logs: $e');
-    }
+    });
   }
 
   static void writeLog(Log log) {
@@ -137,19 +144,36 @@ class LogManager {
   static void flush() {
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (_buffer.isEmpty || logFile == null) return;
+    final file = logFile;
+    if (_buffer.isEmpty || file == null) return;
     final data = _buffer.join();
     _buffer.clear();
-    try {
-      logFile!.writeAsString(data, mode: FileMode.append);
-    } catch (e) {
+    _flushChain = _flushChain.then((_) async {
+      try {
+        if (await file.exists()) {
+          final size = await file.length();
+          if (size > _maxLogFileBytes) {
+            final previous = File('${file.path}.previous');
+            if (await previous.exists()) {
+              await previous.delete();
+            }
+            await file.rename(previous.path);
+            previousLogFile = previous;
+          }
+        }
+        await file.writeAsString(data, mode: FileMode.append, flush: true);
+      } catch (e) {
+        debugPrint('Failed to write logs: $e');
+      }
+    }).catchError((Object e) {
       debugPrint('Failed to write logs: $e');
-    }
+    });
   }
 
   static const _previousTailBytes = 1 << 20;
 
   static Future<List<Log>> loadPreviousSession() async {
+    await _flushChain;
     final file = previousLogFile;
     if (file == null || !await file.exists()) return const [];
     final raf = await file.open();
@@ -228,8 +252,28 @@ class Log {
   @override
   toString() => "${level.name} $title $time \n$content\n\n";
 
-  Log(this.level, this.title, this.content, [DateTime? time])
-      : time = time ?? DateTime.now();
+  // Apply the same policy to current entries and parsed previous sessions.
+  static final _sensitiveHeader = RegExp(
+    r'\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)[ \t]*[:=][^\r\n]*',
+    caseSensitive: false,
+  );
+  static final _url = RegExp(r'https?://[^\s<>"]+', caseSensitive: false);
+
+  static String _sanitize(String text) => text
+      .replaceAllMapped(_sensitiveHeader, (m) => '${m[1]}: <redacted>')
+      .replaceAllMapped(_url, (m) {
+        final uri = Uri.tryParse(m[0]!);
+        if (uri == null || uri.host.isEmpty) return '<url>';
+        if (uri.userInfo.isEmpty && !uri.hasQuery && !uri.hasFragment) {
+          return m[0]!;
+        }
+        return '${uri.scheme}://${uri.host}/<redacted>';
+      });
+
+  Log(this.level, String title, String content, [DateTime? time])
+      : title = _sanitize(title).replaceAll(RegExp(r'[\r\n]+'), ' '),
+        content = _sanitize(content),
+        time = time ?? DateTime.now();
 
   static void info(String title, String message) {
     LogManager.addLog(LogLevel.info, title, message);

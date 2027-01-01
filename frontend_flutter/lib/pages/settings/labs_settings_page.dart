@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/components/components.dart';
+import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
@@ -52,7 +54,7 @@ class _LabsSettingsPageState extends State<LabsSettingsPage> {
           title: const Text('关闭并恢复默认'),
           content: const Text(
             '确定要关闭「实验性功能（测试）」并恢复默认配置吗？\n\n'
-            '此操作将隐藏实验性功能设置入口，并关闭或重置实验性下载与插件配置。\n\n'
+            '此操作将隐藏实验性功能设置入口，并关闭或重置实验性下载、图片翻译委派与插件配置。\n\n'
             '您的所有漫画、书架、下载文件与本地数据都会完整保留，不会被删除。',
           ),
           actions: [
@@ -281,6 +283,36 @@ class _LabsSettingsPageState extends State<LabsSettingsPage> {
                   ),
             ),
             const SizedBox(height: 12),
+            if (App.isDesktop) ...[
+              _buildSectionCard(
+                context,
+                cardKey: const ValueKey('labs-section-translation'),
+                icon: Icons.translate,
+                title: 'AI 翻译',
+                child: ListenableBuilder(
+                  listenable: LabsConfig.instance,
+                  builder: (context, _) => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('图片翻译委派（CLI / MCP）'),
+                    subtitle: const Text('在 AI 翻译中显示 ChatGPT（Luna 即时模式）、Codex、Gemini CLI 和自定义 OpenAI 协议视觉模型。关闭后恢复原有翻译流程。'),
+                    value: LabsConfig.instance.translationDelegation,
+                    onChanged: _resetting
+                        ? null
+                        : (enabled) async {
+                            try {
+                              await LabsConfig.instance
+                                  .setTranslationDelegation(enabled);
+                            } on StateError catch (e) {
+                              if (mounted) {
+                                showToast(message: e.message);
+                              }
+                            }
+                          },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             _buildResetCard(context),
           ],
         );

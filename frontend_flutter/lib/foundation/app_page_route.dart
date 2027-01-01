@@ -2,6 +2,8 @@ import 'dart:math';
 import 'dart:ui';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/components/input_mode.dart';
+import 'package:pica_comic/components/motion.dart';
 import 'package:pica_comic/foundation/app.dart';
 
 const double _kBackGestureWidth = 20.0;
@@ -81,7 +83,10 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
   Widget buildContent(BuildContext context);
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 300);
+  Duration get transitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 220);
 
   @override
   Color? get barrierColor => null;
@@ -155,12 +160,13 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
       return FadeTransition(
         opacity: Tween<double>(begin: 0, end: 1.0).animate(CurvedAnimation(
             parent: animation,
-            curve: Curves.ease
+            curve: AppMotion.morphIn,
+            reverseCurve: AppMotion.morphOut,
         )),
         child: FadeTransition(
           opacity: Tween<double>(begin: 1.0, end: 0).animate(CurvedAnimation(
               parent: secondaryAnimation,
-              curve: Curves.ease
+              curve: Curves.easeOutCubic,
           )),
           child: child,
         ),
@@ -389,21 +395,31 @@ class SlidePageTransitionBuilder extends PageTransitionsBuilder {
       Animation<double> animation,
       Animation<double> secondaryAnimation,
       Widget child) {
+    final reduced = InteractionTheme.reduced(context);
+    final incoming = CurvedAnimation(
+      parent: animation,
+      curve: AppMotion.morphIn,
+      reverseCurve: Curves.easeOutCubic,
+    );
+    if (reduced) {
+      return FadeTransition(
+        opacity: incoming,
+        child: child,
+      );
+    }
     return SlideTransition(
         position: Tween<Offset>(
           begin: const Offset(1, 0),
           end: Offset.zero,
-        ).animate(CurvedAnimation(
-          parent: animation,
-          curve: Curves.ease,
-        )),
+        ).animate(incoming),
         child: SlideTransition(
           position: Tween<Offset>(
             begin: Offset.zero,
-            end: const Offset(-0.4, 0),
+            end: const Offset(-0.24, 0),
           ).animate(CurvedAnimation(
             parent: secondaryAnimation,
-            curve: Curves.ease,
+            curve: AppMotion.morphIn,
+            reverseCurve: Curves.easeOutCubic,
           )),
           child: PhysicalModel(
             color: Colors.transparent,

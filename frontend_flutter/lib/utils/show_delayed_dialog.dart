@@ -23,6 +23,7 @@ Future<T?> showDelayedDialog<T>({
       return DelayedModalBarrier(
         color: barrierDismissible ? barrierColor : Colors.transparent,
         barrierLabel: barrierLabel ?? MaterialLocalizations.of(context).modalBarrierDismissLabel,
+        barrierDismissible: barrierDismissible,
         child: Center(child: dialog),
       );
     },
@@ -31,10 +32,7 @@ Future<T?> showDelayedDialog<T>({
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 150),
     transitionBuilder: (context, animation, secondaryAnimation, child) => FadeTransition(
-      opacity: CurvedAnimation(
-        parent: animation,
-        curve: Curves.easeOut,
-      ),
+      opacity: animation.drive(CurveTween(curve: Curves.easeOut)),
       child: child,
     ),
     useRootNavigator: useRootNavigator,

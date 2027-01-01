@@ -961,13 +961,16 @@ class SuwayomiSourcePreference {
         (stringValue?.contains('\n') ?? false);
   }
 
+  /// Whether the preference holds sensitive/credential text that must be masked in summaries.
   bool get isSensitiveText {
-    // Multi-line credential boxes (e.g. CopyManga's "copy:user pass\nhot:user pass")
-    // must remain multi-line and readable so users can type the required format.
-    if (isMultilineText) return false;
     final hay = '${key ?? ''} $title ${dialogTitle ?? ''}';
     return _secretPattern.hasMatch(hay);
   }
+
+  /// Whether the text input field should default to obscured single-line entry.
+  /// Multi-line credential boxes (e.g. CopyManga's "copy:user pass\nhot:user pass")
+  /// remain multi-line and readable while editing, but are still masked in summaries.
+  bool get shouldObscureInput => isSensitiveText && !isMultilineText;
 
   bool get isReadOnlyInfo {
     final k = (key ?? '').toLowerCase();
@@ -984,15 +987,39 @@ class SuwayomiSourcePreference {
     return '';
   }
 
+  String _selectedMultiLabels() {
+    if (multiValues.isEmpty) return '';
+    return multiValues.map((v) {
+      final idx = entryValues.indexOf(v);
+      return (idx >= 0 && idx < entries.length) ? entries[idx] : v;
+    }).join('、');
+  }
+
   String get displaySubtitle {
     final rawSummary = summary?.trim() ?? '';
     if (rawSummary.isNotEmpty) {
-      if (typeName == 'ListPreference' && rawSummary.contains('%s')) {
-        return rawSummary.replaceAll('%s', _selectedListLabel());
-      }
-      if (typeName == 'EditTextPreference' && rawSummary.contains('%s')) {
-        final cur = stringValue ?? defaultString ?? '';
-        return rawSummary.replaceAll('%s', cur);
+      if (rawSummary.contains('%s') ||
+          rawSummary.contains('%1\$s') ||
+          rawSummary.contains('%%')) {
+        final String display;
+        switch (typeName) {
+          case 'ListPreference':
+            display = _selectedListLabel();
+          case 'MultiSelectListPreference':
+            display = _selectedMultiLabels();
+          case 'EditTextPreference':
+            final cur = stringValue ?? defaultString ?? '';
+            display = isSensitiveText && cur.isNotEmpty ? '••••' : cur;
+          default:
+            display = stringValue ?? defaultString ?? '';
+        }
+        const sentinel = '\u0000PCT\u0000';
+        return rawSummary
+            .replaceAll('%%', sentinel)
+            .replaceAll('%1\$s', display)
+            .replaceAll('%s', display)
+            .replaceAll(sentinel, '%')
+            .trim();
       }
       return rawSummary;
     }
@@ -1001,12 +1028,8 @@ class SuwayomiSourcePreference {
         final label = _selectedListLabel();
         return label.isNotEmpty ? label : '未选择';
       case 'MultiSelectListPreference':
-        if (multiValues.isEmpty) return '未选择';
-        final labels = multiValues.map((v) {
-          final idx = entryValues.indexOf(v);
-          return (idx >= 0 && idx < entries.length) ? entries[idx] : v;
-        }).toList();
-        return labels.join('、');
+        final labels = _selectedMultiLabels();
+        return labels.isNotEmpty ? labels : '未选择';
       case 'EditTextPreference':
         final cur = stringValue ?? '';
         if (cur.isEmpty) return '未设置';

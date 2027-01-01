@@ -46,7 +46,15 @@ class _EpsViewState extends State<EpsView>
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
         int epIndex = logic.order - 2;
-        double offset = (epIndex * 48.0).clamp(0, double.infinity);
+        if (_isGrouped && _groupedChapters != null) {
+          int localIndex = logic.order - 1;
+          for (int j = 0; j < _selectedGroupIndex; j++) {
+            localIndex -= _groupedChapters!.getGroupByIndex(j).length;
+          }
+          epIndex = localIndex - 1;
+        }
+        final maxExtent = _scrollController.position.maxScrollExtent;
+        double offset = (epIndex * 48.0).clamp(0.0, maxExtent);
         _scrollController.jumpTo(offset);
       }
     });
@@ -123,7 +131,7 @@ class _EpsViewState extends State<EpsView>
 
                 return _ChapterListTile(
                   onTap: () {
-                    Navigator.pop(App.globalContext!);
+                    Navigator.pop(context);
                     logic.jumpToChapter(index + 1);
                   },
                   title: title,
@@ -227,7 +235,7 @@ class _EpsViewState extends State<EpsView>
 
                 return _ChapterListTile(
                   onTap: () {
-                    Navigator.pop(App.globalContext!);
+                    Navigator.pop(context);
                     logic.jumpToChapter(chapterIndex + 1);
                   },
                   title: title,
@@ -255,11 +263,12 @@ class _EpsViewState extends State<EpsView>
   void _openChapterComments() {
     var data = widget.data;
     var source = ComicSource.find(data.sourceKey);
-    if (source == null) return;
+    if (source == null || data.eps == null) return;
 
     var logic = StateController.find<ComicReadingPageLogic>();
-    var epId = data.eps!.keys.elementAt(logic.order - 1);
-    var chapterTitle = data.eps!.values.elementAt(logic.order - 1);
+    var epId = data.eps!.keys.elementAtOrNull(logic.order - 1);
+    var chapterTitle = data.eps!.values.elementAtOrNull(logic.order - 1);
+    if (epId == null || chapterTitle == null) return;
 
     showSideBar(
       context,

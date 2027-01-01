@@ -9,6 +9,30 @@ void showSettings(BuildContext context) {
   );
 }
 
+Future<void> _openTranslationSettingsForReader(
+  BuildContext context,
+  ComicReadingPageLogic logic,
+) async {
+  var data = logic.data;
+  var chapterId = data.hasEp
+      ? data.eps?.keys.elementAtOrNull(logic.order - 1) ?? '0'
+      : '0';
+  await context.to(
+    () => Material(
+      child: AiTranslationSettingsPage(
+        comicId: data.id,
+        comicSource: data.sourceKey,
+        chapterId: chapterId,
+        onChanged: (_) => logic.refreshTranslatedImages(),
+      ),
+    ),
+  );
+  if (logic._disposed) return;
+  logic.stopAggressivePreload();
+  logic._requestedPages.clear();
+  logic.refreshTranslatedImages();
+}
+
 class ReadingSettings extends StatefulWidget {
   const ReadingSettings({Key? key}) : super(key: key);
 
@@ -17,11 +41,22 @@ class ReadingSettings extends StatefulWidget {
 }
 
 class _ReadingSettingsState extends State<ReadingSettings> {
-  bool pageChangeValue = appdata.settings[0] == "1";
-  bool useVolumeKeyChangePage = appdata.settings[7] == "1";
-  bool keepScreenOn = appdata.settings[14] == "1";
-  bool lowBrightness = appdata.settings[18] == "1";
+  late bool pageChangeValue;
+  late bool useVolumeKeyChangePage;
+  late bool keepScreenOn;
+  late bool lowBrightness;
   int i = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final logic = StateController.findOrNull<ComicReadingPageLogic>();
+    pageChangeValue = (logic?.readerSetting(0) ?? appdata.settings[0]) == "1";
+    useVolumeKeyChangePage =
+        (logic?.readerSetting(7) ?? appdata.settings[7]) == "1";
+    keepScreenOn = (logic?.readerSetting(14) ?? appdata.settings[14]) == "1";
+    lowBrightness = (logic?.readerSetting(18) ?? appdata.settings[18]) == "1";
+  }
 
   int _currentReadingMode(ComicReadingPageLogic logic) {
     final comicId = logic.data.id;
@@ -51,23 +86,39 @@ class _ReadingSettingsState extends State<ReadingSettings> {
     );
     appdata.updateSettings();
     logic.sessionReadingMethod = null;
+    logic.clearAutoSwitchState();
     logic.tools = false;
     logic.showSettings = false;
-    final maxPage = logic.urls.isEmpty ? 1 : logic.urls.length;
-    final preservedIndex = logic.index.clamp(1, maxPage);
-    logic.index = preservedIndex;
-    final targetPage = (newValue == 5 || newValue == 6)
-        ? (logic.singlePageForFirstScreen
-            ? preservedIndex ~/ 2 + 1
-            : (preservedIndex + 1) ~/ 2)
-        : preservedIndex;
-    logic.replacePageController(targetPage);
+    final maxIdx = logic.urls.isEmpty ? 1 : logic.urls.length;
+    final preservedIndex = logic.index.clamp(1, maxIdx);
+    final modeStr = newValue.toString();
+    final newIndex =
+        ComicReadingPageLogic._getIndex(preservedIndex, modeStr).clamp(1, maxIdx);
+    logic.index = newIndex;
     logic.clearPhotoViewControllers();
+    if (newValue == 4) {
+      logic.scrollManager ??= ScrollManager(logic);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!logic._disposed &&
+            logic.urls.isNotEmpty &&
+            logic.itemScrollController.isAttached) {
+          logic.itemScrollController.jumpTo(
+            index: (newIndex - 1).clamp(0, logic.urls.length - 1),
+          );
+        }
+      });
+    } else {
+      final targetPage = ComicReadingPageLogic._getPage(newIndex, modeStr);
+      logic.replacePageController(targetPage);
+    }
     logic.update(["ToolBar"]);
     logic.update();
   }
 
   String _activeProviderSubtitle() {
+    if (McpTranslation.enabled) {
+      return '${McpTranslation.direct ? 'CLI' : 'MCP'} · ${McpTranslation.providers[McpTranslation.selected]}';
+    }
     var active = LlmProviderStore.active;
     if (active == null) return 'Not configured'.tl;
     var label = active.name.isNotEmpty
@@ -86,24 +137,8 @@ class _ReadingSettingsState extends State<ReadingSettings> {
   }
 
   Future<void> _openTranslationSettings(ComicReadingPageLogic logic) async {
-    var data = logic.data;
-    var chapterId = data.hasEp
-        ? data.eps?.keys.elementAtOrNull(logic.order - 1) ?? '0'
-        : '0';
-    await context.to(
-      () => Material(
-        child: AiTranslationSettingsPage(
-          comicId: data.id,
-          comicSource: data.sourceKey,
-          chapterId: chapterId,
-          onChanged: (_) => logic.refreshTranslatedImages(),
-        ),
-      ),
-    );
+    await _openTranslationSettingsForReader(context, logic);
     if (!mounted) return;
-    logic.stopAggressivePreload();
-    logic._requestedPages.clear();
-    logic.refreshTranslatedImages();
     setState(() {});
   }
 
@@ -205,12 +240,14 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             title: Text("阅读模式".tl),
             trailing: Select(
               width: 136,
-              initialValue: int.parse(appdata.getReaderSetting(
-                    isEnabledSpecificSettings ? comicId : null,
-                    isEnabledSpecificSettings ? sourceKey : null,
-                    9,
-                  )) -
-                  1,
+              initialValue: ((int.tryParse(appdata.getReaderSetting(
+                        isEnabledSpecificSettings ? comicId : null,
+                        isEnabledSpecificSettings ? sourceKey : null,
+                        9,
+                      )) ??
+                      1) -
+                  1)
+                  .clamp(0, 5),
               values: [
                 "从左至右".tl,
                 "从右至左".tl,
@@ -243,7 +280,19 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               onChanged: (b) {
                 appdata.implicitData[1] = b ? '1' : '0';
                 appdata.writeData();
+                final maxIdx = logic.urls.isEmpty ? 1 : logic.urls.length;
+                final currentMode = _currentReadingMode(logic).toString();
+                final preservedIndex = logic.index.clamp(1, maxIdx);
+                final newIndex =
+                    ComicReadingPageLogic._getIndex(preservedIndex, currentMode)
+                        .clamp(1, maxIdx);
+                logic.clearPhotoViewControllers();
+                final targetPage =
+                    ComicReadingPageLogic._getPage(newIndex, currentMode);
+                logic.replacePageController(targetPage);
+                logic.index = newIndex;
                 setState(() {});
+                logic.update(["ToolBar"]);
                 logic.update();
               },
             ),
@@ -293,9 +342,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 );
               });
               appdata.updateSettings();
-              try {
-                StateController.find<ComicReadingPageLogic>().update();
-              } catch (_) {}
+              logic.update();
             },
           ),
         ),
@@ -355,11 +402,14 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 max: 40,
                 min: 0,
                 divisions: 40,
-                value: int.parse(appdata.getReaderSetting(
-                  isEnabledSpecificSettings ? comicId : null,
-                  isEnabledSpecificSettings ? sourceKey : null,
-                  40,
-                )).toDouble(),
+                value: (int.tryParse(appdata.getReaderSetting(
+                          isEnabledSpecificSettings ? comicId : null,
+                          isEnabledSpecificSettings ? sourceKey : null,
+                          40,
+                        )) ??
+                        30)
+                    .clamp(0, 40)
+                    .toDouble(),
                 onChanged: (v) {
                   if (v == 0) return;
                   appdata.setReaderSetting(
@@ -441,11 +491,14 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               max: 20,
               min: 0,
               divisions: 20,
-              value: int.parse(appdata.getReaderSetting(
-                isEnabledSpecificSettings ? comicId : null,
-                isEnabledSpecificSettings ? sourceKey : null,
-                33,
-              )).toDouble(),
+              value: (int.tryParse(appdata.getReaderSetting(
+                        isEnabledSpecificSettings ? comicId : null,
+                        isEnabledSpecificSettings ? sourceKey : null,
+                        33,
+                      )) ??
+                      3)
+                  .clamp(0, 20)
+                  .toDouble(),
               onChanged: (v) {
                 if (v == 0) return;
                 appdata.setReaderSetting(
@@ -483,7 +536,15 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                   ) ==
                   "1",
               onChanged: (b) {
-                b ? setKeepScreenOn() : cancelKeepScreenOn();
+                if (supportsKeepScreenOn) {
+                  if (b) {
+                    setKeepScreenOn();
+                    logic.keepScreenOnHeld = true;
+                  } else {
+                    cancelKeepScreenOn();
+                    logic.keepScreenOnHeld = false;
+                  }
+                }
                 setState(() {
                   appdata.setReaderSetting(
                     isEnabledSpecificSettings ? comicId : null,
@@ -529,11 +590,13 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               leading: const Icon(Icons.screen_lock_rotation),
               title: Text("固定屏幕方向".tl),
               trailing: Select(
-                initialValue: int.parse(appdata.getReaderSetting(
-                  isEnabledSpecificSettings ? comicId : null,
-                  isEnabledSpecificSettings ? sourceKey : null,
-                  76,
-                )),
+                initialValue: (int.tryParse(appdata.getReaderSetting(
+                          isEnabledSpecificSettings ? comicId : null,
+                          isEnabledSpecificSettings ? sourceKey : null,
+                          76,
+                        )) ??
+                        0)
+                    .clamp(0, 2),
                 values: [
                   "禁用".tl,
                   "横屏".tl,
@@ -574,11 +637,13 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               leading: const Icon(Icons.fit_screen_outlined),
               title: Text("图片缩放".tl),
               trailing: Select(
-                initialValue: int.parse(appdata.getReaderSetting(
-                  isEnabledSpecificSettings ? comicId : null,
-                  isEnabledSpecificSettings ? sourceKey : null,
-                  41,
-                )),
+                initialValue: (int.tryParse(appdata.getReaderSetting(
+                          isEnabledSpecificSettings ? comicId : null,
+                          isEnabledSpecificSettings ? sourceKey : null,
+                          41,
+                        )) ??
+                        0)
+                    .clamp(0, 2),
                 values: ["容纳".tl, "适应宽度".tl, "适应高度".tl],
                 onChange: (int i) {
                   appdata.setReaderSetting(
@@ -588,7 +653,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                     i.toString(),
                   );
                   appdata.updateSettings();
-                  logic.photoViewController.resetWithNewBoxFit(switch (i) {
+                  logic.maybePhotoViewController?.resetWithNewBoxFit(switch (i) {
                     0 => BoxFit.contain,
                     1 => BoxFit.fitWidth,
                     2 => BoxFit.fitHeight,

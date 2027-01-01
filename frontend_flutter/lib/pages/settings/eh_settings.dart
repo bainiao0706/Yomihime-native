@@ -20,7 +20,7 @@ class _EhSettingsState extends State<EhSettings> {
           leading: const Icon(Icons.dns),
           title: Text("画廊站点".tl),
           trailing: components.Select(
-            initialValue: int.parse(appdata.settings[20]),
+            initialValue: (int.tryParse(appdata.settings[20]) ?? 0).clamp(0, 1),
             width: 150,
             values: const [
               "e-hentai.org",
@@ -99,15 +99,29 @@ class _EhProfileSelectPageState extends State<EhProfileSelectPage> {
 
   String? error;
 
+  @override
+  void initState() {
+    super.initState();
+    loadData();
+  }
+
   void loadData() async {
+    if (!loading && mounted) {
+      setState(() {
+        loading = true;
+        error = null;
+      });
+    }
     var res = await EhNetwork().getProfiles();
-    loading = false;
+    if (!mounted) return;
     if (res.error) {
       setState(() {
+        loading = false;
         error = res.errorMessageWithoutNull;
       });
     } else {
       setState(() {
+        loading = false;
         profiles = res.data;
       });
     }
@@ -115,12 +129,15 @@ class _EhProfileSelectPageState extends State<EhProfileSelectPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) {
-      loadData();
-    }
     return Scaffold(
       appBar: AppBar(
         title: const Text("Profile"),
+        actions: [
+          IconButton(
+            onPressed: loading ? null : loadData,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: loading
           ? const Center(
@@ -134,12 +151,9 @@ class _EhProfileSelectPageState extends State<EhProfileSelectPage> {
     );
   }
 
-  Widget buildBody(){
-    profiles?[""] = "Do not modify";
-    var keys = profiles?.keys.toList();
-    if(keys != null){
-      keys.sort();
-    }
+  Widget buildBody() {
+    final map = <String, String>{...?profiles, "": "Do not modify"};
+    final keys = map.keys.toList()..sort();
     return RadioGroup<String>(
       groupValue: appdata.settings[75],
       onChanged: (value) async {
@@ -150,10 +164,10 @@ class _EhProfileSelectPageState extends State<EhProfileSelectPage> {
         appdata.updateSettings();
       },
       child: ListView.builder(
-        itemCount: profiles!.length,
+        itemCount: keys.length,
         itemBuilder: (context, index) {
-          var key = keys!.elementAt(index);
-          var value = profiles![key]!;
+          var key = keys[index];
+          var value = map[key] ?? '';
           return RadioListTile<String>(
             title: Text(value),
             value: key,

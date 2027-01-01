@@ -711,74 +711,124 @@ extension LocalSync on Library {
   }
 
   // Online identifiers only. No local paths, executable files or credentials.
-  JsonMap snapshot({Set<(String, String)> preserve = const {}}) => {
-        'format': 'yomihime/1',
-        'clearedAt': _globalHistoryClearedAt(),
-        'books': [
-          for (final b in rows(
-                  "SELECT * FROM books WHERE source!='local' ORDER BY id DESC")
-              .where((b) =>
-                  b['favorite'] == 1 ||
-                  preserve
-                      .contains((b['source'] as String, b['url'] as String))))
-            () {
-              final int bookId = b['id'] as int;
-              final String source = b['source'] as String;
-              final String url = b['url'] as String;
-              final note = (rows(
-                        'SELECT note FROM book_meta WHERE book=?',
-                        [bookId],
-                      ).firstOrNull?['note'] as String?) ??
-                  '';
-              return <String, dynamic>{
-                'title': b['title'],
-                'source': source,
-                'url': url,
-                'cover': b['cover'],
-                'favorite': b['favorite'],
-                'clearedAt': _bookHistoryClearedAt(source, url),
-                'note': note,
-                'tracks': _bookTracksForSnapshot(bookId),
-                'labels': labels(bookId),
-                'chapters': [
-                  for (final c in rows(
-                      '''SELECT c.url,c.name,c.ordinal,c.added,c.active,c.page,c.total,c.visited,c.finished,c.bookmark,
-        coalesce(m.marked,0) marked,m.number,coalesce(m.status_updated,0) status_updated
+  JsonMap snapshot({
+    Set<(String, String)> preserve = const {},
+    bool? includeHidden,
+    bool includeUnfavorited = true,
+  }) {
+    final showHidden = includeHidden ?? true;
+    final hiddenCategories = showHidden
+        ? const <String>{}
+        : rows('SELECT category FROM category_meta WHERE is_hidden!=0')
+            .map((r) => r['category'] as String)
+            .toSet();
+    final hiddenBookIds = showHidden
+        ? const <int>{}
+        : rows(
+            'SELECT DISTINCT m.book FROM membership m JOIN category_meta cm ON cm.category=m.category WHERE cm.is_hidden!=0 AND m.book IS NOT NULL',
+          ).map((r) => r['book'] as int).toSet();
+    final categoryMetaMap = <String, dynamic>{};
+    for (final row in rows(
+      'SELECT category, is_hidden, include_in_update, sort_key, sort_asc FROM category_meta ORDER BY category',
+    )) {
+      final isHidden = ((row['is_hidden'] as int?) ?? 0) != 0;
+      if (!showHidden && isHidden) continue;
+      categoryMetaMap[row['category'] as String] = <String, dynamic>{
+        'isHidden': isHidden,
+        'includeInUpdate': ((row['include_in_update'] as int?) ?? 1) != 0,
+        'sortKey': (row['sort_key'] as String?) ?? '',
+        'sortAsc': ((row['sort_asc'] as int?) ?? 0) != 0,
+      };
+    }
+    return {
+      'format': 'yomihime/1',
+      'clearedAt': _globalHistoryClearedAt(),
+      'categoryMeta': categoryMetaMap,
+      'books': [
+        for (final b in rows(
+                "SELECT * FROM books WHERE source!='local' ORDER BY id DESC")
+            .where((b) {
+          final bookId = b['id'] as int;
+          if (!showHidden && hiddenBookIds.contains(bookId)) return false;
+          return b['favorite'] == 1 ||
+              (includeUnfavorited && ((b['unfavorited'] as int?) ?? 0) != 0) ||
+              preserve.contains((b['source'] as String, b['url'] as String));
+        }))
+          () {
+            final int bookId = b['id'] as int;
+            final String source = b['source'] as String;
+            final String url = b['url'] as String;
+            final note = (rows(
+                      'SELECT note FROM book_meta WHERE book=?',
+                      [bookId],
+                    ).firstOrNull?['note'] as String?) ??
+                '';
+            final bookLabels = showHidden
+                ? labels(bookId)
+                : labels(bookId)
+                    .where((name) => !hiddenCategories.contains(name))
+                    .toList();
+            return <String, dynamic>{
+              'title': b['title'],
+              'source': source,
+              'url': url,
+              'cover': b['cover'],
+              'favorite': b['favorite'],
+              'unfavorited': (b['unfavorited'] as int?) ?? 0,
+              'favoriteUpdated': (b['favorite_updated'] as int?) ?? 0,
+              'clearedAt': _bookHistoryClearedAt(source, url),
+              'note': note,
+              'tracks': _bookTracksForSnapshot(bookId),
+              'labels': bookLabels,
+              'chapters': [
+                for (final c in rows(
+                    '''SELECT c.url,c.name,c.ordinal,c.added,c.active,c.page,c.total,c.visited,c.finished,c.bookmark,
+        coalesce(m.marked,0) marked,m.number,coalesce(m.status_updated,0) status_updated,
+        coalesce(m.history_cleared,0) history_cleared
         FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
         WHERE c.book=? ORDER BY c.ordinal''', [bookId]))
-                    <String, dynamic>{
-                      'url': c['url'],
-                      'name': c['name'],
-                      'ordinal': c['ordinal'],
-                      'added': c['added'],
-                      'active': c['active'],
-                      'page': c['page'],
-                      'total': c['total'],
-                      'visited': c['visited'],
-                      'finished': c['finished'],
-                      'bookmark': c['bookmark'],
-                      'marked': c['marked'],
-                      'number': c['number'],
-                      'statusUpdated': c['status_updated'] ?? 0,
-                    },
-                ],
-              };
-            }()
-        ]
-      };
+                  <String, dynamic>{
+                    'url': c['url'],
+                    'name': c['name'],
+                    'ordinal': c['ordinal'],
+                    'added': c['added'],
+                    'active': c['active'],
+                    'page': c['page'],
+                    'total': c['total'],
+                    'visited': c['visited'],
+                    'finished': c['finished'],
+                    'bookmark': c['bookmark'],
+                    'marked': c['marked'],
+                    'number': c['number'],
+                    'statusUpdated': c['status_updated'] ?? 0,
+                    'historyCleared': c['history_cleared'] ?? 0,
+                  },
+              ],
+            };
+          }()
+      ],
+    };
+  }
 
   MergeReport mergeDetailed(
     JsonMap data, {
     bool restoreFavorites = false,
     bool manualRestore = false,
-  }) =>
-      _transaction(
-        () => _mergeRows(
-          data,
-          restoreFavorites: restoreFavorites,
-          manualRestore: manualRestore,
-        ),
-      );
+  }) {
+    final purgeTargets = <String>[];
+    final report = _transaction(
+      () => _mergeRows(
+        data,
+        restoreFavorites: restoreFavorites,
+        manualRestore: manualRestore,
+        nativeHistoryPurgeTargets: purgeTargets,
+      ),
+    );
+    if (purgeTargets.isNotEmpty) {
+      _purgeNativeHistorySync(targets: purgeTargets);
+    }
+    return report;
+  }
 
   int merge(
     JsonMap data, {
@@ -797,10 +847,14 @@ extension LocalSync on Library {
     db.execute('SAVEPOINT dav_preview');
     try {
       _mergeRows(data);
-      return snapshot(preserve: preserve);
+      return snapshot(preserve: preserve, includeHidden: hiddenCategoriesUnlocked);
     } finally {
-      db.execute('ROLLBACK TO dav_preview');
-      db.execute('RELEASE dav_preview');
+      try {
+        db.execute('ROLLBACK TO dav_preview');
+      } catch (_) {}
+      try {
+        db.execute('RELEASE dav_preview');
+      } catch (_) {}
     }
   }
 
@@ -808,6 +862,7 @@ extension LocalSync on Library {
     JsonMap data, {
     bool restoreFavorites = false,
     bool manualRestore = false,
+    List<String>? nativeHistoryPurgeTargets,
   }) {
     if (data['format'] != 'yomihime/1' || data['books'] is! List) {
       throw const FormatException('未知的同步文件');
@@ -818,6 +873,67 @@ extension LocalSync on Library {
     var restoredFavorites = 0;
     final skippedReasons = <String>[];
     final restoredFields = <String>{};
+    final affectedHistoryBookIds = <int>{};
+
+    final rawCategoryMeta = data['categoryMeta'];
+    if (rawCategoryMeta is Map) {
+      for (final entry in rawCategoryMeta.entries) {
+        final rawName = entry.key;
+        final val = entry.value;
+        if (rawName is! String || rawName.trim().isEmpty || val is! Map) {
+          continue;
+        }
+        final name = rawName.trim();
+        db.execute('INSERT OR IGNORE INTO categories(name) VALUES(?)', [name]);
+        final existing = rows(
+          'SELECT is_hidden, include_in_update, sort_key, sort_asc FROM category_meta WHERE category=?',
+          [name],
+        ).firstOrNull;
+        final remoteHidden = val['isHidden'] == true || val['is_hidden'] == 1;
+        final remoteInclude = val.containsKey('includeInUpdate')
+            ? val['includeInUpdate'] != false
+            : (val.containsKey('include_in_update')
+                ? val['include_in_update'] != 0
+                : true);
+        final remoteSortKey =
+            ((val['sortKey'] ?? val['sort_key']) as String?)?.trim() ?? '';
+        final remoteSortAsc = val['sortAsc'] == true || val['sort_asc'] == 1;
+        final nextHidden =
+            (existing != null && ((existing['is_hidden'] as int?) ?? 0) != 0) ||
+                    remoteHidden
+                ? 1
+                : 0;
+        final nextInclude = existing == null
+            ? (remoteInclude ? 1 : 0)
+            : ((((existing['include_in_update'] as int?) ?? 1) != 0 &&
+                    remoteInclude)
+                ? 1
+                : 0);
+        final localSortKey = (existing?['sort_key'] as String?) ?? '';
+        final nextSortKey =
+            localSortKey.isNotEmpty ? localSortKey : remoteSortKey;
+        final nextSortAsc = existing != null && localSortKey.isNotEmpty
+            ? (((existing['sort_asc'] as int?) ?? 0) != 0 ? 1 : 0)
+            : (remoteSortAsc ? 1 : 0);
+        db.execute(
+          '''INSERT INTO category_meta(category, is_hidden, include_in_update, sort_key, sort_asc)
+             VALUES(?,?,?,?,?)
+             ON CONFLICT(category) DO UPDATE SET
+               is_hidden=excluded.is_hidden,
+               include_in_update=excluded.include_in_update,
+               sort_key=excluded.sort_key,
+               sort_asc=excluded.sort_asc''',
+          [name, nextHidden, nextInclude, nextSortKey, nextSortAsc],
+        );
+        if (existing == null ||
+            ((existing['is_hidden'] as int?) ?? 0) != nextHidden ||
+            ((existing['include_in_update'] as int?) ?? 1) != nextInclude ||
+            localSortKey != nextSortKey ||
+            ((existing['sort_asc'] as int?) ?? 0) != nextSortAsc) {
+          restoredFields.add('categories');
+        }
+      }
+    }
 
     final rawRemoteGlobalCleared = _asInt(data['clearedAt']) ?? 0;
     final remoteGlobalClearedAt =
@@ -825,6 +941,17 @@ extension LocalSync on Library {
     final localGlobalClearedAt = _globalHistoryClearedAt();
     if (!manualRestore && remoteGlobalClearedAt > localGlobalClearedAt) {
       setOption('history.clearedAt', '$remoteGlobalClearedAt');
+      if (nativeHistoryPurgeTargets != null) {
+        for (final row in rows(
+          '''SELECT DISTINCT book FROM chapters
+             WHERE visited>0 AND visited<=?
+               AND book IN (SELECT id FROM books WHERE source!='local')''',
+          [remoteGlobalClearedAt],
+        )) {
+          final bId = row['book'];
+          if (bId is int) affectedHistoryBookIds.add(bId);
+        }
+      }
       db.execute(
         '''UPDATE chapters SET visited=0
            WHERE visited>0 AND visited<=?
@@ -842,17 +969,31 @@ extension LocalSync on Library {
       final title = b['title'] as String;
       final cover = b['cover'] as String;
       final remoteIsFav = b['favorite'] != 0 && b['favorite'] != false;
+      final parsedFavUpdated =
+          _asInt(b['favoriteUpdated'] ?? b['favorite_updated']) ?? 0;
+      final remoteFavUpdated = parsedFavUpdated > 0 ? parsedFavUpdated : 0;
+      final remoteUnfav = b.containsKey('unfavorited')
+          ? (b['unfavorited'] == 1 || b['unfavorited'] == true ? 1 : 0)
+          : ((!remoteIsFav && remoteFavUpdated > 0) ? 1 : 0);
 
       final existingBook = rows(
-        'SELECT id, favorite, unfavorited FROM books WHERE source=? AND url=?',
+        'SELECT id, favorite, unfavorited, favorite_updated FROM books WHERE source=? AND url=?',
         [source, url],
       ).firstOrNull;
 
       final int id;
       if (existingBook == null) {
         db.execute(
-          'INSERT INTO books(source,url,title,cover,favorite,unfavorited) VALUES(?,?,?,?,?,?)',
-          [source, url, title, cover, remoteIsFav ? 1 : 0, 0],
+          'INSERT INTO books(source,url,title,cover,favorite,unfavorited,favorite_updated) VALUES(?,?,?,?,?,?,?)',
+          [
+            source,
+            url,
+            title,
+            cover,
+            remoteIsFav ? 1 : 0,
+            remoteUnfav,
+            remoteFavUpdated,
+          ],
         );
         id = db.lastInsertRowId;
         added++;
@@ -861,10 +1002,22 @@ extension LocalSync on Library {
         id = existingBook['id'] as int;
         final localFav = (existingBook['favorite'] as int?) ?? 1;
         final localUnfav = (existingBook['unfavorited'] as int?) ?? 0;
+        final localFavUpdated =
+            (existingBook['favorite_updated'] as int?) ?? 0;
         if (localFav == 0 && localUnfav == 0) {
           if (remoteIsFav) {
-            db.execute('UPDATE books SET favorite=1 WHERE id=?', [id]);
+            db.execute(
+              'UPDATE books SET favorite=1, unfavorited=0, favorite_updated=? WHERE id=?',
+              [max(localFavUpdated, remoteFavUpdated), id],
+            );
             restoredFavorites++;
+            restoredFields.add('books');
+          } else if (remoteUnfav == 1 && remoteFavUpdated > localFavUpdated) {
+            db.execute(
+              'UPDATE books SET favorite=0, unfavorited=1, favorite_updated=? WHERE id=?',
+              [remoteFavUpdated, id],
+            );
+            updated++;
             restoredFields.add('books');
           } else {
             updated++;
@@ -872,17 +1025,51 @@ extension LocalSync on Library {
         } else if (localFav == 0 && localUnfav == 1) {
           if (restoreFavorites && remoteIsFav) {
             db.execute(
-              'UPDATE books SET favorite=1, unfavorited=0 WHERE id=?',
-              [id],
+              'UPDATE books SET favorite=1, unfavorited=0, favorite_updated=? WHERE id=?',
+              [max(localFavUpdated, max(remoteFavUpdated, _now)), id],
             );
             restoredFavorites++;
             restoredFields.add('books');
-          } else {
+          } else if (remoteIsFav && remoteFavUpdated > localFavUpdated) {
+            db.execute(
+              'UPDATE books SET favorite=1, unfavorited=0, favorite_updated=? WHERE id=?',
+              [remoteFavUpdated, id],
+            );
+            restoredFavorites++;
+            restoredFields.add('books');
+          } else if (!remoteIsFav &&
+              remoteUnfav == 1 &&
+              remoteFavUpdated > localFavUpdated) {
+            db.execute(
+              'UPDATE books SET favorite_updated=? WHERE id=?',
+              [remoteFavUpdated, id],
+            );
+            updated++;
+          } else if (remoteIsFav) {
             skipped++;
             skippedReasons.add('跳过恢复收藏：$title（用户已手动取消收藏）');
+          } else {
+            updated++;
           }
         } else {
-          updated++;
+          if (!remoteIsFav &&
+              remoteUnfav == 1 &&
+              remoteFavUpdated > localFavUpdated) {
+            db.execute(
+              'UPDATE books SET favorite=0, unfavorited=1, favorite_updated=? WHERE id=?',
+              [remoteFavUpdated, id],
+            );
+            updated++;
+            restoredFields.add('books');
+          } else {
+            if (remoteIsFav && remoteFavUpdated > localFavUpdated) {
+              db.execute(
+                'UPDATE books SET favorite_updated=? WHERE id=?',
+                [remoteFavUpdated, id],
+              );
+            }
+            updated++;
+          }
         }
       }
 
@@ -922,6 +1109,7 @@ extension LocalSync on Library {
         );
         if (db.getUpdatedRows() > 0) {
           restoredFields.add('historyTombstones');
+          affectedHistoryBookIds.add(id);
         }
       }
 
@@ -1157,20 +1345,38 @@ extension LocalSync on Library {
             _asInt(c['statusUpdated'] ?? c['status_updated']) ?? 0;
         final remoteStatusUpdated =
             parsedStatusUpdated > 0 ? parsedStatusUpdated : 0;
-
-        final effectiveRemoteVisited = (!manualRestore &&
-                rawRemoteVisited > 0 &&
-                rawRemoteVisited <= effectiveClearedAt)
-            ? 0
-            : rawRemoteVisited;
+        final parsedHistoryCleared =
+            _asInt(c['historyCleared'] ?? c['history_cleared']) ?? 0;
+        final remoteChapterClearedAt =
+            parsedHistoryCleared > 0 ? parsedHistoryCleared : 0;
 
         final localCh = rows(
           '''SELECT c.id, c.added, c.active, c.page, c.total, c.visited, c.finished, c.bookmark,
-             coalesce(m.marked, 0) marked, coalesce(m.status_updated, 0) status_updated
+             coalesce(m.marked, 0) marked, coalesce(m.status_updated, 0) status_updated,
+             coalesce(m.history_cleared, 0) history_cleared
              FROM chapters c LEFT JOIN chapter_meta m ON m.chapter=c.id
              WHERE c.book=? AND c.url=?''',
           [id, chUrl],
         ).firstOrNull;
+        final localChapterClearedAt =
+            (localCh?['history_cleared'] as int?) ?? 0;
+        var chapterEffectiveClearedAt = effectiveClearedAt;
+        if (!manualRestore) {
+          if (remoteChapterClearedAt > chapterEffectiveClearedAt) {
+            chapterEffectiveClearedAt = remoteChapterClearedAt;
+          }
+          if (localChapterClearedAt > chapterEffectiveClearedAt) {
+            chapterEffectiveClearedAt = localChapterClearedAt;
+          }
+        }
+        final nextHistoryCleared =
+            max(localChapterClearedAt, remoteChapterClearedAt);
+
+        final effectiveRemoteVisited = (!manualRestore &&
+                rawRemoteVisited > 0 &&
+                rawRemoteVisited <= chapterEffectiveClearedAt)
+            ? 0
+            : rawRemoteVisited;
 
         final int ch;
         if (localCh == null) {
@@ -1203,23 +1409,31 @@ extension LocalSync on Library {
             restoredFields.add('activeState');
           }
           db.execute(
-            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated)
-               VALUES(?,?,?,?)
+            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated,history_cleared)
+               VALUES(?,?,?,?,?)
                ON CONFLICT(chapter) DO UPDATE SET
                  marked=max(marked,excluded.marked),
                  number=coalesce(number,excluded.number),
-                 status_updated=max(status_updated,excluded.status_updated)''',
-            [ch, c['number'] as num?, mark, remoteStatusUpdated],
+                 status_updated=max(status_updated,excluded.status_updated),
+                 history_cleared=max(history_cleared,excluded.history_cleared)''',
+            [
+              ch,
+              c['number'] as num?,
+              mark,
+              remoteStatusUpdated,
+              remoteChapterClearedAt,
+            ],
           );
         } else {
           ch = localCh['id'] as int;
           var localVisited = (localCh['visited'] as int?) ?? 0;
           if (!manualRestore &&
               localVisited > 0 &&
-              localVisited <= effectiveClearedAt) {
+              localVisited <= chapterEffectiveClearedAt) {
             db.execute('UPDATE chapters SET visited=0 WHERE id=?', [ch]);
             localVisited = 0;
             restoredFields.add('historyTombstones');
+            affectedHistoryBookIds.add(id);
           }
           final localFinished = (localCh['finished'] as int?) ?? 0;
           final localStatusUpdated = (localCh['status_updated'] as int?) ?? 0;
@@ -1283,14 +1497,33 @@ extension LocalSync on Library {
           }
 
           db.execute(
-            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated)
-               VALUES(?,?,?,?)
+            '''INSERT INTO chapter_meta(chapter,number,marked,status_updated,history_cleared)
+               VALUES(?,?,?,?,?)
                ON CONFLICT(chapter) DO UPDATE SET
                  marked=max(marked,excluded.marked),
                  number=coalesce(number,excluded.number),
-                 status_updated=max(status_updated,excluded.status_updated)''',
-            [ch, c['number'] as num?, mark, nextStatusUpdated],
+                 status_updated=max(status_updated,excluded.status_updated),
+                 history_cleared=max(history_cleared,excluded.history_cleared)''',
+            [
+              ch,
+              c['number'] as num?,
+              mark,
+              nextStatusUpdated,
+              nextHistoryCleared,
+            ],
           );
+        }
+      }
+    }
+    if (nativeHistoryPurgeTargets != null &&
+        affectedHistoryBookIds.isNotEmpty) {
+      for (final bId in affectedHistoryBookIds) {
+        final remaining = rows(
+          'SELECT 1 FROM chapters WHERE book=? AND visited>0 LIMIT 1',
+          [bId],
+        );
+        if (remaining.isEmpty) {
+          nativeHistoryPurgeTargets.add('native-$bId');
         }
       }
     }
@@ -1309,7 +1542,7 @@ extension LocalSync on Library {
         .clamp(1, 500);
     final dir = Directory(p.join(home.path, 'backups'));
     if (!dir.existsSync()) return 0;
-    final pattern = RegExp(r'^online-\d{16}\.json$');
+    final pattern = RegExp(r'^auto-online-\d{16}\.json$');
     final entries = dir
         .listSync(followLinks: false)
         .whereType<File>()
@@ -1331,9 +1564,13 @@ extension LocalSync on Library {
     final dir =
         await Directory(p.join(home.path, 'backups')).create(recursive: true);
     final stamp = _clockNow(now).microsecondsSinceEpoch;
-    final file = File(p.join(dir.path, 'online-$stamp.json'));
+    // Older online-* files may be manual backups. Never prune them.
+    final prefix = prune ? 'auto-online' : 'online';
+    final file = File(p.join(dir.path, '$prefix-$stamp.json'));
     final tmp = await File('${file.path}.tmp')
-        .writeAsString(jsonEncode(snapshot()), flush: true);
+        .writeAsString(
+            jsonEncode(snapshot(includeHidden: hiddenCategoriesUnlocked)),
+            flush: true);
     final result = await tmp.rename(file.path);
     if (prune) pruneAutoBackups();
     return result;
@@ -1485,6 +1722,7 @@ extension LocalSync on Library {
           } else {
             throw StateError('读取同步文件失败 HTTP ${remote.status}');
           }
+          if (_disposed) return 0;
           if (restoreOnly) {
             if (pending == null) throw StateError('远端没有可恢复的同步文件');
             count = merge(pending);
@@ -1493,8 +1731,9 @@ extension LocalSync on Library {
             return count;
           }
           onProgress?.call(0.85, 'uploading');
-          final outgoing =
-              pending == null ? snapshot() : _previewMerge(pending, preserve);
+          final outgoing = pending == null
+              ? snapshot(includeHidden: hiddenCategoriesUnlocked)
+              : _previewMerge(pending, preserve);
           final payload = utf8.encode(jsonEncode(outgoing));
           if (payload.length > 48 * 1024 * 1024) {
             throw StateError('同步文件超过 48 MiB');
@@ -1508,6 +1747,7 @@ extension LocalSync on Library {
           } on TimeoutException {
             throw StateError('WebDAV 上传超时，已回滚本次合并');
           }
+          if (_disposed) return 0;
           if (put.status == 412) {
             throw StateError('其他设备已更新远端文件（HTTP 412），已回滚本次合并，请重新同步');
           }
@@ -1529,8 +1769,10 @@ extension LocalSync on Library {
           onProgress?.call(1.0, 'done');
           return count;
         } catch (e) {
-          setOption('lastDavError', e.toString());
-          _changed();
+          if (!_disposed) {
+            setOption('lastDavError', e.toString());
+            _changed();
+          }
           rethrow;
         }
       });
@@ -1917,6 +2159,7 @@ extension LocalSync on Library {
           if (saved is! int) throw StateError('AniList 返回的进度无效');
           actual = saved >= actual ? saved : actual;
         }
+        if (_disposed) return actual;
         db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
             [actual, id, media]);
         _changed();
@@ -2581,6 +2824,7 @@ extension LocalSync on Library {
           },
           allow404: service == 'mangabaka',
         );
+        if (_disposed) return <String, dynamic>{};
         if (service == 'mangabaka' && res.status == 404) {
           _setTrackerAccountState(service, 'unverified',
               error: '平台未返回账户资料接口');
@@ -2607,20 +2851,24 @@ extension LocalSync on Library {
           }
         }
       }
+      if (_disposed) return <String, dynamic>{};
       _setTrackerAccountState(service, 'loggedIn', username: username);
     } on SocketException {
+      if (_disposed) return <String, dynamic>{};
       if (secret(trackerSecretKey(service)) != token) {
         return trackerAccountStatus(service);
       }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 网络连接失败');
     } on TimeoutException {
+      if (_disposed) return <String, dynamic>{};
       if (secret(trackerSecretKey(service)) != token) {
         return trackerAccountStatus(service);
       }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 验证请求超时');
     } on StateError catch (e) {
+      if (_disposed) return <String, dynamic>{};
       if (secret(trackerSecretKey(service)) != token) {
         return trackerAccountStatus(service);
       }
@@ -2633,12 +2881,14 @@ extension LocalSync on Library {
         _setTrackerAccountState(service, 'networkError', error: msg);
       }
     } catch (_) {
+      if (_disposed) return <String, dynamic>{};
       if (secret(trackerSecretKey(service)) != token) {
         return trackerAccountStatus(service);
       }
       _setTrackerAccountState(service, 'networkError',
           error: '$label 验证失败，请检查网络后重试');
     }
+    if (_disposed) return <String, dynamic>{};
     _changed();
     return trackerAccountStatus(service);
   }
@@ -3172,6 +3422,7 @@ extension LocalSync on Library {
           }
         }
 
+        if (_disposed) return null;
         final latest = serviceTrack(bookId, service);
         if (latest == null || latest['media'] != mediaId) {
           throw StateError('追踪绑定已变更');
@@ -3707,6 +3958,7 @@ extension LocalSync on Library {
         if (serviceTrack(bookId, service)?['media'] != mediaId) {
           throw StateError('追踪绑定已变更');
         }
+        if (_disposed) return actualProgress;
         if (service == 'anilist') {
           db.execute('UPDATE tracks SET synced=? WHERE book=? AND media=?',
               [actualProgress.floor(), bookId, mediaId]);
@@ -4211,6 +4463,7 @@ extension LocalSync on Library {
           default:
             throw ArgumentError.value(service, 'service', '不支持的追踪服务');
         }
+        if (_disposed) return actual;
         final latest = serviceTrack(bookId, service);
         if (latest == null || latest['media'] != mediaId) {
           throw StateError('追踪绑定已变更');
@@ -4641,19 +4894,24 @@ extension LocalSync on Library {
                 }
               }
             case 'backup':
-              await backup(now: () => nowTime);
-              pruneAutoBackups();
+              await backup(now: () => nowTime, prune: true);
             case 'dav':
               await syncDav(now: () => nowTime);
             case 'track':
+              if (shouldSyncProgress?.call(false) != true) break;
               for (final svc in kTrackerServices) {
                 if (_disposed) return;
                 if (svc == 'anilist') {
                   for (final t in rows('SELECT * FROM tracks')) {
                     if (_disposed) return;
-                    if (completed(t['book']) > t['synced']) {
+                    if (shouldSyncProgress?.call(false) != true) break;
+                    final bookId = t['book'] as int;
+                    if (isBookHidden(bookId)) continue;
+                    if (completed(bookId) > (t['synced'] as int)) {
                       try {
-                        await pushTrack(t['book']);
+                        if (shouldSyncProgress?.call(false) != true) break;
+                        if (isBookHidden(bookId)) continue;
+                        await pushTrack(bookId);
                       } catch (_) {
                         taskFailed = true;
                         errors.add('追踪同步失败');
@@ -4663,16 +4921,20 @@ extension LocalSync on Library {
                 } else {
                   final prefix = 'track.$svc.';
                   for (final row in rows(
-                      'SELECT key FROM options WHERE key LIKE ?',
-                      ['$prefix%'])) {
+                      'SELECT key FROM options WHERE substr(key, 1, length(?)) = ?',
+                      [prefix, prefix])) {
                     if (_disposed) return;
+                    if (shouldSyncProgress?.call(false) != true) break;
                     final key = row['key'] as String;
                     final bookId = int.tryParse(key.substring(prefix.length));
                     if (bookId == null) continue;
+                    if (isBookHidden(bookId)) continue;
                     final binding = serviceTrack(bookId, svc);
                     if (binding == null) continue;
                     if (completed(bookId) > (binding['synced'] as int)) {
                       try {
+                        if (shouldSyncProgress?.call(false) != true) break;
+                        if (isBookHidden(bookId)) continue;
                         await pushServiceTrack(bookId, svc);
                       } catch (_) {
                         taskFailed = true;
@@ -4687,6 +4949,7 @@ extension LocalSync on Library {
           taskFailed = true;
           errors.add('$task 执行失败');
         }
+        if (_disposed) return;
         if (taskFailed) {
           setOption('fail.$task', '${fails + 1}');
         } else {

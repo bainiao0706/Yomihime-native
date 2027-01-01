@@ -2,9 +2,7 @@
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
-#include <fstream>
 #include "resource.h"
-#include <filesystem>
 #include "app_links/app_links_plugin_c_api.h"
 
 namespace {
@@ -160,23 +158,6 @@ bool Win32Window::SendAppLinkToInstance(const std::wstring& title) {
     return false;
 }
 
-void Win32Window::readPlacement(HWND hwnd) {
-    WINDOWPLACEMENT windowsPlacement{};
-    wchar_t appDataPath[MAX_PATH];
-    GetEnvironmentVariableW(L"APPDATA", appDataPath, MAX_PATH);
-    std::wstring path{appDataPath};
-    path += L"\\com.github.pacalini\\pica_comic";
-    if (!std::filesystem::exists(path)) {
-        std::filesystem::create_directories(path);
-    }
-    path += L"\\location.data";
-    std::ifstream file{path, std::ios::binary};
-    if (file.good()) {
-        file.read(reinterpret_cast<char*>(&windowsPlacement), sizeof(WINDOWPLACEMENT));
-        SetWindowPlacement(hwnd, &windowsPlacement);
-    }
-}
-
 bool Win32Window::Create(const std::wstring& title,
                          const Point& origin,
                          const Size& size) {
@@ -268,7 +249,7 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
@@ -278,7 +259,7 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
@@ -310,8 +291,10 @@ void Win32Window::SetChildContent(HWND content) {
 }
 
 RECT Win32Window::GetClientArea() {
-  RECT frame;
-  GetClientRect(window_handle_, &frame);
+  RECT frame{};
+  if (window_handle_ != nullptr) {
+    GetClientRect(window_handle_, &frame);
+  }
   return frame;
 }
 

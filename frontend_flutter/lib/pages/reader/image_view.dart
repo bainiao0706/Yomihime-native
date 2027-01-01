@@ -3,6 +3,8 @@ part of 'comic_reading_page.dart';
 extension ScrollExtension on ScrollController {
   static final _targets = Expando<_ScrollTarget>();
   static int lastWheelFlipMs = 0;
+  static int lastChapterSwitchMs = 0;
+  static double overscrollAccum = 0.0;
 
   bool get scrollReady => hasClients && positions.length == 1 &&
       position.hasPixels && position.hasContentDimensions;
@@ -69,16 +71,43 @@ extension ImageExt on ComicReadingPage {
         return;
       }
       final dy = event.scrollDelta.dy;
-      if (dy > 0 && logic.isAtChapterEnd) {
-        logic.jumpToNextChapter();
-      } else if (dy < 0 && logic.isAtChapterStart) {
-        logic.jumpToLastChapter(jumpToLast: true);
+      final atEnd = dy > 0 && logic.isAtChapterEnd;
+      final atStart = dy < 0 && logic.isAtChapterStart;
+      if ((atEnd || atStart) && !logic.tools) {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (ScrollExtension.overscrollAccum * dy < 0) {
+          ScrollExtension.overscrollAccum = 0.0;
+        }
+        ScrollExtension.overscrollAccum += dy;
+        if (ScrollExtension.overscrollAccum.abs() >= 180.0 &&
+            nowMs - ScrollExtension.lastChapterSwitchMs >= 600) {
+          ScrollExtension.overscrollAccum = 0.0;
+          ScrollExtension.lastChapterSwitchMs = nowMs;
+          if (atEnd) {
+            logic.jumpToNextChapter();
+          } else {
+            logic.jumpToLastChapter(jumpToLast: true);
+          }
+        }
       } else if ((dy < 0 && logic.isAtScrollStart) ||
           (dy > 0 && logic.isAtScrollEnd)) {
+        ScrollExtension.overscrollAccum = 0.0;
         logic.scrollController.resetSmoothScroll();
-        logic.photoViewController.updateMultiple(
-            position: logic.photoViewController.position - Offset(0, dy));
+        final ctrl = logic.maybePhotoViewController;
+        if (ctrl != null) {
+          final initial = ctrl.getInitialScale?.call() ?? 1.0;
+          final currentScale = ctrl.scale ?? initial;
+          if ((currentScale - initial).abs() > 0.02) {
+            final viewportHeight = MediaQuery.sizeOf(readerContext).height;
+            final scaleRatio = initial > 0 ? currentScale / initial : currentScale;
+            final maxDy = ((viewportHeight * (scaleRatio - 1.0)) / 2)
+                .clamp(0.0, double.infinity);
+            final nextY = (ctrl.position.dy - dy).clamp(-maxDy, maxDy);
+            ctrl.updateMultiple(position: Offset(ctrl.position.dx, nextY));
+          }
+        }
       } else if (!App.isMacOS) {
+        ScrollExtension.overscrollAccum = 0.0;
         logic.scrollController.smoothTo(dy);
       }
     }
@@ -144,7 +173,7 @@ extension ImageExt on ComicReadingPage {
               ? (width - sidePad * 2).clamp(100.0, width)
               : width;
 
-          if (height / imageWidth < 1.2 && appdata.settings[43] == "1") {
+          if (height / imageWidth < 1.2 && logic.readerSetting(43) == "1") {
             imageWidth = (height / 1.2)
                 .clamp(imageWidth < 100.0 ? 0.0 : 100.0, imageWidth);
           }
@@ -167,6 +196,7 @@ extension ImageExt on ComicReadingPage {
             imageProvider: image,
             child: pageImage,
             isContinuous: true,
+            pageIndex: index,
           );
           final bottomGap =
               (gap > 0 && index < logic.urls.length - 1) ? gap : 0.0;
@@ -216,7 +246,6 @@ extension ImageExt on ComicReadingPage {
               final epId = eps.keys.elementAt(chapter);
               final chapterTitle = eps.values.elementAt(chapter);
               return PhotoViewGalleryPageOptions.customChild(
-                scaleStateController: PhotoViewScaleStateController(),
                 child: _EmbeddedChapterCommentsPage(
                   key: ValueKey((source.key, readingData.id, epId)),
                   comicId: readingData.id,
@@ -230,7 +259,6 @@ extension ImageExt on ComicReadingPage {
             imageProvider = createImageProvider(type, logic, index - 1, target);
           } else {
             return PhotoViewGalleryPageOptions.customChild(
-              scaleStateController: PhotoViewScaleStateController(),
               child: const SizedBox(),
             );
           }
@@ -238,7 +266,7 @@ extension ImageExt on ComicReadingPage {
           precacheComicImage(logic, readerContext, index, target);
 
           BoxFit getFit() {
-            switch (appdata.settings[41]) {
+            switch (logic.readerSetting(41)) {
               case "1":
                 return BoxFit.fitWidth;
               case "2":
@@ -248,10 +276,11 @@ extension ImageExt on ComicReadingPage {
             }
           }
 
-          logic.photoViewControllers[index] ??= PhotoViewController();
+          final controller =
+              logic.photoViewControllers[index] ??= PhotoViewController();
 
           return PhotoViewGalleryPageOptions.customChild(
-            controller: logic.photoViewControllers[index],
+            controller: controller,
             minScale: appdata.appSettings.readerDisableZoomOut
                 ? PhotoViewComputedScale.contained
                 : null,
@@ -260,65 +289,70 @@ extension ImageExt on ComicReadingPage {
                 : PhotoViewComputedScale.contained,
             heroAttributes:
                 PhotoViewHeroAttributes(tag: "$index/${logic.urls.length}"),
-            child: _wrapComicImage(
+            child: _PhotoViewControllerLease(
               logic: logic,
-              imageProvider: imageProvider,
-              isContinuous: false,
-              child: ComicImage(
-                filterQuality: FilterQuality.medium,
-                image: imageProvider,
-                fit: getFit(),
-                errorBuilder: (_, error, s, retry) {
-                  return Center(
-                    child: SizedBox(
-                      height: 300,
-                      width: 400,
-                      child: Column(
-                        children: [
-                          Expanded(
-                            child: Center(
-                              child: Text(
-                                error.toString(),
-                                style: TextStyle(
-                                    color: _isBackgroundDark(context)
-                                        ? Colors.white
-                                        : Colors.black87),
-                                maxLines: 3,
+              controller: controller,
+              child: _wrapComicImage(
+                logic: logic,
+                imageProvider: imageProvider,
+                isContinuous: false,
+                pageIndex: index - 1,
+                child: ComicImage(
+                  filterQuality: FilterQuality.medium,
+                  image: imageProvider,
+                  fit: getFit(),
+                  errorBuilder: (_, error, s, retry) {
+                    return Center(
+                      child: SizedBox(
+                        height: 300,
+                        width: 400,
+                        child: Column(
+                          children: [
+                            Expanded(
+                              child: Center(
+                                child: Text(
+                                  error.toString(),
+                                  style: TextStyle(
+                                      color: _isBackgroundDark(context)
+                                          ? Colors.white
+                                          : Colors.black87),
+                                  maxLines: 3,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(
-                            height: 4,
-                          ),
-                          MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: Listener(
-                              onPointerDown: (details) {
-                                TapController.ignoreNextTap = true;
-                                retry();
-                              },
-                              child: const SizedBox(
-                                width: 84,
-                                height: 36,
-                                child: Center(
-                                  child: Text(
-                                    "Retry",
-                                    style: TextStyle(color: Colors.blue),
+                            const SizedBox(
+                              height: 4,
+                            ),
+                            MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: Listener(
+                                onPointerDown: (details) {
+                                  TapController.ignoreNextTap = true;
+                                  retry();
+                                },
+                                child: const SizedBox(
+                                  width: 84,
+                                  height: 36,
+                                  child: Center(
+                                    child: Text(
+                                      "Retry",
+                                      style: TextStyle(color: Colors.blue),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                          const SizedBox(
-                            height: 16,
-                          ),
-                        ],
+                            const SizedBox(
+                              height: 16,
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  );
-                },
-                onInit: (state) => logic.imageStates.add(state),
-                onDispose: (state) => logic.imageStates.remove(state),
+                    );
+                  },
+                  onInit: (state) => logic.imageStates.add(state),
+                  onDispose: (state) => logic.imageStates.remove(state),
+                ),
               ),
             ),
           );
@@ -350,12 +384,13 @@ extension ImageExt on ComicReadingPage {
             }
             logic.jumpToNextChapter();
           } else {
-            logic.index = i;
             final comments = showCommentsAtEnd && i == logic.urls.length + 1;
+            logic.index = comments ? logic.urls.length : i;
             if (logic.isOnChapterCommentsPage != comments) {
               logic.isOnChapterCommentsPage = comments;
               logic.update();
             }
+            logic.prunePhotoViewControllers(i);
           }
         },
       );
@@ -374,6 +409,7 @@ extension ImageExt on ComicReadingPage {
         logic: logic,
         imageProvider: provider,
         isContinuous: false,
+        pageIndex: imageIndex,
         child: ComicImage(
           key: ValueKey(imageIndex),
           image: provider,
@@ -397,7 +433,8 @@ extension ImageExt on ComicReadingPage {
       }
 
       return PhotoViewGallery.builder(
-        key: Key(logic.readingMethod.index.toString()),
+        key: Key(
+            '${logic.readingMethod.index}_${logic.singlePageForFirstScreen}'),
         backgroundDecoration: decoration,
         itemCount: calcItemCount(),
         reverse: logic.readingMethod == ReadingMethod.twoPageReversed,
@@ -406,7 +443,8 @@ extension ImageExt on ComicReadingPage {
             return PhotoViewGalleryPageOptions.customChild(
                 child: const SizedBox());
           }
-          logic.photoViewControllers[index] ??= PhotoViewController();
+          final controller =
+              logic.photoViewControllers[index] ??= PhotoViewController();
 
           int firstImage = index * 2 - 2;
           if (firstImage % 2 != 0) {
@@ -423,47 +461,50 @@ extension ImageExt on ComicReadingPage {
           }
 
           return PhotoViewGalleryPageOptions.customChild(
-              controller: logic.photoViewControllers[index],
+              controller: controller,
               minScale: appdata.appSettings.readerDisableZoomOut
                   ? PhotoViewComputedScale.contained
                   : null,
               maxScale: appdata.appSettings.readerPinchZoom
                   ? null
                   : PhotoViewComputedScale.contained,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: buildComicImageOrEmpty(
-                      imageIndex: images[0],
-                      fit: BoxFit.contain,
-                      alignment: Alignment.centerRight,
+              child: _PhotoViewControllerLease(
+                logic: logic,
+                controller: controller,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: buildComicImageOrEmpty(
+                        imageIndex: images[0],
+                        fit: BoxFit.contain,
+                        alignment: Alignment.centerRight,
+                      ),
                     ),
-                  ),
-                  if (appdata.appSettings.readerDualPageGap > 0)
-                    SizedBox(
-                        width: appdata.appSettings.readerDualPageGap.toDouble()),
-                  Expanded(
-                    child: buildComicImageOrEmpty(
-                      imageIndex: images[1],
-                      fit: BoxFit.contain,
-                      alignment: Alignment.centerLeft,
+                    if (appdata.appSettings.readerDualPageGap > 0)
+                      SizedBox(
+                          width: appdata.appSettings.readerDualPageGap.toDouble()),
+                    Expanded(
+                      child: buildComicImageOrEmpty(
+                        imageIndex: images[1],
+                        fit: BoxFit.contain,
+                        alignment: Alignment.centerLeft,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ));
         },
         pageController: logic.pageController,
         onPageChanged: (i) {
           if (i == 0) {
             if (!logic.data.hasEp || logic.order == 1) {
-              logic.pageController.jumpByDeviceType(1);
+              logic.jumpByDeviceType(1);
               return;
             }
             logic.jumpToLastChapter(jumpToLast: true);
           } else if (i == calcItemCount() - 1) {
             if (!logic.data.hasEp || logic.order == logic.data.eps?.length) {
-              logic.jumpByDeviceType(
-                  (logic.pageController.page?.round() ?? i) - 1);
+              logic.jumpByDeviceType(i - 1);
               return;
             }
             logic.jumpToNextChapter();
@@ -471,6 +512,7 @@ extension ImageExt on ComicReadingPage {
             logic.index = logic.singlePageForFirstScreen
                 ? (i * 2 - 2).clamp(1, logic.urls.length)
                 : i * 2 - 1;
+            logic.prunePhotoViewControllers(i);
           }
         },
       );
@@ -488,7 +530,8 @@ extension ImageExt on ComicReadingPage {
             (method.isTwoPage && logic.autoSinglePageInPortrait)) {
           return buildType123();
         } else if (method == ReadingMethod.topToBottomContinuously) {
-          logic.photoViewControllers[0] ??= PhotoViewController();
+          final controller =
+              logic.photoViewControllers[0] ??= PhotoViewController();
           return PhotoView.customChild(
               backgroundDecoration: decoration,
               key: Key(logic.order.toString()),
@@ -499,7 +542,7 @@ extension ImageExt on ComicReadingPage {
                   ? 2.5
                   : PhotoViewComputedScale.contained,
               strictScale: true,
-              controller: logic.photoViewControllers[0],
+              controller: controller,
               onScaleEnd: (context, detail, value) {
                 var prev = logic.currentScale;
                 logic.currentScale = value.scale ?? 1.0;
@@ -507,16 +550,22 @@ extension ImageExt on ComicReadingPage {
                     (prev > 1.05 && logic.currentScale <= 1.05)) {
                   logic.update();
                 }
-                if (appdata.settings[43] != "1") {
+                if (logic.readerSetting(43) != "1") {
                   return false;
                 }
-                return updateLocation(context, logic.photoViewController,
+                final ctrl = logic.maybePhotoViewController;
+                if (ctrl == null) return false;
+                return updateLocation(context, ctrl,
                     viewportSize: viewportSize);
               },
-              child: SizedBox(
-                  width: viewportSize.width,
-                  height: viewportSize.height,
-                  child: buildType4(viewportSize.width, viewportSize.height)));
+              child: _PhotoViewControllerLease(
+                logic: logic,
+                controller: controller,
+                child: SizedBox(
+                    width: viewportSize.width,
+                    height: viewportSize.height,
+                    child: buildType4(viewportSize.width, viewportSize.height)),
+              ));
         } else {
           return buildType56();
         }
@@ -553,14 +602,27 @@ extension ImageExt on ComicReadingPage {
           if (event.kind == PointerDeviceKind.trackpad &&
               logic.readingMethod == ReadingMethod.topToBottomContinuously) {
             if (event.scale == 1.0 && logic.scrollController.scrollReady) {
-              if (event.panDelta.dy < 0 && logic.isAtChapterEnd) {
-                logic.jumpToNextChapter();
+              final atEnd = event.panDelta.dy < 0 && logic.isAtChapterEnd;
+              final atStart = event.panDelta.dy > 0 && logic.isAtChapterStart;
+              if ((atEnd || atStart) && !logic.tools) {
+                final nowMs = DateTime.now().millisecondsSinceEpoch;
+                if (ScrollExtension.overscrollAccum * event.panDelta.dy < 0) {
+                  ScrollExtension.overscrollAccum = 0.0;
+                }
+                ScrollExtension.overscrollAccum += event.panDelta.dy;
+                if (ScrollExtension.overscrollAccum.abs() >= 180.0 &&
+                    nowMs - ScrollExtension.lastChapterSwitchMs >= 600) {
+                  ScrollExtension.overscrollAccum = 0.0;
+                  ScrollExtension.lastChapterSwitchMs = nowMs;
+                  if (atEnd) {
+                    logic.jumpToNextChapter();
+                  } else {
+                    logic.jumpToLastChapter(jumpToLast: true);
+                  }
+                }
                 return;
               }
-              if (event.panDelta.dy > 0 && logic.isAtChapterStart) {
-                logic.jumpToLastChapter(jumpToLast: true);
-                return;
-              }
+              ScrollExtension.overscrollAccum = 0.0;
               logic.scrollController.smoothTo(0 - event.panDelta.dy * 1.2);
             }
           }
@@ -642,7 +704,7 @@ extension ImageExt on ComicReadingPage {
     if (appdata.appSettings.readerAggressivePageLoading) {
       logic.startAggressivePreload(context, provider);
     }
-    var ahead = int.parse(appdata.settings[28]);
+    var ahead = int.tryParse(appdata.settings[28]) ?? 0;
     if (App.isIOS) ahead = ahead.clamp(0, 2);
     void preloadUntil(int end) {
       for (; index < end && index < count; index++) {
@@ -692,6 +754,7 @@ extension ImageExt on ComicReadingPage {
     required ImageProvider imageProvider,
     required Widget child,
     required bool isContinuous,
+    int? pageIndex,
   }) {
     final cropBorders = appdata.appSettings.readerCropBorders;
     final cropped = cropBorders
@@ -700,15 +763,22 @@ extension ImageExt on ComicReadingPage {
     final needSmartWrap = appdata.appSettings.readerRotateWidePages ||
         (appdata.appSettings.readerSplitWidePages && isContinuous) ||
         appdata.appSettings.readerAutoWebtoonMode;
-    if (!needSmartWrap) {
-      return cropped;
-    }
-    return _SmartImageWrapper(
-      logic: logic,
-      imageProvider: imageProvider,
-      isContinuous: isContinuous,
-      cropBorders: cropBorders,
-      child: cropped,
+    final content = !needSmartWrap
+        ? cropped
+        : _SmartImageWrapper(
+            logic: logic,
+            imageProvider: imageProvider,
+            isContinuous: isContinuous,
+            cropBorders: cropBorders,
+            child: cropped,
+          );
+    if (pageIndex == null) return content;
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) {
+        logic.lastSecondaryTapPageIndex = pageIndex;
+      },
+      child: content,
     );
   }
 }
@@ -782,7 +852,8 @@ class _SmartImageWrapperState extends State<_SmartImageWrapper> {
             (imgH / imgW > 2.2)) {
           widget.logic.autoWebtoonNotifiedForChapter = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (StateController.findOrNull<ComicReadingPageLogic>() != null) {
+            if (identical(StateController.findOrNull<ComicReadingPageLogic>(),
+                widget.logic)) {
               widget.logic.activateSessionWebtoonMode();
               showToast(message: '已检测到长条漫，已仅在当前会话切换为条漫模式'.tl);
             }
@@ -1088,7 +1159,7 @@ class _ReaderViewportAdapterState extends State<_ReaderViewportAdapter> {
     }
 
     if (isContinuous) {
-      if (appdata.settings[43] == "1") {
+      if (widget.logic.readerSetting(43) == "1") {
         widget.updateLocation(context, controller, viewportSize: viewportSize);
       }
       return;
@@ -1133,6 +1204,7 @@ class _ReaderViewportAdapterState extends State<_ReaderViewportAdapter> {
     logic.scrollController.resetSmoothScroll();
 
     final token = ++_resizeToken;
+    final capturedOrder = logic.order;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || token != _resizeToken) {
         return;
@@ -1148,6 +1220,7 @@ class _ReaderViewportAdapterState extends State<_ReaderViewportAdapter> {
           _resetOrClampController(ctrl, size, isContinuous: true);
         }
         if (anchorIndex != null &&
+            logic.order == capturedOrder &&
             logic.urls.isNotEmpty &&
             logic.itemScrollController.isAttached) {
           final safeIndex = anchorIndex.clamp(0, logic.urls.length - 1);
@@ -1189,7 +1262,8 @@ class _ReaderViewportAdapterState extends State<_ReaderViewportAdapter> {
         if (prevSize == null || methodChanged) {
           _lastSize = size;
           _lastReadingMethod = widget.logic.readingMethod;
-          if (widget.logic.readingMethod.isTwoPage) {
+          if (widget.logic.readingMethod.isTwoPage ||
+              appdata.appSettings.readerAutoSwitchTwoPage) {
             final token = ++_resizeToken;
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted || token != _resizeToken) {
@@ -1207,4 +1281,47 @@ class _ReaderViewportAdapterState extends State<_ReaderViewportAdapter> {
       },
     );
   }
+}
+
+class _PhotoViewControllerLease extends StatefulWidget {
+  const _PhotoViewControllerLease({
+    required this.logic,
+    required this.controller,
+    required this.child,
+  });
+
+  final ComicReadingPageLogic logic;
+  final PhotoViewController controller;
+  final Widget child;
+
+  @override
+  State<_PhotoViewControllerLease> createState() =>
+      _PhotoViewControllerLeaseState();
+}
+
+class _PhotoViewControllerLeaseState extends State<_PhotoViewControllerLease> {
+  @override
+  void initState() {
+    super.initState();
+    widget.logic.attachPhotoViewController(widget.controller);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PhotoViewControllerLease oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller) ||
+        !identical(oldWidget.logic, widget.logic)) {
+      oldWidget.logic.detachPhotoViewController(oldWidget.controller);
+      widget.logic.attachPhotoViewController(widget.controller);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.logic.detachPhotoViewController(widget.controller);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

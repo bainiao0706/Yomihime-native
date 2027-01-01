@@ -58,7 +58,18 @@ class App {
   /// **Warning: The end of String is not '/'**
   static late final String dataPath;
 
+  static final bool isPortable = Platform.isWindows &&
+      File('${File(Platform.resolvedExecutable).parent.path}/portable.flag')
+          .existsSync();
+
   static Future<void> init() async {
+    if (isPortable) {
+      // Do not silently switch to the installed profile on a read-only drive.
+      final root = File(Platform.resolvedExecutable).parent.path;
+      dataPath = (await Directory('$root/UserData').create()).path;
+      cachePath = (await Directory('$root/Cache').create()).path;
+      return;
+    }
     cachePath = await _resolveCachePath();
     dataPath = await _resolveDataPath();
   }

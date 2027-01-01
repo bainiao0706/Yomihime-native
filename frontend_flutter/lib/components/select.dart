@@ -52,9 +52,18 @@ class Select extends StatelessWidget {
       ),
       child: InkWell(
         onTap: () {
-          var renderBox = context.findRenderObject() as RenderBox;
-          var offset = renderBox.localToGlobal(Offset.zero);
-          var size = renderBox.size;
+          final renderObject = context.findRenderObject();
+          final overlayObject =
+              Overlay.of(context, rootOverlay: true).context.findRenderObject();
+          if (renderObject is! RenderBox ||
+              !renderObject.hasSize ||
+              overlayObject is! RenderBox ||
+              !overlayObject.hasSize) {
+            return;
+          }
+          var offset =
+              renderObject.localToGlobal(Offset.zero, ancestor: overlayObject);
+          var size = renderObject.size;
           showMenu(
             elevation: 3,
             color: context.brightness == Brightness.light
@@ -66,22 +75,21 @@ class Select extends StatelessWidget {
               minWidth: size.width,
               maxWidth: size.width,
             ),
-            position: RelativeRect.fromLTRB(
-              offset.dx,
-              offset.dy + size.height + 2,
-              offset.dx + size.height + 2,
-              offset.dy,
+            position: RelativeRect.fromRect(
+              offset & size,
+              Offset.zero & overlayObject.size,
             ),
-            items: values
-                .map((e) => PopupMenuItem(
-                      height: App.isMobile ? 46 : 40,
-                      value: e,
-                      child: Text(e),
-                    ))
-                .toList(),
+            items: List.generate(
+              values.length,
+              (index) => PopupMenuItem<int>(
+                height: App.isMobile ? 46 : 40,
+                value: index,
+                child: Text(values[index]),
+              ),
+            ),
           ).then((value) {
             if (value != null) {
-              onTap?.call(values.indexOf(value));
+              onTap?.call(value);
             }
           });
         },
@@ -137,7 +145,7 @@ class _SelectWrapperState extends State<_SelectWrapper> {
   @override
   Widget build(BuildContext context) {
     if (value != null && value! >= widget.values.length) {
-      value = 0;
+      value = widget.values.isEmpty ? null : 0;
     }
     if (value != null && value! < 0) value = null;
 
@@ -209,11 +217,24 @@ class _FilterChipFixedWidthState extends State<FilterChipFixedWidth> {
     super.initState();
   }
 
+  @override
+  void didUpdateWidget(covariant FilterChipFixedWidth oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.label != oldWidget.label) {
+      labelWidth = null;
+      labelHeight = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => measureSize());
+    }
+  }
+
   void measureSize() {
-    final RenderBox renderBox =
-        key.currentContext!.findRenderObject() as RenderBox;
-    labelWidth = renderBox.size.width;
-    labelHeight = renderBox.size.height;
+    if (!mounted) return;
+    final ctx = key.currentContext;
+    if (ctx == null) return;
+    final renderObject = ctx.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) return;
+    labelWidth = renderObject.size.width;
+    labelHeight = renderObject.size.height;
     setState(() {});
   }
 
@@ -222,7 +243,7 @@ class _FilterChipFixedWidthState extends State<FilterChipFixedWidth> {
     return Material(
       textStyle: Theme.of(context).textTheme.labelLarge,
       child: InkWell(
-        onTap: () => widget.onSelected(true),
+        onTap: () => widget.onSelected(!selected),
         borderRadius: const BorderRadius.all(Radius.circular(8)),
         child: AnimatedContainer(
           duration: _fastAnimationDuration,
@@ -331,6 +352,7 @@ class _AnimatedCheckIconState extends State<AnimatedCheckIcon>
     );
     animation = Tween<double>(begin: 0, end: 1).animate(controller)
       ..addListener(() {
+        if (!mounted) return;
         setState(() {});
       });
     controller.forward();

@@ -64,10 +64,13 @@ abstract class ComicTile extends StatelessWidget {
   }
 
   void onLongTap_() {
-    final RenderBox renderBox = App.globalContext!.findRenderObject() as RenderBox;
-    final size = renderBox.size;
+    final globalContext = App.globalContext;
+    if (globalContext == null) return;
+    final renderObject = globalContext.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) return;
+    final size = renderObject.size;
     showMenuX(
-      App.globalContext!,
+      globalContext,
       Offset((size.width - 242) / 2, size.height / 2),
       [
         MenuEntry(
@@ -124,6 +127,10 @@ abstract class ComicTile extends StatelessWidget {
   }
 
   Widget buildFavoriteDialog(BuildContext context) {
+    final item = favoriteItem;
+    if (item == null) {
+      return const SizedBox.shrink();
+    }
     String? selectedFolder = appdata.settings[51];
     var folders = LocalFavoritesManager().folderNames;
     return StatefulBuilder(builder: (context, setState) {
@@ -146,7 +153,7 @@ abstract class ComicTile extends StatelessWidget {
           FilledButton(
             onPressed: () {
               if (selectedFolder != null) {
-                LocalFavoritesManager().addComic(selectedFolder!, favoriteItem!);
+                LocalFavoritesManager().addComic(selectedFolder!, item);
                 context.pop();
               }
             },
@@ -160,7 +167,9 @@ abstract class ComicTile extends StatelessWidget {
   void onTap_();
 
   void onSecondaryTap_(TapDownDetails details) {
-    showDesktopMenu(App.globalContext!,
+    final globalContext = App.globalContext;
+    if (globalContext == null) return;
+    showDesktopMenu(globalContext,
         Offset(details.globalPosition.dx, details.globalPosition.dy), [
           DesktopMenuEntry(
             text: "查看".tl,
@@ -175,7 +184,7 @@ abstract class ComicTile extends StatelessWidget {
             text: "搜索".tl,
             onClick: () => Future.microtask(
                   () {
-                App.mainNavigatorKey!.currentContext!.to(
+                App.mainNavigatorKey?.currentContext?.to(
                       () => PreSearchPage(
                     initialValue: title,
                   ),
@@ -183,12 +192,17 @@ abstract class ComicTile extends StatelessWidget {
               },
             ),
           ),
-          DesktopMenuEntry(
-            text: "本地收藏".tl,
-            onClick: () => Future.microtask(() => showDialog(
-                context: App.globalContext!,
-                builder: (context) => buildFavoriteDialog(context))),
-          ),
+          if (favoriteItem != null)
+            DesktopMenuEntry(
+              text: "本地收藏".tl,
+              onClick: () => Future.microtask(() {
+                final ctx = App.globalContext;
+                if (ctx == null || !ctx.mounted) return;
+                showDialog(
+                    context: ctx,
+                    builder: (context) => buildFavoriteDialog(context));
+              }),
+            ),
           DesktopMenuEntry(
             text: "屏蔽".tl,
             onClick: () => Future.microtask(showBlockPane),
@@ -224,9 +238,9 @@ abstract class ComicTile extends StatelessWidget {
     var history = appdata.settings[73] == '1'
         ? HistoryManager().findSync(comicID!)
         : null;
-    if (history?.page == 0) {
-      history!.page = 1;
-    }
+    final historyPage = history == null
+        ? null
+        : (history.page == 0 ? 1 : history.page);
 
     if (!isFavorite && history == null) {
       return child;
@@ -259,7 +273,7 @@ abstract class ComicTile extends StatelessWidget {
                       color: Colors.white,
                     ),
                   ),
-                if (history != null)
+                if (history != null && historyPage != null)
                   Container(
                     height: 24,
                     color: Colors.blue.withValues(alpha: 0.9),
@@ -267,7 +281,7 @@ abstract class ComicTile extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: CustomPaint(
                       painter:
-                      _ReadingHistoryPainter(history.page, history.maxPage),
+                      _ReadingHistoryPainter(historyPage, history.maxPage),
                     ),
                   )
               ],
@@ -450,24 +464,12 @@ class _ComicDescription extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (tags != null) {
-      tags!.removeWhere((element) => element.removeAllBlank == "");
-      // Debug output for translation
-      if (sourceKey != null && tags!.isNotEmpty) {
-        var source = ComicSource.find(sourceKey!);
-        //print("DEBUG: ComicTile checking translation for $sourceKey");
-        //print("DEBUG: isBuiltIn: ${source?.isBuiltIn}, enableTagsTranslate: ${source?.enableTagsTranslate}, language: ${App.locale.languageCode}");
-        if (source != null && !source.isBuiltIn && source.enableTagsTranslate && App.locale.languageCode == "zh") {
-          //print("DEBUG: ComicTile translation ENABLED for $sourceKey, tags: ${tags!.length}");
-          //print("DEBUG: First few tags: ${tags!.take(3).toList()}");
-        } else {
-          //print("DEBUG: ComicTile translation DISABLED for $sourceKey");
-        }
-      }
-    }
-    if (categories != null) {
-      categories!.removeWhere((element) => element.removeAllBlank == "");
-    }
+    final visibleTags = tags
+        ?.where((element) => element.removeAllBlank != "")
+        .toList(growable: false);
+    final visibleCategories = categories
+        ?.where((element) => element.removeAllBlank != "")
+        .toList(growable: false);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -489,7 +491,7 @@ class _ComicDescription extends StatelessWidget {
         const SizedBox(
           height: 4,
         ),
-        if (categories != null && categories!.isNotEmpty)
+        if (visibleCategories != null && visibleCategories.isNotEmpty)
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) => Padding(
@@ -522,7 +524,7 @@ class _ComicDescription extends StatelessWidget {
                         clipBehavior: Clip.antiAlias,
                         crossAxisAlignment: WrapCrossAlignment.end,
                         children: [
-                          for (var s in categories!)
+                          for (var s in visibleCategories)
                             Padding(
                               padding: const EdgeInsets.fromLTRB(0, 0, 4, 3),
                               child: Container(
@@ -572,7 +574,7 @@ class _ComicDescription extends StatelessWidget {
               ),
             ),
           ),
-        if (tags != null && tags!.isNotEmpty)
+        if (visibleTags != null && visibleTags.isNotEmpty)
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) => Padding(
@@ -609,7 +611,7 @@ class _ComicDescription extends StatelessWidget {
                             clipBehavior: Clip.antiAlias,
                             crossAxisAlignment: WrapCrossAlignment.end,
                             children: [
-                              for (var s in tags!)
+                              for (var s in visibleTags)
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(0, 0, 4, 3),
                                   child: Container(
@@ -675,7 +677,6 @@ class _ComicDescription extends StatelessWidget {
               "${pages}P",
               style: const TextStyle(
                 fontSize: 12.0,
-                color: Colors.black,
               ),
             ),
           ),
@@ -972,9 +973,11 @@ class CustomComicTile extends ComicTile {
 
   @override
   void onTap_() {
+    final navContext = App.mainNavigatorKey?.currentContext;
+    if (navContext == null) return;
     if (comic.id.startsWith("creator:")) {
       final creatorId = comic.id.substring("creator:".length);
-      App.mainNavigatorKey!.currentContext!.to(
+      navContext.to(
         () => CategoryComicsPage(
           category: creatorId,
           param: "ca",
@@ -984,7 +987,7 @@ class CustomComicTile extends ComicTile {
       );
       return;
     }
-    App.mainNavigatorKey!.currentContext!.to(() => ComicPage(
+    navContext.to(() => ComicPage(
       sourceKey: comic.sourceKey,
       id: comic.id,
       cover: comic.cover,
@@ -1091,15 +1094,30 @@ class CustomComicTile extends ComicTile {
   get read => comic.id.startsWith("creator:")
       ? null
       : () async {
+    final globalContext = App.globalContext;
+    final comicSource = ComicSource.find(comic.sourceKey);
+    final loader = comicSource?.loadComicInfo;
+    if (globalContext == null || comicSource == null || loader == null) {
+      return;
+    }
     bool cancel = false;
-    var dialog = showLoadingDialog(
-      App.globalContext!,
+    final dialog = showLoadingDialog(
+      globalContext,
       onCancel: () => cancel = true,
     );
-    var comicSource = ComicSource.find(comic.sourceKey)!;
-    var res = await comicSource.loadComicInfo!(comic.id);
+    Res<ComicInfoData>? res;
+    try {
+      res = await loader(comic.id);
+    } catch (e, s) {
+      LogManager.addLog(LogLevel.error, "ComicTile", "$e\n$s");
+      if (!cancel) {
+        showToast(message: e.toString());
+      }
+      return;
+    } finally {
+      dialog.close();
+    }
     if (cancel) return;
-    dialog.close();
     if (res.error) {
       showToast(message: res.errorMessage ?? "Error");
     } else {
@@ -1107,7 +1125,7 @@ class CustomComicTile extends ComicTile {
       App.globalTo(
             () => ComicReadingPage(
           CustomReadingData(
-            res.data.target,
+            res!.data.target,
             res.data.title,
             comicSource,
             res.data.chapters,
@@ -1196,9 +1214,20 @@ Widget buildComicTile(BuildContext context, BaseComic item, String sourceKey,
       );
     }
     return tile;
-  } else {
-    return CustomComicTile(item as CustomComic,
+  } else if (item is CustomComic) {
+    return CustomComicTile(item,
         addonMenuOptions: addonMenuOptions, badge_: badge);
+  } else {
+    return NormalComicTile(
+      description_: item.description,
+      coverPath: item.cover,
+      name: item.title,
+      subTitle_: item.subTitle,
+      sourceKey: sourceKey,
+      tags: item.tags,
+      badgeName: badge,
+      onTap: () {},
+    );
   }
 }
 
@@ -1307,6 +1336,12 @@ class _BlockingPane extends StatefulWidget {
 
 class _BlockingPaneState extends State<_BlockingPane> {
   var controller = TextEditingController();
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {

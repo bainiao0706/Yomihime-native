@@ -1,9 +1,16 @@
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../suwayomi/gamepad_console.dart';
+import '../suwayomi/gamepad_cover_tint.dart';
+import '../suwayomi/gamepad_focus.dart';
+import '../suwayomi/xbox_gamepad_service.dart';
 import 'classic_ui.dart';
+import 'console_quick_preview.dart';
 import 'extension_host.dart';
 import 'library.dart';
+
+part 'console_browse.dart';
 
 String _bookIdentityKey(JsonMap book) {
   final source = (book['source'] as String?) ?? '';
@@ -69,7 +76,7 @@ void _emitNotice(
 
 int _gridColumnCount(double width) {
   if (width <= 0) return 2;
-  return (width / 168).floor().clamp(2, 8);
+  return (width / 168).floor().clamp(2, 12);
 }
 
 bool classicSourceEnabled(Library lib, JsonMap s) =>
@@ -197,6 +204,9 @@ class EmbeddedSourceBrowsePage extends StatefulWidget {
 
 class _EmbeddedSourceBrowsePageState extends State<EmbeddedSourceBrowsePage> {
   late final TextEditingController _queryController;
+  final PadCoverTint _consoleTint = PadCoverTint();
+  late final bool Function() _menuHandler = _showConsoleMenu;
+  late final bool Function(int) _stepHandler = _stepConsoleMode;
   bool _latest = false;
   bool _supportsLatest = true;
   JsonMap _criteria = <String, dynamic>{};
@@ -216,6 +226,8 @@ class _EmbeddedSourceBrowsePageState extends State<EmbeddedSourceBrowsePage> {
     _queryController = TextEditingController(text: widget.initialQuery ?? '');
     _libraryKeys = _readLibraryKeys(widget.library);
     widget.library.addListener(_onLibraryChanged);
+    XboxGamepadService.instance.detailMenus.add(_menuHandler);
+    XboxGamepadService.instance.detailPageSteps.add(_stepHandler);
     _checkSiteCapabilities();
     _load(reset: true);
     if (SuwayomiService.instance.expandSearchFiltersDefault) {
@@ -253,9 +265,27 @@ class _EmbeddedSourceBrowsePageState extends State<EmbeddedSourceBrowsePage> {
   @override
   void dispose() {
     _loadGen++;
+    XboxGamepadService.instance.detailMenus.remove(_menuHandler);
+    XboxGamepadService.instance.detailPageSteps.remove(_stepHandler);
     widget.library.removeListener(_onLibraryChanged);
+    _consoleTint.dispose();
     _queryController.dispose();
     super.dispose();
+  }
+
+  void _setLatestMode(bool latest) {
+    if (_latest == latest) return;
+    setState(() => _latest = latest);
+    _load(reset: true);
+  }
+
+  void _clearQueryAndReload() {
+    setState(_queryController.clear);
+    _load(reset: true);
+  }
+
+  void _refreshQueryUi() {
+    if (mounted) setState(() {});
   }
 
   void _onLibraryChanged() {
@@ -514,6 +544,16 @@ class _EmbeddedSourceBrowsePageState extends State<EmbeddedSourceBrowsePage> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        if (isConsole) return _buildConsoleSourceBrowse(context);
+        return _buildClassicSourceBrowse(context);
+      },
+    );
+  }
+
+  Widget _buildClassicSourceBrowse(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final title =
         _resolveSourceName(widget.library, widget.sourceId, widget.sourceName);
@@ -723,15 +763,24 @@ class _EmbeddedSourceBrowsePageState extends State<EmbeddedSourceBrowsePage> {
                     final book = visible[index];
                     final key = _bookIdentityKey(book);
                     final isLocal = book['source'] == 'local';
-                    return ClassicMangaCard(
-                      key: ValueKey('browse-$key-$index'),
-                      library: widget.library,
-                      book: book,
-                      inLibrary: _libraryKeys.contains(key),
-                      isLocal: isLocal,
-                      onTap: _opening ? null : () => _openBook(book),
-                      onSecondaryTapUp: (details) =>
-                          _showCardMenu(details.globalPosition, book),
+                    return Builder(
+                      builder: (cardCtx) => ClassicMangaCard(
+                        key: ValueKey('browse-$key-$index'),
+                        library: widget.library,
+                        book: book,
+                        inLibrary: _libraryKeys.contains(key),
+                        isLocal: isLocal,
+                        onTap: _opening ? null : () => _openBook(book),
+                        onLongPress: () {
+                          final rb = cardCtx.findRenderObject();
+                          final pos = rb is RenderBox
+                              ? rb.localToGlobal(rb.size.center(Offset.zero))
+                              : const Offset(120, 120);
+                          _showCardMenu(pos, book);
+                        },
+                        onSecondaryTapUp: (details) =>
+                            _showCardMenu(details.globalPosition, book),
+                      ),
                     );
                   },
                   childCount: visible.length,
@@ -795,6 +844,9 @@ class EmbeddedGlobalSearchPage extends StatefulWidget {
 
 class _EmbeddedGlobalSearchPageState extends State<EmbeddedGlobalSearchPage> {
   late final TextEditingController _queryController;
+  final PadCoverTint _consoleTint = PadCoverTint();
+  late final bool Function() _menuHandler = _showConsoleMenu;
+  late final bool Function(int) _stepHandler = _stepConsoleFilter;
   List<_SearchGroup> _groups = const <_SearchGroup>[];
   Set<String> _libraryKeys = const <String>{};
   final Map<String, JsonMap> _selectedBooks = <String, JsonMap>{};
@@ -816,6 +868,8 @@ class _EmbeddedGlobalSearchPageState extends State<EmbeddedGlobalSearchPage> {
     _queryController = TextEditingController(text: widget.initialQuery);
     _libraryKeys = _readLibraryKeys(widget.library);
     widget.library.addListener(_onLibraryChanged);
+    XboxGamepadService.instance.detailMenus.add(_menuHandler);
+    XboxGamepadService.instance.detailPageSteps.add(_stepHandler);
     if (widget.initialQuery.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _startSearch();
@@ -836,9 +890,37 @@ class _EmbeddedGlobalSearchPageState extends State<EmbeddedGlobalSearchPage> {
   @override
   void dispose() {
     _searchGen++;
+    XboxGamepadService.instance.detailMenus.remove(_menuHandler);
+    XboxGamepadService.instance.detailPageSteps.remove(_stepHandler);
     widget.library.removeListener(_onLibraryChanged);
+    _consoleTint.dispose();
     _queryController.dispose();
     super.dispose();
+  }
+
+  void _setResultFilter(String filter) {
+    if (_filter == filter) return;
+    setState(() => _filter = filter);
+  }
+
+  void _clearQuery() {
+    setState(_queryController.clear);
+  }
+
+  void _refreshQueryUi() {
+    if (mounted) setState(() {});
+  }
+
+  void _enterSelectMode() {
+    if (!_selectMode) setState(() => _selectMode = true);
+  }
+
+  void _batchRemoveSelected() {
+    if (_batchAdding || _selectedBooks.isEmpty) return;
+    for (final b in _selectedBooks.values.toList()) {
+      _removeFavorite(widget.library, b);
+    }
+    _exitSelection();
   }
 
   void _onLibraryChanged() {
@@ -1088,6 +1170,16 @@ class _EmbeddedGlobalSearchPageState extends State<EmbeddedGlobalSearchPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        if (isConsole) return _buildConsoleGlobalSearch(context);
+        return _buildClassicGlobalSearch(context);
+      },
+    );
+  }
+
+  Widget _buildClassicGlobalSearch(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final pinned = widget.library.pinnedSources;
     final displayed = _filteredGroups();
@@ -1361,6 +1453,8 @@ class EmbeddedMigrateMangaPage extends StatefulWidget {
 
 class _EmbeddedMigrateMangaPageState extends State<EmbeddedMigrateMangaPage> {
   late final TextEditingController _queryController;
+  final PadCoverTint _consoleTint = PadCoverTint();
+  late final bool Function() _menuHandler = _showConsoleMenu;
   List<_SearchGroup> _groups = const <_SearchGroup>[];
   Set<String> _libraryKeys = const <String>{};
   bool _searching = false;
@@ -1380,6 +1474,7 @@ class _EmbeddedMigrateMangaPageState extends State<EmbeddedMigrateMangaPage> {
     _queryController = TextEditingController(text: title);
     _libraryKeys = _readLibraryKeys(widget.library);
     widget.library.addListener(_onLibraryChanged);
+    XboxGamepadService.instance.detailMenus.add(_menuHandler);
     if (title.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _startSearch();
@@ -1408,9 +1503,19 @@ class _EmbeddedMigrateMangaPageState extends State<EmbeddedMigrateMangaPage> {
   @override
   void dispose() {
     _searchGen++;
+    XboxGamepadService.instance.detailMenus.remove(_menuHandler);
     widget.library.removeListener(_onLibraryChanged);
+    _consoleTint.dispose();
     _queryController.dispose();
     super.dispose();
+  }
+
+  void _clearQuery() {
+    setState(_queryController.clear);
+  }
+
+  void _refreshQueryUi() {
+    if (mounted) setState(() {});
   }
 
   void _onLibraryChanged() {
@@ -1524,6 +1629,16 @@ class _EmbeddedMigrateMangaPageState extends State<EmbeddedMigrateMangaPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        if (isConsole) return _buildConsoleMigrate(context);
+        return _buildClassicMigrate(context);
+      },
+    );
+  }
+
+  Widget _buildClassicMigrate(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final title = (widget.sourceBook['title'] as String?) ?? '';
     final pinned = widget.library.pinnedSources;
@@ -1679,6 +1794,8 @@ class _EmbeddedMigrateMangaPageState extends State<EmbeddedMigrateMangaPage> {
           error: group.error,
           libraryKeys: _libraryKeys,
           onCardTap: _selecting ? (_) {} : _selectCandidate,
+          onCardLongPress: (book) =>
+              _showCardMenu(const Offset(120, 120), book),
           onCardSecondaryTapUp: (details, book) =>
               _showCardMenu(details.globalPosition, book),
         );
@@ -1698,11 +1815,15 @@ class _SourceCarouselSection extends StatelessWidget {
     required this.libraryKeys,
     this.selectedKeys = const <String>{},
     this.selectMode = false,
+    this.consoleMode = false,
+    this.coverTint,
+    this.preferFirstCard = false,
     this.actionLabel,
     this.onHeaderAction,
     required this.onCardTap,
     this.onCardLongPress,
     this.onCardSecondaryTapUp,
+    this.onCardQuickPreview,
   });
 
   final Library library;
@@ -1714,11 +1835,15 @@ class _SourceCarouselSection extends StatelessWidget {
   final Set<String> libraryKeys;
   final Set<String> selectedKeys;
   final bool selectMode;
+  final bool consoleMode;
+  final PadCoverTint? coverTint;
+  final bool preferFirstCard;
   final String? actionLabel;
   final VoidCallback? onHeaderAction;
   final void Function(JsonMap book) onCardTap;
   final void Function(JsonMap book)? onCardLongPress;
   final void Function(TapUpDetails details, JsonMap book)? onCardSecondaryTapUp;
+  final void Function(JsonMap book)? onCardQuickPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -1740,6 +1865,7 @@ class _SourceCarouselSection extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
                             fontWeight: FontWeight.w700,
+                            fontSize: consoleMode ? 16 : null,
                           ),
                     ),
                   ),
@@ -1768,12 +1894,43 @@ class _SourceCarouselSection extends StatelessWidget {
               ),
             ),
             if (actionLabel != null && onHeaderAction != null)
-              TextButton.icon(
-                onPressed: onHeaderAction,
-                icon: const Icon(Icons.chevron_right_rounded, size: 18),
-                iconAlignment: IconAlignment.end,
-                label: Text(actionLabel!),
-              ),
+              consoleMode
+                  ? PadTile(
+                      onTap: onHeaderAction!,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              actionLabel!,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: cs.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(Icons.chevron_right_rounded,
+                                size: 18, color: cs.primary),
+                          ],
+                        ),
+                      ),
+                    )
+                  : TextButton.icon(
+                      onPressed: onHeaderAction,
+                      icon: const Icon(Icons.chevron_right_rounded, size: 18),
+                      iconAlignment: IconAlignment.end,
+                      label: Text(actionLabel!),
+                    ),
           ],
         ),
         if (hasError) ...[
@@ -1805,14 +1962,41 @@ class _SourceCarouselSection extends StatelessWidget {
         ] else ...[
           const SizedBox(height: 8),
           SizedBox(
-            height: 205,
+            height: consoleMode ? 224 : 205,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: items.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              separatorBuilder: (_, __) =>
+                  SizedBox(width: consoleMode ? 12 : 10),
               itemBuilder: (context, index) {
                 final book = items[index];
                 final key = _bookIdentityKey(book);
+                if (consoleMode) {
+                  return SizedBox(
+                    width: 146,
+                    child: PadTile(
+                      key: ValueKey('console-carousel-$sourceId-$key-$index'),
+                      preferred: preferFirstCard && index == 0,
+                      coverTint: coverTint,
+                      onTap: () => onCardTap(book),
+                      onHold: onCardLongPress == null
+                          ? null
+                          : () => onCardLongPress!(book),
+                      onQuickPreview: onCardQuickPreview == null
+                          ? null
+                          : () => onCardQuickPreview!(book),
+                      child: ClassicMangaCard(
+                        library: library,
+                        book: book,
+                        compact: true,
+                        inLibrary: libraryKeys.contains(key),
+                        isLocal: book['source'] == 'local',
+                        selected: selectedKeys.contains(key),
+                        selectMode: selectMode,
+                      ),
+                    ),
+                  );
+                }
                 return SizedBox(
                   width: 132,
                   child: ClassicMangaCard(

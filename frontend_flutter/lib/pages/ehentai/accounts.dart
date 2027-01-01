@@ -82,6 +82,7 @@ List<Widget> _cookieTiles(BuildContext context, VoidCallback refresh) => [
     ];
 
 void _showIgnEditDialog(BuildContext context, VoidCallback refresh) {
+  final controller = TextEditingController(text: EhNetwork().igneous);
   showDialog(
     context: context,
     builder: (context) {
@@ -89,7 +90,7 @@ void _showIgnEditDialog(BuildContext context, VoidCallback refresh) {
       return ContentDialog(
         title: "igneous",
         content: TextField(
-          controller: TextEditingController(text: text),
+          controller: controller,
           onChanged: (s) => text = s,
         ).paddingHorizontal(16),
         actions: [
@@ -112,7 +113,7 @@ void _showIgnEditDialog(BuildContext context, VoidCallback refresh) {
         ],
       );
     },
-  );
+  ).whenComplete(controller.dispose);
 }
 
 void _setClipboard(String text) {

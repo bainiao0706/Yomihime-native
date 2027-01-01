@@ -62,35 +62,49 @@ class _RegisteredElement extends ProxyElement {
   @override
   void notifyClients(ProxyWidget oldWidget) {}
 
-  late _RegistryWidgetState _registryWidgetState;
+  _RegistryWidgetState? _registryWidgetState;
 
   @override
   void mount(Element? parent, dynamic newSlot) {
     super.mount(parent, newSlot);
     final inheritedRegistryWidget =
-        dependOnInheritedWidgetOfExactType<_InheritedRegistryWidget>()!;
-    _registryWidgetState = inheritedRegistryWidget.state;
-    _registryWidgetState.registeredElements.add(this);
-    _registryWidgetState.widget.elementNotifier?.value =
-        _registryWidgetState.registeredElements;
+        dependOnInheritedWidgetOfExactType<_InheritedRegistryWidget>();
+    _registryWidgetState = inheritedRegistryWidget?.state;
+    if (_registryWidgetState != null) {
+      _registryWidgetState!.registeredElements.add(this);
+      _registryWidgetState!.widget.elementNotifier?.value =
+          Set<Element>.of(_registryWidgetState!.registeredElements);
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final inheritedRegistryWidget =
-        dependOnInheritedWidgetOfExactType<_InheritedRegistryWidget>()!;
-    _registryWidgetState = inheritedRegistryWidget.state;
-    _registryWidgetState.registeredElements.add(this);
-    _registryWidgetState.widget.elementNotifier?.value =
-        _registryWidgetState.registeredElements;
+        dependOnInheritedWidgetOfExactType<_InheritedRegistryWidget>();
+    final nextState = inheritedRegistryWidget?.state;
+    if (_registryWidgetState != nextState) {
+      if (_registryWidgetState != null) {
+        _registryWidgetState!.registeredElements.remove(this);
+        _registryWidgetState!.widget.elementNotifier?.value =
+            Set<Element>.of(_registryWidgetState!.registeredElements);
+      }
+      _registryWidgetState = nextState;
+    }
+    if (_registryWidgetState != null) {
+      _registryWidgetState!.registeredElements.add(this);
+      _registryWidgetState!.widget.elementNotifier?.value =
+          Set<Element>.of(_registryWidgetState!.registeredElements);
+    }
   }
 
   @override
   void unmount() {
-    _registryWidgetState.registeredElements.remove(this);
-    _registryWidgetState.widget.elementNotifier?.value =
-        _registryWidgetState.registeredElements;
+    if (_registryWidgetState != null) {
+      _registryWidgetState!.registeredElements.remove(this);
+      _registryWidgetState!.widget.elementNotifier?.value =
+          Set<Element>.of(_registryWidgetState!.registeredElements);
+    }
     super.unmount();
   }
 }

@@ -28,13 +28,25 @@ class SideBarRoute<T> extends PopupRoute<T> {
 
   final bool addBottomPadding;
 
+  Timer? _dismissibleTimer;
+
   @override
   void install() {
     super.install();
-    Future.delayed(const Duration(milliseconds: 500), () {
+    _dismissibleTimer?.cancel();
+    _dismissibleTimer = Timer(const Duration(milliseconds: 80), () {
       _barrierDismissible = true;
-      changedInternalState();
+      if (isActive) {
+        changedInternalState();
+      }
     });
+  }
+
+  @override
+  void dispose() {
+    _dismissibleTimer?.cancel();
+    _dismissibleTimer = null;
+    super.dispose();
   }
 
   @override
@@ -118,18 +130,17 @@ class SideBarRoute<T> extends PopupRoute<T> {
   }
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 300);
+  Duration get transitionDuration => const Duration(milliseconds: 280);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 200);
 
   @override
   Widget buildTransitions(BuildContext context, Animation<double> animation,
       Animation<double> secondaryAnimation, Widget child) {
-    var offset =
-        Tween<Offset>(begin: const Offset(1, 0), end: const Offset(0, 0));
-    return SlideTransition(
-      position: offset.animate(CurvedAnimation(
-        parent: animation,
-        curve: Curves.fastOutSlowIn,
-      )),
+    return AppMotionDrawerTransition(
+      animation: animation,
+      fromLeft: false,
       child: child,
     );
   }
@@ -204,9 +215,13 @@ class _SidebarBodyState extends State<SidebarBody> {
                 const SizedBox(
                   width: 10,
                 ),
-                Text(
-                  widget.title!,
-                  style: const TextStyle(fontSize: 22),
+                Expanded(
+                  child: Text(
+                    widget.title!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 22),
+                  ),
                 )
               ],
             ),
@@ -434,20 +449,6 @@ class _FavoritesSideBarState extends State<FavoritesSideBar> {
           const SizedBox(width: 12),
           Text("网络".tl),
           const Spacer(),
-          enableLiquidGlassUi
-              ? GlassIconActionButton(
-                  icon: Icons.settings,
-                  tooltip: "设置".tl,
-                  onTap: () {
-                    // 空实现，保持兼容性
-                  },
-                )
-              : IconButton(
-                  icon: const Icon(Icons.settings),
-                  onPressed: () {
-                    // 空实现，保持兼容性
-                  },
-                ),
         ],
       ).paddingHorizontal(16),
     );
@@ -583,106 +584,139 @@ class _FavoritesSideBarState extends State<FavoritesSideBar> {
 }
 
 Future<void> newFolder() async {
+  final ctx = App.globalContext;
+  if (ctx == null) return;
   return showDialog(
-      context: App.globalContext!,
-      builder: (context) {
-        var controller = TextEditingController();
-        String? error;
-
-        return StatefulBuilder(builder: (context, setState) {
-          return SimpleDialog(
-            title: Text("创建收藏夹".tl),
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 0),
-                child: TextField(
-                  controller: controller,
-                  decoration: InputDecoration(
-                    border: const OutlineInputBorder(),
-                    labelText: "名称".tl,
-                    errorText: error,
-                  ),
-                  onChanged: (s) {
-                    if (error != null) {
-                      setState(() {
-                        error = null;
-                      });
-                    }
-                  },
-                ),
-              ),
-              const SizedBox(
-                height: 8,
-              ),
-              SizedBox(
-                width: 260,
-                child: Row(
-                  children: [
-                    const Spacer(),
-                    TextButton(
-                      child: Text("从文件导入".tl),
-                      onPressed: () async {
-                        context.pop();
-                        var data = await getDataFromUserSelectedFile(["json"]);
-                        if (data == null) {
-                          return;
-                        }
-                        var (error, message) =
-                            LocalFavoritesManager().loadFolderData(data);
-                        if (error) {
-                          showToast(message: message);
-                        } else {
-                          StateController.find(tag: "me page").update();
-                        }
-                      },
-                    ),
-                    const Spacer(),
-                    TextButton(
-                      child: Text("从网络导入".tl),
-                      onPressed: () async {
-                        App.globalBack();
-                        await Future.delayed(const Duration(milliseconds: 200));
-                        networkToLocal();
-                      },
-                    ),
-                    const Spacer(),
-                  ],
-                ),
-              ),
-              const SizedBox(
-                height: 8,
-              ),
-              SizedBox(
-                height: 35,
-                child: Center(
-                  child: FilledButton(
-                    onPressed: () {
-                      var e = validateFolderName(controller.text);
-                      if (e != null) {
-                        setState(() {
-                          error = e;
-                        });
-                      } else {
-                        LocalFavoritesManager().createFolder(controller.text);
-                        App.globalBack();
-                      }
-                    },
-                    child: Text("提交".tl),
-                  ),
-                ),
-              ),
-            ],
-          );
-        });
-      });
+    context: ctx,
+    builder: (context) => const _NewFolderDialog(),
+  );
 }
+
+class _NewFolderDialog extends StatefulWidget {
+  const _NewFolderDialog();
+
+  @override
+  State<_NewFolderDialog> createState() => _NewFolderDialogState();
+}
+
+class _NewFolderDialogState extends State<_NewFolderDialog> {
+  final TextEditingController controller = TextEditingController();
+  String? error;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SimpleDialog(
+      title: Text("创建收藏夹".tl),
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 0),
+          child: TextField(
+            controller: controller,
+            decoration: InputDecoration(
+              border: const OutlineInputBorder(),
+              labelText: "名称".tl,
+              errorText: error,
+            ),
+            onChanged: (s) {
+              if (error != null) {
+                setState(() {
+                  error = null;
+                });
+              }
+            },
+          ),
+        ),
+        const SizedBox(
+          height: 8,
+        ),
+        SizedBox(
+          width: 260,
+          child: Row(
+            children: [
+              const Spacer(),
+              TextButton(
+                child: Text("从文件导入".tl),
+                onPressed: () async {
+                  context.pop();
+                  var data = await getDataFromUserSelectedFile(["json"]);
+                  if (data == null) {
+                    return;
+                  }
+                  var (error, message) =
+                      LocalFavoritesManager().loadFolderData(data);
+                  if (error) {
+                    showToast(message: message);
+                  } else {
+                    StateController.findOrNull(tag: "me page")?.update();
+                  }
+                },
+              ),
+              const Spacer(),
+              TextButton(
+                child: Text("从网络导入".tl),
+                onPressed: () async {
+                  App.globalBack();
+                  await Future.delayed(const Duration(milliseconds: 200));
+                  networkToLocal();
+                },
+              ),
+              const Spacer(),
+            ],
+          ),
+        ),
+        const SizedBox(
+          height: 8,
+        ),
+        SizedBox(
+          height: 35,
+          child: Center(
+            child: FilledButton(
+              onPressed: () {
+                var e = validateFolderName(controller.text);
+                if (e != null) {
+                  setState(() {
+                    error = e;
+                  });
+                } else {
+                  LocalFavoritesManager().createFolder(controller.text);
+                  App.globalBack();
+                }
+              },
+              child: Text("提交".tl),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+const _reservedFolderNames = {
+  'folder_sync',
+  'folder_order',
+  'sqlite_master',
+  'sqlite_sequence',
+};
 
 String? validateFolderName(String newFolderName) {
   var folders = LocalFavoritesManager().folderNames;
+  final lowerName = newFolderName.toLowerCase();
   if (newFolderName.isEmpty) {
     return "Folder name cannot be empty".tl;
   } else if (newFolderName.length > 50) {
     return "Folder name is too long".tl;
+  } else if (newFolderName.contains('"') ||
+      RegExp(r'[\x00-\x1F\x7F]').hasMatch(newFolderName)) {
+    return "Folder name contains invalid characters".tl;
+  } else if (_reservedFolderNames.contains(lowerName) ||
+      lowerName.startsWith('sqlite_')) {
+    return "Folder name is reserved".tl;
   } else if (folders.contains(newFolderName)) {
     return "Folder already exists".tl;
   }
@@ -690,11 +724,13 @@ String? validateFolderName(String newFolderName) {
 }
 
 Future<void> sortFolders() async {
+  final ctx = App.globalContext;
+  if (ctx == null) return;
   var folders = LocalFavoritesManager().folderNames;
 
   if (App.isFluent) {
     await fluent.showDialog(
-      context: App.globalContext!,
+      context: ctx,
       builder: (context) {
         return StatefulBuilder(builder: (context, setState) {
           return fluent.ContentDialog(
@@ -744,7 +780,7 @@ Future<void> sortFolders() async {
   }
 
   await showDialog(
-    context: App.globalContext!,
+    context: ctx,
     builder: (context) {
       return StatefulBuilder(builder: (context, setState) {
         return SimpleDialog(

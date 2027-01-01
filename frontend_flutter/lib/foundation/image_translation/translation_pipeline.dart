@@ -1,7 +1,9 @@
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
 import 'package:pica_comic/foundation/image_translation/inpaint.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
 import 'package:pica_comic/foundation/image_translation/page_renderer.dart';
@@ -10,7 +12,6 @@ import 'package:pica_comic/foundation/image_translation/translation_types.dart';
 import 'package:pica_comic/foundation/image_translation/translation_worker.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/utils/opencc.dart';
-import 'package:pica_comic/utils/translations.dart';
 
 /// Result of the analysis stage: render-ready regions plus the language
 /// distribution of ALL translatable blocks (including ones skipped for
@@ -45,6 +46,17 @@ class PageOcr {
   final Map<String, int> languageVotes;
 
   bool get isEmpty => ready.isEmpty && pending.isEmpty;
+
+  List<List<int>> layout(int page) => [
+        for (final block in pending)
+          [
+            page,
+            block.rect.left,
+            block.rect.top,
+            block.rect.right,
+            block.rect.bottom
+          ],
+      ];
 }
 
 /// Per-page translation orchestrator. Runs on the main isolate but does no
@@ -61,24 +73,98 @@ class PageTranslationPipeline {
     required String sourceLang,
     required String targetLang,
     Map<String, String> glossary = const {},
+    String? cacheKey,
+    bool Function()? shouldCancel,
+    void Function(OcrProgressEvent event)? onOcrProgress,
+    void Function(int blockCount)? onTranslating,
   }) async {
+    final current = McpTranslation.captureRoute();
+    void checkCurrent() {
+      if (!current() || (shouldCancel?.call() ?? false)) {
+        throw const PipelineCanceled();
+      }
+    }
+
+    checkCurrent();
+    if (McpTranslation.useVisionDelegation) {
+      final regions = await McpTranslation.translate(
+        () => _withImage(imageBytes, (image) async {
+          final data = await image.toByteData(format: ui.ImageByteFormat.png);
+          if (data == null) throw StateError('PNG encoding failed');
+          return (
+            png: data.buffer.asUint8List(),
+            width: image.width,
+            height: image.height
+          );
+        }),
+        sourceLang,
+        targetLang,
+        glossary,
+        shouldCancel: shouldCancel,
+      );
+      return PageAnalysis(regions, const {});
+    }
+    if (!McpTranslation.enabled && !TranslationModels.isReadyFor(sourceLang)) {
+      final activeProvider = LlmProviderStore.active;
+      final isThirdPartyVision = !LlmTranslator.activeIsPublicFree &&
+          !(activeProvider?.isCustomScript ?? false);
+      if (isThirdPartyVision) {
+        final regions = await _withImage(imageBytes, (image) async {
+          final data = await image.toByteData(format: ui.ImageByteFormat.png);
+          if (data == null) throw StateError('PNG encoding failed');
+          checkCurrent();
+          return LlmTranslator.translatePageVision(
+            data.buffer.asUint8List(),
+            image.width,
+            image.height,
+            targetLang,
+            glossary: glossary,
+            sourceLang: sourceLang,
+            shouldCancel: shouldCancel,
+          );
+        });
+        return PageAnalysis(regions, const {});
+      }
+      await TranslationModelStore.instance.downloadMissingFor(sourceLang);
+      if (!TranslationModels.isReadyFor(sourceLang)) {
+        throw StateError('自动下载 OCR 模型失败，请在「翻译模型」中手动下载');
+      }
+    }
+    checkCurrent();
     var ocr = await ocrPage(
       imageBytes,
       sourceLang: sourceLang,
       targetLang: targetLang,
+      cacheKey: cacheKey,
+      onOcrProgress: onOcrProgress,
     );
+    checkCurrent();
     if (ocr.pending.isEmpty) {
       return PageAnalysis(ocr.ready, ocr.languageVotes, const {});
     }
-    var result = await LlmTranslator.translateBatch(
-      ocr.pending.map((b) => b.text).toList(),
-      targetLang,
-      glossary: glossary,
-      sourceLang: sourceLang,
-    );
+    onTranslating?.call(ocr.pending.length);
+    checkCurrent();
+    var result = McpTranslation.useLocalOcr
+        ? await McpTranslation.translateTexts(
+            ocr.pending.map((b) => b.text).toList(),
+            targetLang,
+            glossary: glossary,
+            layout: ocr.layout(0),
+            sourceLang: sourceLang,
+            shouldCancel: shouldCancel,
+          )
+        : await LlmTranslator.translateBatch(
+            ocr.pending.map((b) => b.text).toList(),
+            targetLang,
+            glossary: glossary,
+            layout: ocr.layout(0),
+            sourceLang: sourceLang,
+            shouldCancel: shouldCancel,
+          );
     var regions = [
       ...ocr.ready,
-      ...regionsFromTranslation(ocr.pending, result.texts),
+      ...regionsFromTranslation(ocr.pending, result.texts,
+          issues: result.issues),
     ];
     return PageAnalysis(regions, ocr.languageVotes, result.glossary);
   }
@@ -97,6 +183,8 @@ class PageTranslationPipeline {
     Uint8List imageBytes, {
     required String sourceLang,
     required String targetLang,
+    String? cacheKey,
+    void Function(OcrProgressEvent event)? onOcrProgress,
   }) async {
     var image = await _decode(imageBytes);
     var paths = TranslationModels.workerPaths(sourceLang);
@@ -104,8 +192,10 @@ class PageTranslationPipeline {
       image,
       sourceLang: sourceLang,
       paths: paths,
+      tag: cacheKey,
+      onProgress: onOcrProgress,
     );
-    blocks = blocks.where((b) => _isTranslatable(b.text)).toList();
+    blocks = blocks.where((b) => isDialogueText(b.text)).toList();
     // The worker labels all Han text 'zh'; tell Traditional apart so it is
     // not mistaken for an already-Simplified page, and so a Traditional
     // comic locks as such.
@@ -147,15 +237,28 @@ class PageTranslationPipeline {
   /// of being cached as pages without text.
   List<TranslatedRegion> regionsFromTranslation(
     List<OcrBlock> pending,
-    List<String> texts,
-  ) {
-    if (texts.length != pending.length ||
-        texts.any((text) => text.trim().isEmpty)) {
-      throw FormatException('Translation service returned incomplete text'.tl);
+    List<String> texts, {
+    Map<int, String> issues = const {},
+    int offset = 0,
+  }) {
+    if (texts.length != pending.length) {
+      throw FormatException(
+          '需要 ${pending.length} 处译文，收到 ${texts.length} 处，已保留原图');
+    }
+    final missing = <String>[];
+    for (var i = 0; i < texts.length; i++) {
+      if (texts[i].trim().isEmpty) {
+        missing.add('第 ${i + 1} 处${issues[offset + i] ?? "译文为空"}');
+      }
+    }
+    if (missing.isNotEmpty) {
+      throw FormatException(
+          '共 ${texts.length} 处，${missing.take(5).join("、")}${missing.length > 5 ? "等 ${missing.length} 处" : ""}，已保留原图');
     }
     var regions = <TranslatedRegion>[];
     for (var i = 0; i < pending.length; i++) {
       var text = texts[i].trim();
+      if (text == kSkippedTranslationSentinel) continue;
       if (text == pending[i].text) continue;
       regions.add(_region(pending[i], text));
     }
@@ -174,9 +277,22 @@ class PageTranslationPipeline {
   }) async {
     var image = await _decode(imageBytes);
     if (mode != InpaintMode.patch && regions.isNotEmpty) {
-      TextInpainter.erase(image, [
+      final eraseRects = [
         for (var region in regions) ...region.eraseRects,
-      ]);
+      ];
+      final width = image.width;
+      final height = image.height;
+      final transferred = TransferableTypedData.fromList([image.pixels]);
+      final erased = await Isolate.run(() {
+        final src = RgbaImage(
+          width,
+          height,
+          transferred.materialize().asUint8List(),
+        );
+        final out = TextInpainter.erase(src, eraseRects);
+        return TransferableTypedData.fromList([out.pixels]);
+      });
+      image = RgbaImage(width, height, erased.materialize().asUint8List());
     }
     return await renderTranslatedPage(image, regions, mode: mode);
   }
@@ -193,16 +309,15 @@ class PageTranslationPipeline {
     );
   }
 
-  bool _isTranslatable(String text) {
-    if (text.length < 2) return false;
-    // Pure digits/punctuation (page numbers, sfx dashes) are not worth a
-    // translation pass.
-    return text.runes.any((r) {
-      return r > 0x2E80 || (r >= 0x41 && r <= 0x7A) || isScriptLetter(r);
-    });
-  }
+  Future<RgbaImage> _decode(Uint8List bytes) =>
+      _withImage(bytes, (image) async {
+        final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (data == null) throw StateError('Failed to read image pixels');
+        return RgbaImage(image.width, image.height, data.buffer.asUint8List());
+      });
 
-  Future<RgbaImage> _decode(Uint8List bytes) async {
+  Future<T> _withImage<T>(
+      Uint8List bytes, Future<T> Function(ui.Image) read) async {
     var buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
@@ -238,11 +353,7 @@ class PageTranslationPipeline {
       );
       var frame = await codec.getNextFrame();
       image = frame.image;
-      var data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      if (data == null) {
-        throw Exception('Failed to read image pixels');
-      }
-      return RgbaImage(image.width, image.height, data.buffer.asUint8List());
+      return await read(image);
     } finally {
       image?.dispose();
       codec?.dispose();

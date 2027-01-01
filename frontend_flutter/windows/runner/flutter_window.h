@@ -29,7 +29,15 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
-  RECT windowRect;
+  void ApplyFullScreen(HWND hwnd, bool enable);
+  bool pending_fullscreen_ = false;
+  bool fullscreen_queued_ = false;
+  RECT windowRect{};
+  WINDOWPLACEMENT saved_placement_{ sizeof(WINDOWPLACEMENT) };
+  bool has_saved_rect_ = false;
+  bool has_saved_placement_ = false;
+  bool is_fullscreen_ = false;
+  LONG saved_style_ = WS_OVERLAPPEDWINDOW;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

@@ -6,10 +6,20 @@ Map<String, String> getVariablesFromJsCode(String html){
   var matches = variableRegex.allMatches(html);
 
   for (Match match in matches) {
-    if(match.group(2)![0]=="\"" || match.group(2)![0]=="'"){
-      variables[match.group(1)!] = match.group(2)!.substring(1,match.group(2)!.length-1);
-    }else {
-      variables[match.group(1)!] = match.group(2)!;
+    final name = match.group(1);
+    final rawValue = match.group(2);
+    if (name == null || rawValue == null) continue;
+    final value = rawValue.trim();
+    if (value.isEmpty) {
+      variables[name] = value;
+      continue;
+    }
+    if (value.length >= 2 &&
+        ((value[0] == '"' && value[value.length - 1] == '"') ||
+            (value[0] == "'" && value[value.length - 1] == "'"))) {
+      variables[name] = value.substring(1, value.length - 1);
+    } else {
+      variables[name] = value;
     }
   }
   return variables;

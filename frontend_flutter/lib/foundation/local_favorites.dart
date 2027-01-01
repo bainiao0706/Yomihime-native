@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:async';
 import 'package:crypto/crypto.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/app.dart';
@@ -363,32 +362,50 @@ extension SQL on String {
   String get toParam => replaceAll('\'', "''").replaceAll('"', "\"\"");
 }
 
+String _quoteIdent(String ident) => '"${ident.replaceAll('"', '""')}"';
+
+final _controlCharRegExp = RegExp(r'[\u0000-\u001F\u007F]');
+
+void _validateFolderName(String name) {
+  final lower = name.toLowerCase();
+  if (name.contains('"') ||
+      _controlCharRegExp.hasMatch(name) ||
+      lower == 'folder_sync' ||
+      lower == 'folder_order' ||
+      lower.startsWith('sqlite_')) {
+    throw FormatException('Invalid folder name: $name');
+  }
+}
+
 Map<String, dynamic> _rowToMap(Row row) {
   return <String, dynamic>{for (final key in row.keys) key: row[key]};
 }
 
 List<String> _getTablesWithDB(Database db) {
   return db
-      .select("SELECT name FROM sqlite_master WHERE type='table';")
+      .select(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
+      )
       .map((element) => element["name"] as String)
       .toList();
 }
 
 void _migrateFollowUpdatesFields(Database db, List<String> tables) {
   for (var table in tables) {
-    var columns = db.select('PRAGMA table_info("$table");');
+    final qTable = _quoteIdent(table);
+    var columns = db.select('PRAGMA table_info($qTable);');
     var columnNames = columns.map((e) => e["name"] as String).toList();
     if (!columnNames.contains("last_update_time")) {
       db.execute(
-          'ALTER TABLE "$table" ADD COLUMN last_update_time TEXT DEFAULT NULL;');
+          'ALTER TABLE $qTable ADD COLUMN last_update_time TEXT DEFAULT NULL;');
     }
     if (!columnNames.contains("has_new_update")) {
       db.execute(
-          'ALTER TABLE "$table" ADD COLUMN has_new_update INTEGER DEFAULT 0;');
+          'ALTER TABLE $qTable ADD COLUMN has_new_update INTEGER DEFAULT 0;');
     }
     if (!columnNames.contains("last_check_time")) {
       db.execute(
-          'ALTER TABLE "$table" ADD COLUMN last_check_time INTEGER DEFAULT NULL;');
+          'ALTER TABLE $qTable ADD COLUMN last_check_time INTEGER DEFAULT NULL;');
     }
   }
 }
@@ -416,24 +433,42 @@ void _checkAndCreate(Database db) {
   tables.remove('folder_sync');
   tables.remove('folder_order');
   if (tables.isEmpty) return;
-  var testTable = tables.first;
-  var res = db.select("""
-    PRAGMA table_info("$testTable");
-  """);
-  bool shouldUpdate = false;
-  for (var row in res) {
-    if (row["name"] == "type" && row["pk"] == 0) {
-      shouldUpdate = true;
-      break;
+  const targetCols = <String>[
+    'target',
+    'name',
+    'author',
+    'type',
+    'tags',
+    'cover_path',
+    'time',
+    'last_update_time',
+    'has_new_update',
+    'last_check_time',
+    'display_order',
+  ];
+  for (var table in tables) {
+    final qTable = _quoteIdent(table);
+    final res = db.select('PRAGMA table_info($qTable);');
+    bool shouldUpdate = false;
+    final existingCols = <String>[];
+    for (var row in res) {
+      final colName = row["name"] as String;
+      existingCols.add(colName);
+      if (colName == "type" && row["pk"] == 0) {
+        shouldUpdate = true;
+      }
     }
-  }
-  if (shouldUpdate) {
-    for (var table in tables) {
-      var tempName = "${table}_dw5d8g2_temp";
+    if (!shouldUpdate) continue;
+    final copyCols = existingCols.where(targetCols.contains).toList();
+    final colList = copyCols.map(_quoteIdent).join(', ');
+    final tempName = _quoteIdent("${table}_dw5d8g2_temp");
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('DROP TABLE IF EXISTS $tempName;');
+      db.execute('CREATE TABLE $tempName AS SELECT * FROM $qTable;');
+      db.execute('DROP TABLE $qTable;');
       db.execute("""
-        CREATE TABLE "$tempName" AS SELECT * FROM "$table";
-        DROP TABLE "$table";
-        CREATE TABLE "$table" (
+        CREATE TABLE $qTable (
           target text,
           name TEXT,
           author TEXT,
@@ -441,12 +476,25 @@ void _checkAndCreate(Database db) {
           tags TEXT,
           cover_path TEXT,
           time TEXT,
+          last_update_time TEXT DEFAULT NULL,
+          has_new_update INTEGER DEFAULT 0,
+          last_check_time INTEGER DEFAULT NULL,
           display_order int,
           primary key (target, type)
         );
-        INSERT INTO "$table" SELECT * FROM "$tempName";
-        DROP TABLE "$tempName";
       """);
+      if (colList.isNotEmpty) {
+        db.execute(
+          'INSERT OR IGNORE INTO $qTable ($colList) SELECT $colList FROM $tempName;',
+        );
+      }
+      db.execute('DROP TABLE $tempName;');
+      db.execute('COMMIT;');
+    } catch (_) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
     }
   }
   _migrateFollowUpdatesFields(db, tables);
@@ -467,7 +515,7 @@ Map<String, dynamic> _readLocalFavoritesSnapshot(Database db) {
   final comics = <String, List<Map<String, dynamic>>>{};
   for (final folder in folders) {
     comics[folder] = db
-        .select('select * from "$folder";')
+        .select('select * from ${_quoteIdent(folder)};')
         .map(_rowToMap)
         .toList(growable: true);
   }
@@ -489,24 +537,32 @@ Future<void> _updateReadRows(
 ) {
   return DatabaseGateway.instance.isolateOp(path, (db) {
     db.execute("BEGIN TRANSACTION;");
-    for (final update in updates) {
-      final folder = update['folder'] as String;
-      final order = update['order'] as int?;
-      if (order == null) {
-        db.execute("""
-          UPDATE "$folder"
-          SET time = ?
-          WHERE target == ?;
-        """, [update['time'], update['target']]);
-      } else {
-        db.execute("""
-          UPDATE "$folder"
-          SET display_order = ?, time = ?
-          WHERE target == ?;
-        """, [order, update['time'], update['target']]);
+    try {
+      for (final update in updates) {
+        final qFolder = _quoteIdent(update['folder'] as String);
+        final order = update['order'] as int?;
+        final typeKey = update['type'] as int;
+        if (order == null) {
+          db.execute("""
+            UPDATE $qFolder
+            SET time = ?
+            WHERE target == ? and type == ?;
+          """, [update['time'], update['target'], typeKey]);
+        } else {
+          db.execute("""
+            UPDATE $qFolder
+            SET display_order = ?, time = ?
+            WHERE target == ? and type == ?;
+          """, [order, update['time'], update['target'], typeKey]);
+        }
       }
+      db.execute("COMMIT;");
+    } catch (_) {
+      try {
+        db.execute("ROLLBACK;");
+      } catch (_) {}
+      rethrow;
     }
-    db.execute("COMMIT;");
   });
 }
 
@@ -526,8 +582,7 @@ class LocalFavoritesManager {
   List<Map<String, dynamic>> _folderSync = [];
   Future<void> _lastWrite = Future.value();
 
-  final Set<String> _pendingTargets = {};
-  final Map<String, FavoriteType> _pendingTypes = {};
+  final Map<(String, int), FavoriteType> _pendingTypes = {};
   Timer? _debounceTimer;
 
   Future<void> init() async {
@@ -536,6 +591,16 @@ class LocalFavoritesManager {
       _checkAndCreate(db);
       return _readLocalFavoritesSnapshot(db);
     });
+    _applySnapshot(snapshot);
+    try {
+      await readData();
+    } catch (e, s) {
+      // Retain both the current library and the pending migration for retry.
+      Log.error('LocalFavoritesManager.migration', '$e\n$s');
+    }
+  }
+
+  void _applySnapshot(Map<String, dynamic> snapshot) {
     _folderNames = List<String>.from(snapshot['folders'] as List);
     _comics = {
       for (final entry in (snapshot['comics'] as Map<String, dynamic>).entries)
@@ -546,11 +611,12 @@ class LocalFavoritesManager {
         (snapshot['folderSync'] as List)
             .map((e) => Map<String, dynamic>.from(e as Map)));
     _modifiedAfterLastCache = true;
-    await readData();
   }
 
   void _runBackground(Future<void> operation, {bool upload = false}) {
+    final previous = _lastWrite;
     _lastWrite = () async {
+      await previous;
       try {
         await operation;
         if (upload) {
@@ -561,6 +627,18 @@ class LocalFavoritesManager {
       }
     }();
     unawaited(_lastWrite);
+  }
+
+  /// Flushes debounced read-end updates, awaits all queued writes, and
+  /// checkpoints the SQLite WAL so the database file on disk is up to date.
+  Future<void> flush() async {
+    if (_debounceTimer != null || _pendingTypes.isNotEmpty) {
+      _debounceTimer?.cancel();
+      _debounceTimer = null;
+      _flushPendingReadUpdates();
+    }
+    await _lastWrite;
+    await DatabaseGateway.instance.checkpoint(_dbPath);
   }
 
   void _sortFolderNames() {
@@ -601,121 +679,95 @@ class LocalFavoritesManager {
     Webdav.uploadData();
   }
 
-  /// read data from json file or temp db.
-  ///
-  /// This function will delete current database, then create a new one, finally
-  /// import data.
+  Future<void> reloadAfterRestore() async {
+    _applySnapshot(await DatabaseGateway.instance
+        .isolateOp(_dbPath, _readLocalFavoritesSnapshot));
+    updateUI();
+  }
+
+  /// Startup migration also handles pending files left by older clients.
   Future<void> readData() async {
-    var file = File("${App.dataPath}/localFavorite");
-    if (file.existsSync()) {
-      Map<String, List<FavoriteItem>> allComics = {};
+    final legacy = File("${App.dataPath}/localFavorite");
+    final file = legacy.existsSync()
+        ? legacy
+        : File("${App.dataPath}/local_favorite_temp.db");
+    if (!file.existsSync()) return;
+    final path = file.path;
+    final replace = file == legacy;
+    await _lastWrite;
+    await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
+      mergeBackup(db, path, legacy: replace);
+    });
+    await reloadAfterRestore();
+    await file.delete();
+  }
+
+  static void mergeBackup(Database db, String path, {required bool legacy}) {
+    _checkAndCreate(db);
+    final json = legacy
+        ? jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>
+        : null;
+    final source = legacy ? null : openSqliteDatabase(path, mode: OpenMode.readOnly);
+    try {
+      final folders = json?.keys.toList() ?? (_getTablesWithDB(source!)
+        ..remove('folder_sync')
+        ..remove('folder_order'));
+      final orders = <String, int>{};
+      if (source != null && source.select('PRAGMA table_info(folder_order)').isNotEmpty) {
+        for (final row in source.select('SELECT * FROM folder_order')) {
+          orders[row['folder_name'] as String] = row['order_value'] as int? ?? 0;
+        }
+      }
+      db.execute('BEGIN IMMEDIATE');
       try {
-        var data = (const JsonDecoder().convert(file.readAsStringSync()))
-            as Map<String, dynamic>;
-
-        for (var key in data.keys.toList()) {
-          Set<FavoriteItem> comics = {};
-          for (var comic in data[key]!) {
-            comics.add(FavoriteItem.fromJson(comic));
+        if (legacy) {
+          for (final table in _getTablesWithDB(db)) {
+            db.execute('DROP TABLE ${_quoteIdent(table)}');
           }
-          if (allComics.containsKey(key)) {
-            comics.addAll(allComics[key]!);
-          }
-          allComics[key] = comics.toList();
+          _checkAndCreate(db);
         }
-
-        await clearAll();
-
-        for (var folder in allComics.keys) {
-          createFolder(folder, true);
-          var comics = allComics[folder]!;
-          for (int i = 0; i < comics.length; i++) {
-            addComic(folder, comics[i]);
-          }
-        }
-        await _lastWrite;
-      } catch (e, s) {
-        LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
-      } finally {
-        file.deleteSync();
-      }
-    } else if ((file = File("${App.dataPath}/local_favorite_temp.db"))
-        .existsSync()) {
-      final imported = await DatabaseGateway.instance
-          .isolateOp<Map<String, dynamic>>(file.path, (db) {
-        final tables = _getTablesWithDB(db);
-        final hasFolderOrder = tables.contains('folder_order');
-        final folders = List<String>.from(tables)
-          ..remove('folder_sync')
-          ..remove('folder_order');
-        final tableFolders = List<String>.from(folders);
-        final folderToOrder = <String, int>{};
         for (final folder in folders) {
-          if (!hasFolderOrder) {
-            folderToOrder[folder] = 0;
-            continue;
+          _validateFolderName(folder);
+          if (folder.isEmpty) throw const FormatException('Empty folder name');
+          final q = _quoteIdent(folder);
+          db.execute("""
+            CREATE TABLE IF NOT EXISTS $q(
+              target TEXT, name TEXT, author TEXT, type INTEGER, tags TEXT,
+              cover_path TEXT, time TEXT, last_update_time TEXT,
+              has_new_update INTEGER DEFAULT 0, last_check_time INTEGER,
+              display_order INTEGER, PRIMARY KEY(target, type))
+          """);
+          db.execute('INSERT OR IGNORE INTO folder_order VALUES (?, ?)',
+              [folder, orders[folder] ?? 0]);
+          var index = 0;
+          void insert(FavoriteItem item, Map<String, dynamic> row) {
+            db.execute("""
+              INSERT INTO $q(target,name,author,type,tags,cover_path,time,
+                last_update_time,has_new_update,last_check_time,display_order)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(target,type) DO NOTHING
+            """, [item.target, item.name, item.author, item.type.key,
+              item.tags.join(','), item.coverPath, item.time,
+              row['last_update_time'], row['has_new_update'] ?? 0,
+              row['last_check_time'], row['display_order'] ?? index]);
+            index++;
           }
-          final rows = db.select("""
-            select * from folder_order
-            where folder_name == ?;
-          """, [folder]);
-          folderToOrder[folder] =
-              rows.isEmpty ? 0 : rows.first["order_value"] as int? ?? 0;
-        }
-        folders.sort((a, b) => folderToOrder[a]! - folderToOrder[b]!);
-        final comics = <Map<String, dynamic>>[];
-        final counts = <String, int>{};
-        for (final folder in folders) {
-          final rows = db.select('select * from "$folder";');
-          counts[folder] = rows.length;
-          for (final row in rows) {
-            comics.add({'folder': folder, 'comic': _rowToMap(row)});
+          if (json != null) {
+            for (final item in json[folder] as List) {
+              insert(FavoriteItem.fromJson(item as Map<String, dynamic>), const {});
+            }
+          } else {
+            for (final row in source!.select('SELECT * FROM $q')) {
+              insert(FavoriteItem.fromRow(row), _rowToMap(row));
+            }
           }
         }
-        return {
-          'tableFolders': tableFolders,
-          'hasFolderOrder': hasFolderOrder,
-          'comics': comics,
-          'counts': counts,
-        };
-      });
-
-      LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
-          "read folders from local database ${imported['tableFolders']}");
-      if (imported['hasFolderOrder'] == false) {
-        LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
-            "temp local favorites db has no folder_order table, fallback to default order");
+        db.execute('COMMIT');
+      } catch (_) {
+        db.execute('ROLLBACK');
+        rethrow;
       }
-      final counts = imported['counts'] as Map<String, dynamic>;
-      for (final entry in counts.entries) {
-        LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
-            "read ${entry.key} gets ${entry.value} comics");
-      }
-      final res = imported['comics'] as List;
-      var skips = 0;
-      for (final item in res) {
-        final data = item as Map<String, dynamic>;
-        final folder = data['folder'] as String;
-        final comic =
-            FavoriteItem.fromMap(data['comic'] as Map<String, dynamic>);
-        if (!folderNames.contains(folder)) {
-          createFolder(folder);
-        }
-        if (!comicExists(folder, comic.target, comic.type.key)) {
-          addComic(folder, comic);
-          LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
-              "add comic ${comic.target} to $folder");
-        } else {
-          skips++;
-        }
-      }
-      LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
-          "skipped $skips comics, total ${res.length}");
-      await _lastWrite;
-      file.deleteSync();
-    } else {
-      LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
-          "no local favorites db file found");
+    } finally {
+      source?.dispose();
     }
   }
 
@@ -727,13 +779,20 @@ class LocalFavoritesManager {
     ];
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("BEGIN TRANSACTION;");
-      for (final value in values) {
-        db.execute("""
-          insert or replace into folder_order (folder_name, order_value)
-          values (?, ?);
-        """, value);
+      try {
+        for (final value in values) {
+          db.execute("""
+            insert or replace into folder_order (folder_name, order_value)
+            values (?, ?);
+          """, value);
+        }
+        db.execute("COMMIT;");
+      } catch (_) {
+        try {
+          db.execute("ROLLBACK;");
+        } catch (_) {}
+        rethrow;
       }
-      db.execute("COMMIT;");
     }));
   }
 
@@ -830,22 +889,33 @@ class LocalFavoritesManager {
     return rows.map(FavoriteItem.fromMap).toList();
   }
 
-  void addTagTo(String folder, String target, String tag) {
+  void addTagTo(String folder, String target, String tag,
+      [FavoriteType? type]) {
     final rows = _comics[folder];
     if (rows == null) return;
     final prefix = '$tag,';
+    final keys = type?._compatibleKeys;
     for (final row in rows) {
-      if (row['target'] == target) {
+      if (row['target'] == target &&
+          (keys == null || keys.contains(row['type']))) {
         row['tags'] = '$prefix${row['tags']}';
       }
     }
     _runBackground(
       DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-        db.execute("""
-          update "$folder"
-          set tags = ? || tags
-          where target == ?
-        """, [prefix, target]);
+        if (keys == null) {
+          db.execute("""
+            update ${_quoteIdent(folder)}
+            set tags = ? || tags
+            where target == ?
+          """, [prefix, target]);
+        } else {
+          db.execute("""
+            update ${_quoteIdent(folder)}
+            set tags = ? || tags
+            where target == ? and type in (${List.filled(keys.length, '?').join(',')})
+          """, [prefix, target, ...keys]);
+        }
       }),
       upload: true,
     );
@@ -881,14 +951,15 @@ class LocalFavoritesManager {
         throw "name is empty!";
       }
     }
+    _validateFolderName(name);
     if (folderNames.contains(name)) {
       if (renameWhenInvalidName) {
         var prevName = name;
         int i = 0;
-        while (folderNames.contains(i.toString())) {
+        while (folderNames.contains('$prevName$i')) {
           i++;
         }
-        name = prevName + i.toString();
+        name = '$prevName$i';
       } else {
         throw Exception("Folder is existing");
       }
@@ -897,10 +968,11 @@ class LocalFavoritesManager {
     _folderOrder.putIfAbsent(name, () => 0);
     _folderNames.add(name);
     _sortFolderNames();
+    final qName = _quoteIdent(name);
     _runBackground(
       DatabaseGateway.instance.isolateOp(_dbPath, (db) {
         db.execute("""
-          create table "$name"(
+          create table $qName(
             target text,
             name TEXT,
             author TEXT,
@@ -951,7 +1023,8 @@ class LocalFavoritesManager {
     if (rows == null) {
       throw Exception("Table '$folder' does not exist");
     }
-    if (rows.any((row) => row['target'] == comic.target)) {
+    if (rows.any(
+        (row) => row['target'] == comic.target && row['type'] == comic.type.key)) {
       return;
     }
     final displayOrder = order ??
@@ -982,10 +1055,11 @@ class LocalFavoritesManager {
       row['time'],
       displayOrder,
     ];
+    final qFolder = _quoteIdent(folder);
     _runBackground(
       DatabaseGateway.instance.isolateOp(_dbPath, (db) {
         db.execute("""
-          insert into "$folder" (target, name, author, type, tags, cover_path, time, display_order)
+          insert into $qFolder (target, name, author, type, tags, cover_path, time, display_order)
           values (?, ?, ?, ?, ?, ?, ?, ?);
         """, values);
       }),
@@ -995,8 +1069,7 @@ class LocalFavoritesManager {
     try {
       var file =
           (await (ImageManager().getImage(comic.coverPath)).last).getFile();
-      var path =
-          "${(await getApplicationSupportDirectory()).path}${pathSep}favoritesCover";
+      var path = "${App.dataPath}${pathSep}favoritesCover";
       var directory = Directory(path);
       if (!directory.existsSync()) {
         directory.createSync();
@@ -1047,20 +1120,40 @@ class LocalFavoritesManager {
     _modifiedAfterLastCache = true;
     _comics.remove(name);
     _folderNames.remove(name);
+    _folderOrder.remove(name);
     _folderSync.removeWhere((row) => row['folder_name'] == name);
+    final qName = _quoteIdent(name);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-      db.execute("""
-        delete from folder_sync where folder_name == ?;
-      """, [name]);
-      db.execute("""
-        drop table "$name";
-      """);
+      db.execute("BEGIN IMMEDIATE;");
+      try {
+        db.execute("""
+          delete from folder_sync where folder_name == ?;
+        """, [name]);
+        db.execute("""
+          delete from folder_order where folder_name == ?;
+        """, [name]);
+        db.execute("""
+          drop table $qName;
+        """);
+        db.execute("COMMIT;");
+      } catch (_) {
+        try {
+          db.execute("ROLLBACK;");
+        } catch (_) {}
+        rethrow;
+      }
     }));
   }
 
   void checkAndDeleteCover(FavoriteItem item) async {
     if ((await find(item.target, item.type)).isEmpty) {
-      (await getCover(item)).deleteSync();
+      final path = "${App.dataPath}/favoritesCover";
+      final hash =
+          md5.convert(const Utf8Encoder().convert(item.coverPath)).toString();
+      final file = File("$path/$hash.jpg");
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
     }
   }
 
@@ -1077,10 +1170,11 @@ class LocalFavoritesManager {
     final keys = type._compatibleKeys;
     rows.removeWhere(
         (row) => row['target'] == target && keys.contains(row['type']));
+    final qFolder = _quoteIdent(folder);
     _runBackground(
       DatabaseGateway.instance.isolateOp(_dbPath, (db) {
         db.execute("""
-          delete from "$folder"
+          delete from $qFolder
           where target == ? and type in (${List.filled(keys.length, '?').join(',')});
         """, [target, ...keys]);
       }),
@@ -1090,7 +1184,6 @@ class LocalFavoritesManager {
 
   Future<void> clearAll() async {
     _debounceTimer?.cancel();
-    _pendingTargets.clear();
     _pendingTypes.clear();
     _resetSnapshot();
     await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
@@ -1098,27 +1191,64 @@ class LocalFavoritesManager {
       db.execute("BEGIN TRANSACTION;");
       try {
         for (final table in tables) {
-          db.execute('DROP TABLE "$table";');
+          db.execute('DROP TABLE ${_quoteIdent(table)};');
         }
         _checkAndCreate(db);
         db.execute("COMMIT;");
       } catch (_) {
-        db.execute("ROLLBACK;");
+        try {
+          db.execute("ROLLBACK;");
+        } catch (_) {}
         rethrow;
       }
     });
     saveData();
   }
 
-  void reorder(List<FavoriteItem> newFolder, String folder) async {
+  void reorder(List<FavoriteItem> newFolder, String folder) {
     if (!folderNames.contains(folder)) {
       throw Exception("Failed to reorder: folder not found");
     }
-    deleteFolder(folder);
-    createFolder(folder);
-    for (int i = 0; i < newFolder.length; i++) {
-      addComic(folder, newFolder[i], i);
+    final rows = _comics[folder];
+    if (rows == null) {
+      throw Exception("Table '$folder' does not exist");
     }
+    final orderByKey = <String, int>{};
+    final updates = <List<Object>>[];
+    for (int i = 0; i < newFolder.length; i++) {
+      final item = newFolder[i];
+      orderByKey[_comicKey(item.target, item.type.key)] = i;
+      updates.add([i, item.target, item.type.key]);
+    }
+    for (final row in rows) {
+      final key = _comicKey(row['target'] as String, row['type'] as int);
+      final newOrder = orderByKey[key];
+      if (newOrder != null) {
+        row['display_order'] = newOrder;
+      }
+    }
+    final qFolder = _quoteIdent(folder);
+    _runBackground(
+      DatabaseGateway.instance.isolateOp(_dbPath, (db) {
+        db.execute("BEGIN TRANSACTION;");
+        try {
+          for (final update in updates) {
+            db.execute("""
+              UPDATE $qFolder
+              SET display_order = ?
+              WHERE target = ? AND type = ?;
+            """, update);
+          }
+          db.execute("COMMIT;");
+        } catch (_) {
+          try {
+            db.execute("ROLLBACK;");
+          } catch (_) {}
+          rethrow;
+        }
+      }),
+      upload: true,
+    );
     updateUI();
   }
 
@@ -1126,9 +1256,7 @@ class LocalFavoritesManager {
     if (folderNames.contains(after)) {
       throw "Name already exists!";
     }
-    if (after.contains('"')) {
-      throw "Invalid name";
-    }
+    _validateFolderName(after);
     if (!_comics.containsKey(before)) {
       throw Exception("Table '$before' does not exist");
     }
@@ -1138,6 +1266,9 @@ class LocalFavoritesManager {
     }
     _comics = renamedComics;
     _folderNames[_folderNames.indexOf(before)] = after;
+    if (_folderOrder.containsKey(before)) {
+      _folderOrder[after] = _folderOrder.remove(before)!;
+    }
     _sortFolderNames();
     final hasFolderSync = _folderSync.isNotEmpty;
     for (final row in _folderSync) {
@@ -1145,71 +1276,94 @@ class LocalFavoritesManager {
         row['folder_name'] = after;
       }
     }
+    final qBefore = _quoteIdent(before);
+    final qAfter = _quoteIdent(after);
     _runBackground(
       DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-        db.execute("""
-          ALTER TABLE "$before"
-          RENAME TO "$after";
-        """);
-        if (hasFolderSync) {
+        db.execute("BEGIN IMMEDIATE;");
+        try {
           db.execute("""
-            UPDATE folder_sync
-            set folder_name = ?
-            where folder_name == ?
+            ALTER TABLE $qBefore
+            RENAME TO $qAfter;
+          """);
+          db.execute("""
+            UPDATE folder_order
+            SET folder_name = ?
+            WHERE folder_name == ?;
           """, [after, before]);
+          if (hasFolderSync) {
+            db.execute("""
+              UPDATE folder_sync
+              set folder_name = ?
+              where folder_name == ?
+            """, [after, before]);
+          }
+          db.execute("COMMIT;");
+        } catch (_) {
+          try {
+            db.execute("ROLLBACK;");
+          } catch (_) {}
+          rethrow;
         }
       }),
       upload: true,
     );
   }
 
-  void onReadEnd(String target, FavoriteType type) async {
-    _modifiedAfterLastCache = true;
-    _pendingTargets.add(target);
-    _pendingTypes[target] = type;
-    _debounceTimer?.cancel();
-    _debounceTimer = Timer(const Duration(milliseconds: 800), () {
-      if (_pendingTargets.isEmpty) return;
-      final targets = List<String>.from(_pendingTargets);
-      _pendingTargets.clear();
-      bool isModified = false;
-      final updates = <Map<String, dynamic>>[];
-      for (final t in targets) {
-        final pendingType = _pendingTypes[t]!;
-        for (final folder in _folderNames) {
-          final rows = _comics[folder]!;
-          final exists = rows.any(
-              (row) => row['target'] == t && row['type'] == pendingType.key);
-          if (!exists) continue;
-          isModified = true;
-          final newTime = getCurTime();
-          final int? newOrder = switch (appdata.settings[54]) {
-            "1" => maxValue(folder) + 1,
-            "2" => minValue(folder) - 1,
-            _ => null,
-          };
-          for (final row in rows) {
-            if (row['target'] == t) {
-              if (newOrder != null) row['display_order'] = newOrder;
-              row['time'] = newTime;
-            }
+  void _flushPendingReadUpdates() {
+    if (_pendingTypes.isEmpty) return;
+    final pendingEntries = Map<(String, int), FavoriteType>.of(_pendingTypes);
+    _pendingTypes.clear();
+    bool isModified = false;
+    final updates = <Map<String, dynamic>>[];
+    for (final entry in pendingEntries.entries) {
+      final t = entry.key.$1;
+      final pendingType = entry.value;
+      for (final folder in _folderNames) {
+        final rows = _comics[folder]!;
+        final exists = rows.any(
+            (row) => row['target'] == t && row['type'] == pendingType.key);
+        if (!exists) continue;
+        isModified = true;
+        final newTime = getCurTime();
+        final int? newOrder = switch (appdata.settings[54]) {
+          "1" => maxValue(folder) + 1,
+          "2" => minValue(folder) - 1,
+          _ => null,
+        };
+        for (final row in rows) {
+          if (row['target'] == t && row['type'] == pendingType.key) {
+            if (newOrder != null) row['display_order'] = newOrder;
+            row['time'] = newTime;
           }
-          updates.add({
-            'folder': folder,
-            'target': t,
-            'time': newTime,
-            'order': newOrder,
-          });
         }
-        _pendingTypes.remove(t);
+        updates.add({
+          'folder': folder,
+          'target': t,
+          'type': pendingType.key,
+          'time': newTime,
+          'order': newOrder,
+        });
       }
+    }
+    if (updates.isNotEmpty) {
       _runBackground(
         _updateReadRows(_dbPath, updates),
         upload: true,
       );
-      if (isModified) {
-        updateUI();
-      }
+    }
+    if (isModified) {
+      updateUI();
+    }
+  }
+
+  void onReadEnd(String target, FavoriteType type) async {
+    _modifiedAfterLastCache = true;
+    _pendingTypes[(target, type.key)] = type;
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 800), () {
+      _debounceTimer = null;
+      _flushPendingReadUpdates();
     });
   }
 
@@ -1233,6 +1387,7 @@ class LocalFavoritesManager {
       var data =
           const JsonDecoder().convert(dataString) as Map<String, dynamic>;
       final name_ = data["name"] as String;
+      _validateFolderName(name_);
       var name = name_;
       int i = 0;
       while (folderNames.contains(name)) {
@@ -1300,17 +1455,31 @@ class LocalFavoritesManager {
     return comics;
   }
 
-  void editTags(String target, String folder, List<String> tags) {
+  void editTags(String target, String folder, List<String> tags,
+      [FavoriteType? type]) {
     final value = tags.join(",");
+    final keys = type?._compatibleKeys;
     for (final row in _comics[folder] ?? <Map<String, dynamic>>[]) {
-      if (row['target'] == target) row['tags'] = value;
+      if (row['target'] == target &&
+          (keys == null || keys.contains(row['type']))) {
+        row['tags'] = value;
+      }
     }
+    final qFolder = _quoteIdent(folder);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-      db.execute("""
-        update "$folder"
-        set tags = ?
-        where target == ?;
-      """, [value, target]);
+      if (keys == null) {
+        db.execute("""
+          update $qFolder
+          set tags = ?
+          where target == ?;
+        """, [value, target]);
+      } else {
+        db.execute("""
+          update $qFolder
+          set tags = ?
+          where target == ? and type in (${List.filled(keys.length, '?').join(',')});
+        """, [value, target, ...keys]);
+      }
     }));
   }
 
@@ -1354,9 +1523,10 @@ class LocalFavoritesManager {
         row['tags'] = values[3];
       }
     }
+    final qFolder = _quoteIdent(folder);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("""
-        update "$folder"
+        update $qFolder
         set name = ?, author = ?, cover_path = ?, tags = ?
         where target == ? and type == ?;
       """, values);
@@ -1405,9 +1575,10 @@ class LocalFavoritesManager {
         row['has_new_update'] = 0;
       }
     }
+    final qFolder = _quoteIdent(folder);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("""
-        update "$folder"
+        update $qFolder
         set has_new_update = 0
         where target == ? and type == ?;
       """, [id, typeKey]);
@@ -1434,9 +1605,10 @@ class LocalFavoritesManager {
     row['last_update_time'] = updateTime;
     row['has_new_update'] = hasNewUpdate ? 1 : 0;
     row['last_check_time'] = checkTime;
+    final qFolder = _quoteIdent(folder);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("""
-        update "$folder"
+        update $qFolder
         set last_update_time = ?, has_new_update = ?, last_check_time = ?
         where target == ? and type == ?;
       """, [updateTime, hasNewUpdate ? 1 : 0, checkTime, target, typeKey]);
@@ -1455,9 +1627,10 @@ class LocalFavoritesManager {
         row['last_check_time'] = checkTime;
       }
     }
+    final qFolder = _quoteIdent(folder);
     _runBackground(DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("""
-        update "$folder"
+        update $qFolder
         set last_check_time = ?
         where target == ? and type == ?;
       """, [checkTime, target, typeKey]);

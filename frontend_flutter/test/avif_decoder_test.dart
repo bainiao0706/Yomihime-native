@@ -100,6 +100,22 @@ void main() {
     }
   });
 
+  test('AVIF probes are distinct from complete decodable files', () async {
+    for (final size in [1, 7, 24]) {
+      final data = Uint8List(24);
+      final view = ByteData.sublistView(data);
+      view.setUint32(0, 16);
+      data.setRange(4, 12, 'ftypavif'.codeUnits);
+      view.setUint32(16, size);
+      expect(isAvifBytes(data), isTrue);
+      await expectLater(
+        decodeAvifToCodec(data),
+        throwsA(isA<FormatException>().having(
+            (e) => e.message, 'message', startsWith('Invalid or truncated'))),
+      );
+    }
+  });
+
   test('decodeAvifToCodec decodes bundled vettel.avif sample on Windows',
       () async {
     final dllPath = _findFlutterAvifDll();

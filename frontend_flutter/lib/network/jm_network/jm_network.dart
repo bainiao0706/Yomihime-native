@@ -45,31 +45,36 @@ extension _CachedNetwork on CachedNetwork {
     if (cookieJar != null) {
       dio.interceptors.add(CookieManager(cookieJar));
     }
-    var res = await dio.get<Uint8List>(url);
-    if (res.data == null) {
-      throw Exception("Empty data");
+    try {
+      var res = await dio.get<Uint8List>(url);
+      if (res.data == null) {
+        throw Exception("Empty data");
+      }
+      var decodedBytes = _decodeJmResponseBytes(res.data!, res.headers);
+      var body = utf8.decoder.convert(decodedBytes);
+      if (res.statusCode != 200) {
+        return CachedNetworkRes(body, res.statusCode, res.realUri.toString());
+      }
+      var json = const JsonDecoder().convert(body);
+      var data = json["data"];
+      if (data is List && data.isEmpty) {
+        throw Exception("Empty data");
+      } else if (data is List) {
+        throw Exception("Data parsing error");
+      }
+      var decodedData = JmNetwork.convertData(
+          data,
+          "$time${JmNetwork.kJmSecret}"
+      );
+      if (expiredTime != CacheExpiredTime.no) {
+        await CacheManager()
+            .writeCache(key, Uint8List.fromList(utf8.encode(decodedData)), expiredTime.time);
+      }
+      return CachedNetworkRes(
+          decodedData, res.statusCode, res.realUri.toString());
+    } finally {
+      dio.close();
     }
-    var decodedBytes = _decodeJmResponseBytes(res.data!, res.headers);
-    var body = utf8.decoder.convert(decodedBytes);
-    if (res.statusCode != 200) {
-      return CachedNetworkRes(body, res.statusCode, res.realUri.toString());
-    }
-    var json = const JsonDecoder().convert(body);
-    var data = json["data"];
-    if (data is List && data.isEmpty) {
-      throw Exception("Empty data");
-    } else if (data is List) {
-      throw Exception("Data parsing error");
-    }
-    var decodedData = JmNetwork.convertData(
-        data,
-        "$time${JmNetwork.kJmSecret}"
-    );
-    if (expiredTime != CacheExpiredTime.no) {
-      await CacheManager().writeCache(key, decodedBytes, expiredTime.time);
-    }
-    return CachedNetworkRes(
-        decodedData, res.statusCode, res.realUri.toString());
   }
 }
 
@@ -237,13 +242,16 @@ class JmNetwork {
     //再进行AES-ECB解密
     BlockCipher cipher = ECBBlockCipher(AESEngine())
       ..init(false, KeyParameter(const Utf8Encoder().convert(key.toString())));
+    if (data.isEmpty || data.length % cipher.blockSize != 0) {
+      throw const FormatException('Invalid JM encrypted payload length');
+    }
     var offset = 0;
     var paddedPlainText = Uint8List(data.length);
     while (offset < data.length) {
       offset += cipher.processBlock(data, offset, paddedPlainText, offset);
     }
     //将得到的数据进行Utf8解码
-    var res = const Utf8Decoder().convert(paddedPlainText);
+    var res = const Utf8Decoder(allowMalformed: true).convert(paddedPlainText);
     //得到的数据在末尾有一些乱码
     int i = res.length - 1;
     for (; i >= 0; i--) {
@@ -251,6 +259,7 @@ class JmNetwork {
         break;
       }
     }
+    if (i < 0) return res;
     return res.substring(0, i + 1);
   }
 
@@ -285,14 +294,17 @@ class JmNetwork {
         print(e);
       }
       return Res(null, errorMessage: e.toString());
+    } finally {
+      dio.close();
     }
   }
 
 
   Future<Res<JmDomainList>> fetchDomainListFromGitHub() async {
+    Dio? dio;
     try {
       await setNetworkProxy();
-      final dio = logDio(BaseOptions(
+      dio = logDio(BaseOptions(
         connectTimeout: const Duration(seconds: 15),
         receiveTimeout: const Duration(seconds: 15),
       ));
@@ -404,6 +416,8 @@ class JmNetwork {
       }
       LogManager.addLog(LogLevel.error, "Network", "Fetch JM domains failed: $e\n$s");
       return Res.error(e.toString());
+    } finally {
+      dio?.close();
     }
   }
 
@@ -416,10 +430,11 @@ class JmNetwork {
   }
 
   static Future<int> probeApiDomain(String raw) async {
+    Dio? dio;
     try {
       final url = normalizeDomain(raw);
       final time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      final dio = Dio(getApiOptions(time, post: true));
+      dio = Dio(getApiOptions(time, post: true));
       dio.options.validateStatus = (_) => true;
       final stopwatch = Stopwatch()..start();
       final res = await dio
@@ -432,6 +447,8 @@ class JmNetwork {
       return stopwatch.elapsedMilliseconds;
     } catch (_) {
       return 9999;
+    } finally {
+      dio?.close(force: true);
     }
   }
 
@@ -485,6 +502,7 @@ class JmNetwork {
 
     final result = await completer.future;
     timer.cancel();
+    dio.close(force: true);
     return result;
   }
 
@@ -547,10 +565,11 @@ class JmNetwork {
   /// post请求
   Future<Res<dynamic>> post(String url, String data,
       {bool isRetry = false}) async {
+    Dio? dio;
     try {
       await setNetworkProxy();
       int time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      var dio = logDio(getApiOptions(time, post: true));
+      dio = logDio(getApiOptions(time, post: true));
       dio.interceptors.add(CookieManager(cookieJar));
       var res = await dio.post(url,
           options: Options(validateStatus: (i) => i == 200 || i == 401),
@@ -600,6 +619,8 @@ class JmNetwork {
       }
       LogManager.addLog(LogLevel.error, "Network", "$e\n$s");
       return Res.error(e.toString());
+    } finally {
+      dio?.close();
     }
   }
 
@@ -958,8 +979,15 @@ class JmNetwork {
     }
     try {
       var author = <String>[];
-      for (var s in res.data["author"] ?? "未知") {
-        author.add(s);
+      final rawAuthor = res.data["author"];
+      if (rawAuthor is List) {
+        for (var s in rawAuthor) {
+          author.add(s.toString());
+        }
+      } else if (rawAuthor is String && rawAuthor.isNotEmpty) {
+        author.add(rawAuthor);
+      } else {
+        author.add("未知");
       }
       var series = <int, String>{};
       var epNames = <String>[];
@@ -1072,7 +1100,8 @@ class JmNetwork {
   ///创建收藏夹
   Future<Res<bool>> createFolder(String name) async {
     var res = await post(
-        "$baseUrl/favorite_folder", "type=add&folder_name=$name&$baseData");
+        "$baseUrl/favorite_folder",
+        "type=add&folder_name=${Uri.encodeQueryComponent(name)}&$baseData");
     if (res.error) {
       return Res(null, errorMessage: res.errorMessage);
     } else {
@@ -1163,22 +1192,34 @@ class JmNetwork {
     try {
       if (folder != null) {
         var res = await post("$baseUrl/favorite", "aid=$id&$baseData");
+        if (res.error) {
+          return Res(null, errorMessage: res.errorMessage);
+        }
         if (res.data["type"] != "add") {
           res = await post("$baseUrl/favorite", "aid=$id&$baseData");
+          if (res.error) {
+            return Res(null, errorMessage: res.errorMessage);
+          }
         }
         Res res2 = const Res(true);
         if (folder != "0") {
           res2 = await moveToFolder(id, folder);
         }
         if (res.error || res2.error) {
-          return Res(null, errorMessage: res.errorMessage);
+          return Res(null, errorMessage: res.errorMessage ?? res2.errorMessage);
         } else {
           return const Res(true);
         }
       } else {
         var res = await post("$baseUrl/favorite", "aid=$id&$baseData");
+        if (res.error) {
+          return Res(null, errorMessage: res.errorMessage);
+        }
         if (res.data["type"] == "add") {
           res = await post("$baseUrl/favorite", "aid=$id&$baseData");
+          if (res.error) {
+            return Res(null, errorMessage: res.errorMessage);
+          }
         }
         return const Res(false);
       }
@@ -1210,13 +1251,16 @@ class JmNetwork {
   /// 此函数未使用, 因为似乎所有漫画的scramble都一样
   Future<String?> getScramble(String id) async {
     var dio = Dio(
-        getApiOptions(DateTime.now().millisecondsSinceEpoch ~/ 1000, byte: false))
-      ..interceptors.add(LogInterceptor());
+        getApiOptions(DateTime.now().millisecondsSinceEpoch ~/ 1000, byte: false));
     dio.interceptors.add(CookieManager(cookieJar));
-    var res = await dio.get(
-        "$baseUrl/chapter_view_template?id=$id&mode=vertical&page=0&app_ima_shunt=NaN&express=off");
-    var exp = RegExp(r"(?<=var scramble_id = )\w+");
-    return exp.firstMatch(res.data)!.group(0);
+    try {
+      var res = await dio.get(
+          "$baseUrl/chapter_view_template?id=$id&mode=vertical&page=0&app_ima_shunt=NaN&express=off");
+      var exp = RegExp(r"(?<=var scramble_id = )\w+");
+      return exp.firstMatch(res.data)!.group(0);
+    } finally {
+      dio.close();
+    }
   }
 
   /// 获取评论, 获取章节评论需要mode = all

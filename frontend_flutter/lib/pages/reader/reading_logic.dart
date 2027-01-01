@@ -20,6 +20,31 @@ extension PageControllerExtension on PageController {
   }
 }
 
+/// Pure helper deciding whether the reader should auto-switch between
+/// single/webtoon and double-page mode on viewport resize (with hysteresis).
+ReadingMethod? computeAutoTwoPageMethod({
+  required ReadingMethod current,
+  required ReadingMethod? savedSingleMethod,
+  required double width,
+  required double height,
+  required bool enabled,
+}) {
+  if (!enabled || width <= 0 || height <= 0) return null;
+  final aspect = width / height;
+  if (!current.isTwoPage && width >= 960 && aspect >= 1.22) {
+    return current == ReadingMethod.rightToLeft
+        ? ReadingMethod.twoPageReversed
+        : ReadingMethod.twoPage;
+  }
+  if (current.isTwoPage && (width < 880 || aspect < 1.05)) {
+    return savedSingleMethod ??
+        (current == ReadingMethod.twoPageReversed
+            ? ReadingMethod.rightToLeft
+            : ReadingMethod.leftToRight);
+  }
+  return null;
+}
+
 class ComicReadingPageLogic extends StateController {
   ///控制页面, 用于非从上至下(连续)阅读方式
   late PageController pageController;
@@ -46,6 +71,22 @@ class ComicReadingPageLogic extends StateController {
 
   /// 双页模式下因竖屏视口自动临时切换为单页（不修改用户保存的设置）。
   bool autoSinglePageInPortrait = false;
+
+  /// 记录由窗口拉宽自动切到双页前的单页/条漫模式，变窄时切回原模式。
+  ReadingMethod? _autoSwitchReturnMethod;
+
+  /// Whether this reader session currently holds the keep-screen-on lock.
+  bool keepScreenOnHeld = false;
+
+  /// Clears transient auto-switch state on manual reading-mode changes.
+  void clearAutoSwitchState() {
+    autoSinglePageInPortrait = false;
+    _autoSwitchReturnMethod = null;
+  }
+
+  /// Reads a reader setting honoring per-comic overrides when enabled.
+  String readerSetting(int settingIndex) =>
+      appdata.getReaderSetting(data.id, data.sourceKey, settingIndex);
 
   /// 当前实际是否以双页跨页方式渲染。
   bool get effectiveIsTwoPage =>
@@ -85,6 +126,7 @@ class ComicReadingPageLogic extends StateController {
     _activeLoadRequestId = requestId;
     _loadingEpisode = ep;
     _resumeAnchor = null;
+    XboxGamepadService.instance.readerErrorFocus.value = false;
     urls = [];
     errorMessage = null;
     return requestId;
@@ -123,9 +165,13 @@ class ComicReadingPageLogic extends StateController {
       urls = res.data;
       if (resumePage != null && !shouldJumpToLast) {
         applyResumePage(resumePage);
+      } else if (urls.isNotEmpty && index > urls.length) {
+        applyResumePage(urls.length);
       }
     }
     isLoading = false;
+    XboxGamepadService.instance.readerErrorFocus.value =
+        urls.isEmpty && isReaderActive;
     update();
     if (shouldJumpToLast && !res.error && urls.isNotEmpty) {
       final schedule = schedulePostFrame ??
@@ -170,10 +216,71 @@ class ComicReadingPageLogic extends StateController {
         : (imageIndex + 1) ~/ 2;
   }
 
-  /// 根据当前视口宽高比（带滞后区间）自动切换双页/竖屏单页。
+  /// 根据当前视口宽高比（带滞后区间）自动切换单页/条漫与双页，或竖屏临时单页。
   bool updatePortraitAdaptation(double width, double height) {
     if (_disposed || width <= 0 || height <= 0) {
       return false;
+    }
+    if (appdata.appSettings.readerAutoSwitchTwoPage) {
+      final nextMethod = computeAutoTwoPageMethod(
+        current: readingMethod,
+        savedSingleMethod: _autoSwitchReturnMethod,
+        width: width,
+        height: height,
+        enabled: true,
+      );
+      if (nextMethod == null || nextMethod == readingMethod) {
+        return false;
+      }
+      if (nextMethod.isTwoPage) {
+        final persistedRaw =
+            int.tryParse(appdata.getReaderSetting(data.id, data.sourceKey, 9));
+        if (sessionReadingMethod == null) {
+          _autoSwitchReturnMethod = readingMethod;
+        } else if (persistedRaw != null) {
+          final persisted = ReadingMethod.values[
+              (persistedRaw - 1).clamp(0, ReadingMethod.values.length - 1)];
+          _autoSwitchReturnMethod = persisted.isTwoPage ? null : persisted;
+        } else {
+          _autoSwitchReturnMethod = null;
+        }
+      } else {
+        _autoSwitchReturnMethod = null;
+      }
+      sessionReadingMethod = null;
+      autoSinglePageInPortrait = false;
+      appdata.setReaderSetting(
+        data.id,
+        data.sourceKey,
+        9,
+        (nextMethod.index + 1).toString(),
+      );
+      try {
+        appdata.updateSettings();
+      } catch (e) {
+        // Test harnesses may render the reader before initializing App.dataPath.
+        if (!e.toString().contains('LateInitializationError')) rethrow;
+      }
+      final maxIdx = urls.isEmpty ? 1 : urls.length;
+      final preservedIndex = index.clamp(1, maxIdx);
+      clearPhotoViewControllers();
+      if (nextMethod == ReadingMethod.topToBottomContinuously) {
+        scrollManager ??= ScrollManager(this);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!_disposed && urls.isNotEmpty && itemScrollController.isAttached) {
+            itemScrollController.jumpTo(
+              index: (preservedIndex - 1).clamp(0, urls.length - 1),
+            );
+          }
+        });
+      } else {
+        final targetPage =
+            nextMethod.isTwoPage ? twoPageIndexFor(preservedIndex) : preservedIndex;
+        replacePageController(targetPage);
+      }
+      update(["ToolBar"]);
+      update();
+      return true;
     }
     if (!readingMethod.isTwoPage) {
       if (autoSinglePageInPortrait) {
@@ -225,8 +332,9 @@ class ComicReadingPageLogic extends StateController {
     });
   }
 
-  /// 获取当前展示页对应的 PhotoViewController（兼容双页模式下跨页索引与单页图片索引分离）。
-  PhotoViewController get photoViewController {
+  /// 获取当前展示页对应的 PhotoViewController（若尚无控制器则返回 null）。
+  PhotoViewController? get maybePhotoViewController {
+    if (photoViewControllers.isEmpty) return null;
     final key = _activePhotoViewKey;
     return photoViewControllers[key] ??
         photoViewControllers[index] ??
@@ -234,7 +342,44 @@ class ComicReadingPageLogic extends StateController {
         photoViewControllers.values.first;
   }
 
+  /// 获取当前展示页对应的 PhotoViewController（兼容双页模式下跨页索引与单页图片索引分离）。
+  PhotoViewController get photoViewController => maybePhotoViewController!;
+
   var photoViewControllers = <int, PhotoViewController>{};
+
+  final _mountedPhotoViewControllers = <PhotoViewController, int>{};
+  final _pendingDisposePhotoViewControllers = <PhotoViewController>{};
+
+  void attachPhotoViewController(PhotoViewController controller) {
+    _mountedPhotoViewControllers[controller] =
+        (_mountedPhotoViewControllers[controller] ?? 0) + 1;
+  }
+
+  void detachPhotoViewController(PhotoViewController controller) {
+    final next = (_mountedPhotoViewControllers[controller] ?? 1) - 1;
+    if (next > 0) {
+      _mountedPhotoViewControllers[controller] = next;
+      return;
+    }
+    _mountedPhotoViewControllers.remove(controller);
+    if (_pendingDisposePhotoViewControllers.remove(controller)) {
+      controller.dispose();
+    }
+  }
+
+  void _evictPhotoViewController(PhotoViewController controller) {
+    if ((_mountedPhotoViewControllers[controller] ?? 0) > 0) {
+      _pendingDisposePhotoViewControllers.add(controller);
+      return;
+    }
+    _pendingDisposePhotoViewControllers.add(controller);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if ((_mountedPhotoViewControllers[controller] ?? 0) == 0 &&
+          _pendingDisposePhotoViewControllers.remove(controller)) {
+        controller.dispose();
+      }
+    });
+  }
 
   final imageStates = <State<ComicImage>>{};
 
@@ -245,8 +390,28 @@ class ComicReadingPageLogic extends StateController {
   String? errorMessage;
 
   void clearPhotoViewControllers() {
-    photoViewControllers.forEach((key, value) => value.dispose());
+    final removed = photoViewControllers.values.toList();
     photoViewControllers.clear();
+    for (final ctrl in removed) {
+      _evictPhotoViewController(ctrl);
+    }
+  }
+
+  void prunePhotoViewControllers(int activeKey, {int radius = 3}) {
+    if (readingMethod == ReadingMethod.topToBottomContinuously) return;
+    final keysToRemove = <int>[];
+    for (final key in photoViewControllers.keys) {
+      if ((key - activeKey).abs() > radius) {
+        keysToRemove.add(key);
+      }
+    }
+    if (keysToRemove.isEmpty) return;
+    for (final key in keysToRemove) {
+      final ctrl = photoViewControllers.remove(key);
+      if (ctrl != null) {
+        _evictPhotoViewController(ctrl);
+      }
+    }
   }
 
   bool noScroll = false;
@@ -542,7 +707,7 @@ class ComicReadingPageLogic extends StateController {
       element(value);
     }
     updateHistory();
-    update(["ToolBar", "PageInfo"]);
+    update(["ToolBar", "PageInfo", if (consoleMenuOpen) "ConsoleReader"]);
   }
 
   final _indexChangeCallbacks = <void Function(int)>[];
@@ -563,6 +728,250 @@ class ComicReadingPageLogic extends StateController {
   ///工具栏是否打开
   bool tools = false;
 
+  /// 手柄阅读器覆盖菜单状态
+  bool consoleMenuOpen = false;
+  int consoleMenuTab = 0;
+  bool consoleCompareOriginal = false;
+  bool _consoleChapterDesc = false;
+  int _consoleChapterGroupIndex = -1;
+  final List<List<double>> _consoleEnhanceHistory = <List<double>>[];
+  final List<List<double>> _consoleEnhanceRedo = <List<double>>[];
+
+  void _safeUpdateSettings() {
+    try {
+      appdata.updateSettings();
+    } catch (e) {
+      if (!e.toString().contains('LateInitializationError')) rethrow;
+    }
+  }
+
+  void _safeWriteData() {
+    try {
+      appdata.writeData();
+    } catch (e) {
+      if (!e.toString().contains('LateInitializationError')) rethrow;
+    }
+  }
+
+  String _safeReaderSetting(int settingIndex, {String fallback = '0'}) {
+    if (appdata.settings.length <= settingIndex) return fallback;
+    final specific =
+        appdata.isComicSpecificSettingsEnabled(data.id, data.sourceKey);
+    return appdata.getReaderSetting(
+      specific ? data.id : null,
+      specific ? data.sourceKey : null,
+      settingIndex,
+    );
+  }
+
+  void _safeSetReaderSetting(int settingIndex, String value) {
+    while (appdata.settings.length <= settingIndex) {
+      appdata.settings.add('0');
+    }
+    final specific =
+        appdata.isComicSpecificSettingsEnabled(data.id, data.sourceKey);
+    appdata.setReaderSetting(
+      specific ? data.id : null,
+      specific ? data.sourceKey : null,
+      settingIndex,
+      value,
+    );
+  }
+
+  void openConsoleMenu({int? tab}) {
+    if (_disposed) return;
+    consoleMenuOpen = true;
+    if (tab != null) consoleMenuTab = tab.clamp(0, 4);
+    XboxGamepadService.instance.readerMenuOpen.value = true;
+    update(["ConsoleReader", "Cursor"]);
+  }
+
+  void closeConsoleMenu() {
+    if (_disposed) return;
+    consoleMenuOpen = false;
+    if (consoleCompareOriginal) {
+      consoleCompareOriginal = false;
+      EnhancedComicImage.bypass.value = false;
+    }
+    XboxGamepadService.instance.readerMenuOpen.value = false;
+    update(["ConsoleReader", "Cursor"]);
+  }
+
+  void toggleConsoleMenu({int? tab}) {
+    if (_disposed) return;
+    if (consoleMenuOpen) {
+      if (tab != null && tab != consoleMenuTab) {
+        consoleMenuTab = tab.clamp(0, 4);
+        update(["ConsoleReader"]);
+      } else {
+        closeConsoleMenu();
+      }
+    } else {
+      openConsoleMenu(tab: tab);
+    }
+  }
+
+  bool stepConsoleMenuTab(int delta) {
+    if (_disposed || !consoleMenuOpen || !_isReaderRouteCurrent()) return false;
+    consoleMenuTab = (consoleMenuTab + delta) % 5;
+    if (consoleMenuTab < 0) consoleMenuTab += 5;
+    update(["ConsoleReader"]);
+    return true;
+  }
+
+  bool handleConsoleBack() {
+    if (!_disposed && consoleMenuOpen && _isReaderRouteCurrent()) {
+      closeConsoleMenu();
+      return true;
+    }
+    return false;
+  }
+
+  void setConsoleCompareOriginal(bool value) {
+    if (_disposed || consoleCompareOriginal == value) return;
+    consoleCompareOriginal = value;
+    EnhancedComicImage.bypass.value = value;
+    update(["ConsoleReader"]);
+  }
+
+  void toggleConsoleChapterSort() {
+    if (_disposed) return;
+    _consoleChapterDesc = !_consoleChapterDesc;
+    update(["ConsoleReader"]);
+  }
+
+  void setConsoleChapterGroup(int groupIndex) {
+    if (_disposed) return;
+    _consoleChapterGroupIndex = groupIndex;
+    update(["ConsoleReader"]);
+  }
+
+  List<double> get consoleEnhanceValues {
+    final s = ImageEnhanceShader.instance;
+    return [s.strength, s.clarity, s.contrast, s.vibrance, s.denoise, s.gamma];
+  }
+
+  void _writeConsoleEnhanceValues(List<double> values) {
+    for (final ctrl in imageEnhanceControlSpecs) {
+      final idx = ctrl.$3;
+      final v = idx < values.length ? values[idx] : ctrl.$7;
+      ImageEnhanceShader.writeSetting(ctrl.$2, v.toStringAsFixed(2));
+    }
+  }
+
+  void setConsoleEnhanceEnabled(bool enabled) {
+    if (_disposed) return;
+    ImageEnhanceShader.writeSetting(
+      ImageEnhanceShader.enabledSettingIndex,
+      enabled ? '1' : '0',
+    );
+    if (!enabled && consoleCompareOriginal) {
+      consoleCompareOriginal = false;
+      EnhancedComicImage.bypass.value = false;
+    }
+    ImageEnhanceShader.instance.revision.value++;
+    _safeUpdateSettings();
+    update(["ConsoleReader"]);
+  }
+
+  void applyConsoleEnhanceValues(
+    List<double> values, {
+    bool undo = false,
+    bool redo = false,
+  }) {
+    if (_disposed) return;
+    final before = consoleEnhanceValues;
+    _writeConsoleEnhanceValues(values);
+    final after = consoleEnhanceValues;
+    if (_doubleListEquals(before, after)) {
+      update(["ConsoleReader"]);
+      return;
+    }
+    if (undo) {
+      if (_consoleEnhanceRedo.length >= 20) _consoleEnhanceRedo.removeAt(0);
+      _consoleEnhanceRedo.add(before);
+    } else if (redo) {
+      if (_consoleEnhanceHistory.length >= 20) {
+        _consoleEnhanceHistory.removeAt(0);
+      }
+      _consoleEnhanceHistory.add(before);
+    } else {
+      if (_consoleEnhanceHistory.length >= 20) {
+        _consoleEnhanceHistory.removeAt(0);
+      }
+      _consoleEnhanceHistory.add(before);
+      _consoleEnhanceRedo.clear();
+    }
+    ImageEnhanceShader.instance.revision.value++;
+    _safeUpdateSettings();
+    update(["ConsoleReader"]);
+  }
+
+  bool _doubleListEquals(List<double> a, List<double> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if ((a[i] - b[i]).abs() > 0.0001) return false;
+    }
+    return true;
+  }
+
+  void undoConsoleEnhance() {
+    if (_consoleEnhanceHistory.isEmpty) return;
+    applyConsoleEnhanceValues(_consoleEnhanceHistory.removeLast(), undo: true);
+  }
+
+  void redoConsoleEnhance() {
+    if (_consoleEnhanceRedo.isEmpty) return;
+    applyConsoleEnhanceValues(_consoleEnhanceRedo.removeLast(), redo: true);
+  }
+
+  void resetConsoleEnhance() {
+    applyConsoleEnhanceValues(imageEnhancePresets['自然']!);
+  }
+
+  void applyReadingMode(int newValue) {
+    if (_disposed) return;
+    final clamped = newValue.clamp(1, ReadingMethod.values.length);
+    _safeSetReaderSetting(9, clamped.toString());
+    _safeUpdateSettings();
+    sessionReadingMethod = null;
+    clearAutoSwitchState();
+    tools = false;
+    showSettings = false;
+    final maxIdx = urls.isEmpty ? 1 : urls.length;
+    final preservedIndex = index.clamp(1, maxIdx);
+    final modeStr = clamped.toString();
+    final newIndex = _getIndex(preservedIndex, modeStr).clamp(1, maxIdx);
+    _index = newIndex;
+    clearPhotoViewControllers();
+    if (clamped == 4) {
+      scrollManager ??= ScrollManager(this);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed && urls.isNotEmpty && itemScrollController.isAttached) {
+          itemScrollController.jumpTo(
+            index: (newIndex - 1).clamp(0, urls.length - 1),
+          );
+        }
+      });
+    } else {
+      final targetPage = _getPage(newIndex, modeStr);
+      replacePageController(targetPage);
+    }
+    update(["ToolBar", "ConsoleReader"]);
+    update();
+  }
+
+  void toggleTools() {
+    if (_disposed) return;
+    if (XboxGamepadService.instance.console.value) {
+      toggleConsoleMenu();
+      return;
+    }
+    tools = !tools;
+    update(["ToolBar", "Cursor"]);
+    _setReaderSystemUi(showBars: tools);
+  }
+
   ///是否显示设置窗口
   bool showSettings = false;
 
@@ -573,19 +982,64 @@ class ComicReadingPageLogic extends StateController {
   bool get showOriginalPages => data.showOriginalPages;
 
   void toggleShowOriginalPages() {
+    if (_disposed) return;
+    if (urls.isNotEmpty) {
+      for (int i = 0; i < urls.length; i++) {
+        PaintingBinding.instance.imageCache.evict(
+          data.createImageProvider(order, i, urls[i]),
+        );
+      }
+    }
     data.showOriginalPages = !data.showOriginalPages;
     stopAggressivePreload();
     _requestedPages.clear();
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    refreshTranslatedImages();
-    update(["ToolBar"]);
+    update(["ToolBar", "TranslationStatus"]);
+    update();
   }
+
+  int _lastTranslationVisualRevision = -1;
 
   void refreshTranslatedImages() {
     if (_disposed || isLoading) return;
-    // Preserve the preload cursor as individual page notifications arrive.
-    update();
+    // Always refresh lightweight status/toolbar widgets; only rebuild the
+    // full reader tree when a translated image or engine state actually changed.
+    update(["ToolBar", "TranslationStatus", if (consoleMenuOpen) "ConsoleReader"]);
+    final rev = ImageTranslationService.instance.visualRevision;
+    if (rev != _lastTranslationVisualRevision) {
+      _lastTranslationVisualRevision = rev;
+      update();
+    }
+  }
+
+  ({int ep, int pageIndex, String cacheKey})? pendingSavePrompt;
+  bool suppressSavePromptForSession = false;
+  String? translationTransientNotice;
+  Timer? _translationNoticeTimer;
+  final Set<String> autoSavedTranslationKeys = <String>{};
+  StreamSubscription<({String cacheKey, InpaintMode mode})>? translationDoneSub;
+  void Function(int)? translationIndexCallback;
+
+  void showTranslationNotice(
+    String message, {
+    Duration duration = const Duration(seconds: 3),
+  }) {
+    if (_disposed) return;
+    translationTransientNotice = message;
+    _translationNoticeTimer?.cancel();
+    _translationNoticeTimer = Timer(duration, () {
+      if (_disposed) return;
+      translationTransientNotice = null;
+      update(["TranslationStatus"]);
+    });
+    update(["TranslationStatus"]);
+  }
+
+  void dismissSavePrompt({bool suppressSession = false}) {
+    pendingSavePrompt = null;
+    if (suppressSession) {
+      suppressSavePromptForSession = true;
+    }
+    update(["TranslationStatus"]);
   }
 
   void reload() {
@@ -620,6 +1074,7 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void jumpToNextPage() {
+    if (_disposed || urls.isEmpty) return;
     scrollController.resetSmoothScroll();
     if (isAtChapterEnd) {
       jumpToNextChapter();
@@ -653,6 +1108,7 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void jumpToLastPage() {
+    if (_disposed || urls.isEmpty) return;
     scrollController.resetSmoothScroll();
     if (isAtChapterStart) {
       jumpToLastChapter(jumpToLast: true);
@@ -747,27 +1203,19 @@ class ComicReadingPageLogic extends StateController {
       }
       return;
     }
-    reportReadingProgress(immediate: false);
-    _invalidatePendingLoad();
-    jumpToLastPageOnChapterLoad = false;
-    stopAggressivePreload();
-    autoWebtoonNotifiedForChapter = false;
-    order = nextOrder;
-    urls = [];
-    isLoading = true;
-    tools = false;
-    _index = 1;
-    isOnChapterCommentsPage = false;
-    replacePageController(1);
-    _requestedPages.clear();
-    clearPhotoViewControllers();
-    update();
+    jumpToChapter(nextOrder);
   }
 
-  void jumpToChapter(int index) {
+  void jumpToChapter(int index, {bool jumpToLast = false}) {
+    if (_disposed) return;
     reportReadingProgress(immediate: false);
     _invalidatePendingLoad();
-    jumpToLastPageOnChapterLoad = false;
+    jumpToLastPageOnChapterLoad = jumpToLast;
+    // An explicit chapter change supersedes the opening page and its timer.
+    haveUsedInitialPage = true;
+    runningAutoPageTurning = false;
+    _autoTurnToken++;
+    if (tools) _setReaderSystemUi(showBars: false);
     scrollController.resetSmoothScroll();
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
@@ -776,6 +1224,7 @@ class ComicReadingPageLogic extends StateController {
     isLoading = true;
     tools = false;
     _index = 1;
+    _consoleChapterGroupIndex = -1;
     isOnChapterCommentsPage = false;
     replacePageController(1);
     _requestedPages.clear();
@@ -802,21 +1251,7 @@ class ComicReadingPageLogic extends StateController {
       return;
     }
 
-    reportReadingProgress(immediate: false);
-    _invalidatePendingLoad();
-    stopAggressivePreload();
-    autoWebtoonNotifiedForChapter = false;
-    order = prevOrder;
-    urls = [];
-    isLoading = true;
-    tools = false;
-    isOnChapterCommentsPage = false;
-    replacePageController(1);
-    _index = 1;
-    _requestedPages.clear();
-    clearPhotoViewControllers();
-    jumpToLastPageOnChapterLoad = jumpToLast;
-    update();
+    jumpToChapter(prevOrder, jumpToLast: jumpToLast);
   }
 
   ///当前章节的长度
@@ -834,7 +1269,7 @@ class ComicReadingPageLogic extends StateController {
       if (!_disposed) update();
       return;
     }
-    final sec = (int.tryParse(appdata.settings[33]) ?? 3).clamp(1, 60);
+    final sec = (int.tryParse(readerSetting(33)) ?? 3).clamp(1, 60);
     for (int i = 0; i < sec * 10; i++) {
       await Future.delayed(const Duration(milliseconds: 100));
       if (_disposed || !runningAutoPageTurning || token != _autoTurnToken) {
@@ -850,29 +1285,217 @@ class ComicReadingPageLogic extends StateController {
 
   static bool isReaderActive = false;
 
-  StreamSubscription<GamepadButton>? _gamepadBtnSub;
+  StreamSubscription<GamepadButtonEvent>? _gamepadBtnSub;
   StreamSubscription<GamepadAnalogEvent>? _gamepadAnalogSub;
+  VoidCallback? _consoleModeListener;
+  VoidCallback? _fullscreenTransitionListener;
   int _lastZoomAnalogMs = 0;
+
+  bool _isReaderRouteCurrent() {
+    final ctx = focusNode.context;
+    if (ctx != null && ctx.mounted) {
+      final route = ModalRoute.of(ctx);
+      if (route != null && !route.isCurrent) {
+        return false;
+      }
+      final scaffold = Scaffold.maybeOf(ctx);
+      if (scaffold != null &&
+          (scaffold.isDrawerOpen || scaffold.isEndDrawerOpen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _readerMenuHandler() {
+    if (_disposed || !_isReaderRouteCurrent()) return false;
+    toggleConsoleMenu();
+    return true;
+  }
 
   void attachInputServices() {
     isReaderActive = true;
-    _gamepadBtnSub ??= XboxGamepadService.instance.onButton.listen((button) {
-      if (_disposed || !isReaderActive || !InputControlConfig.instance.gamepadEnabled) {
+    final pad = XboxGamepadService.instance;
+    pad.enterReader(this);
+    if (!pad.readerMenus.contains(_readerMenuHandler)) {
+      pad.readerMenus.add(_readerMenuHandler);
+    }
+    pad.onReaderBack = handleConsoleBack;
+    pad.onReaderTabStep = stepConsoleMenuTab;
+    if (_consoleModeListener == null) {
+      _consoleModeListener = () {
+        if (_disposed) return;
+        if (!pad.console.value) {
+          closeConsoleMenu();
+        }
+        TapController.reset();
+        if (noScroll) {
+          noScroll = false;
+          update();
+        }
+      };
+      pad.console.addListener(_consoleModeListener!);
+    }
+    if (_fullscreenTransitionListener == null) {
+      _fullscreenTransitionListener = () {
+        if (_disposed) return;
+        TapController.reset();
+        if (noScroll) {
+          noScroll = false;
+          update();
+        }
+      };
+      pad.fullscreenTransitioning.addListener(_fullscreenTransitionListener!);
+    }
+    final shouldErrorFocus = !isLoading && urls.isEmpty && isReaderActive;
+    final showEntryNotice =
+        pad.console.value && !Platform.environment.containsKey('FLUTTER_TEST');
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_disposed || !isReaderActive) return;
+        pad.readerErrorFocus.value = !isLoading && urls.isEmpty && isReaderActive;
+        if (pad.console.value &&
+            !Platform.environment.containsKey('FLUTTER_TEST')) {
+          pad.showNotice(
+            'Xbox 阅读菜单 · LB / RB 翻页 · LT / RT 切话 · RS 缩放 · LS 平移 · X 画质 · B 返回',
+          );
+        }
+      });
+    } else {
+      pad.readerErrorFocus.value = shouldErrorFocus;
+      if (showEntryNotice) {
+        pad.showNotice(
+          'Xbox 阅读菜单 · LB / RB 翻页 · LT / RT 切话 · RS 缩放 · LS 平移 · X 画质 · B 返回',
+        );
+      }
+    }
+    _gamepadBtnSub ??= pad.onButtonEvent.listen((event) {
+      if (_disposed ||
+          !isReaderActive ||
+          !InputControlConfig.instance.gamepadEnabled ||
+          !_isReaderRouteCurrent()) {
+        return;
+      }
+      final isConsole = pad.console.value;
+      if (isConsole && consoleMenuOpen) return;
+      final button = event.button;
+      final activeCtrl = maybePhotoViewController;
+      final initialScale = activeCtrl?.getInitialScale?.call() ?? 1.0;
+      final curScale = activeCtrl?.scale ?? initialScale;
+      final isZoomed = activeCtrl != null && curScale > initialScale * 1.02;
+      if (isZoomed &&
+          (button == GamepadButton.lStickLeft ||
+              button == GamepadButton.lStickRight ||
+              button == GamepadButton.lStickUp ||
+              button == GamepadButton.lStickDown)) {
+        return;
+      }
+      final lStickAnalogActive =
+          readingMethod == ReadingMethod.topToBottomContinuously &&
+              scrollController.hasClients;
+      final rStickAnalogActive =
+          appdata.appSettings.readerPinchZoom &&
+              photoViewControllers.isNotEmpty;
+      if (lStickAnalogActive &&
+          (button == GamepadButton.lStickUp ||
+              button == GamepadButton.lStickDown)) {
+        return;
+      }
+      if (rStickAnalogActive &&
+          (button == GamepadButton.rStickUp ||
+              button == GamepadButton.rStickDown)) {
         return;
       }
       final action = InputControlConfig.instance.matchGamepadButton(
         button,
         inReader: true,
       );
+      if (isConsole) {
+        if (action != null) {
+          if (event.isRepeat && !action.supportsRepeat) {
+            return;
+          }
+          switch (action) {
+            case InputAction.toggleToolbar:
+              toggleConsoleMenu(tab: 0);
+            case InputAction.openChapters:
+              if (data.hasEp) openConsoleMenu(tab: 2);
+            case InputAction.exitReader:
+              if (consoleMenuOpen) {
+                closeConsoleMenu();
+              } else {
+                App.globalBack();
+              }
+            default:
+              _executeInputAction(action, isShift: false);
+          }
+          return;
+        }
+        switch (button) {
+          case GamepadButton.rb:
+            _executeInputAction(InputAction.nextPage, isShift: false);
+          case GamepadButton.lb:
+            _executeInputAction(InputAction.prevPage, isShift: false);
+          case GamepadButton.a:
+            if (isContinuousMode && scrollController.hasClients) {
+              scrollController.smoothTo(480);
+            } else {
+              _executeInputAction(InputAction.nextPage, isShift: false);
+            }
+          case GamepadButton.lStickRight:
+            _executeInputAction(InputAction.nextPage, isShift: false);
+          case GamepadButton.lStickLeft:
+            _executeInputAction(InputAction.prevPage, isShift: false);
+          case GamepadButton.x:
+            if (!event.isRepeat) openConsoleMenu(tab: 1);
+          default:
+            break;
+        }
+        return;
+      }
       if (action != null) {
+        if (event.isRepeat && !action.supportsRepeat) {
+          return;
+        }
         _executeInputAction(action, isShift: false);
       }
     });
-    _gamepadAnalogSub ??= XboxGamepadService.instance.onAnalog.listen((event) {
-      if (_disposed || !isReaderActive || !InputControlConfig.instance.gamepadEnabled) {
+    _gamepadAnalogSub ??= pad.onAnalog.listen((event) {
+      if (_disposed ||
+          !isReaderActive ||
+          !InputControlConfig.instance.gamepadEnabled ||
+          !_isReaderRouteCurrent()) {
         return;
       }
-      if (event.leftY.abs() > 0.01 &&
+      if (pad.console.value && consoleMenuOpen) return;
+      final controller = maybePhotoViewController;
+      final initial = controller?.getInitialScale?.call() ?? 1.0;
+      final curScale = controller?.scale ?? initial;
+      final isZoomed = controller != null && curScale > initial * 1.02;
+      if (isZoomed && (event.leftX.abs() > 0.05 || event.leftY.abs() > 0.05)) {
+        final speed = 18.0 * InputControlConfig.instance.stickScrollSpeed;
+        final dx = -event.leftX * speed;
+        final dy = event.leftY * speed;
+        final ctx = App.globalContext;
+        final focusCtx = focusNode.context;
+        final viewport = (ctx != null && ctx.mounted)
+            ? MediaQuery.sizeOf(ctx)
+            : (focusCtx != null && focusCtx.mounted
+                ? MediaQuery.sizeOf(focusCtx)
+                : const Size(1280, 720));
+        final ratio = initial > 0 ? curScale / initial : curScale;
+        final maxDx = ((viewport.width * (ratio - 1.0)) / 2)
+            .clamp(0.0, double.infinity);
+        final maxDy = ((viewport.height * (ratio - 1.0)) / 2)
+            .clamp(0.0, double.infinity);
+        final pos = controller.position;
+        final nextPos = Offset(
+          (pos.dx + dx).clamp(-maxDx, maxDx),
+          (pos.dy + dy).clamp(-maxDy, maxDy),
+        );
+        controller.updateMultiple(position: nextPos);
+      } else if (event.leftY.abs() > 0.01 &&
           readingMethod == ReadingMethod.topToBottomContinuously &&
           scrollController.hasClients) {
         final speed = InputControlConfig.instance.stickScrollSpeed;
@@ -889,24 +1512,36 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void _zoomReaderBy(double factor) {
-    if (photoViewControllers.isEmpty || !appdata.appSettings.readerPinchZoom) {
+    final controller = maybePhotoViewController;
+    if (controller == null || !appdata.appSettings.readerPinchZoom) {
       return;
     }
-    final controller = photoViewController;
     final initial = controller.getInitialScale?.call() ?? 1.0;
     final current = controller.scale ?? initial;
     final minScale = appdata.appSettings.readerDisableZoomOut
         ? initial
         : initial * 0.5;
-    final maxScale = initial * 4.0;
+    final isContinuous =
+        readingMethod == ReadingMethod.topToBottomContinuously;
+    final maxScale = isContinuous ? 2.5 : initial * 4.0;
+    final prevScale = currentScale;
     final next = (current * factor).clamp(minScale, maxScale);
-    controller.updateMultiple(scale: next);
+    if (next <= initial * 1.02) {
+      controller.updateMultiple(scale: next, position: Offset.zero);
+    } else {
+      controller.updateMultiple(scale: next);
+    }
     currentScale = next;
+    if (isContinuous &&
+        ((prevScale <= 1.05 && next > 1.05) ||
+            (prevScale > 1.05 && next <= 1.05))) {
+      update();
+    }
   }
 
   void _resetReaderZoom() {
-    if (photoViewControllers.isEmpty) return;
-    final controller = photoViewController;
+    final controller = maybePhotoViewController;
+    if (controller == null) return;
     controller.reset();
     currentScale = controller.getInitialScale?.call() ?? 1.0;
   }
@@ -917,17 +1552,13 @@ class ComicReadingPageLogic extends StateController {
     switch (action) {
       case InputAction.nextPage:
         if (isShift) {
-          jumpToLastPage();
+          reverse ? jumpToNextPage() : jumpToLastPage();
         } else {
           reverse ? jumpToLastPage() : jumpToNextPage();
         }
         return true;
       case InputAction.prevPage:
-        if (isShift) {
-          jumpToNextPage();
-        } else {
-          reverse ? jumpToNextPage() : jumpToLastPage();
-        }
+        reverse ? jumpToNextPage() : jumpToLastPage();
         return true;
       case InputAction.scrollDown:
         if (readingMethod == ReadingMethod.topToBottomContinuously) {
@@ -954,8 +1585,7 @@ class ComicReadingPageLogic extends StateController {
         jumpToLastChapter();
         return true;
       case InputAction.toggleToolbar:
-        tools = !tools;
-        update(["ToolBar", "Cursor"]);
+        toggleTools();
         return true;
       case InputAction.toggleFullscreen:
         fullscreen();
@@ -975,6 +1605,10 @@ class ComicReadingPageLogic extends StateController {
         }
         return true;
       case InputAction.exitReader:
+        if (consoleMenuOpen) {
+          closeConsoleMenu();
+          return true;
+        }
         if (showSettings) {
           showSettings = false;
           update();
@@ -997,13 +1631,64 @@ class ComicReadingPageLogic extends StateController {
     if (_disposed) return;
     _disposed = true;
     _invalidatePendingLoad();
+    if (_autoSwitchReturnMethod != null) {
+      final restored = _autoSwitchReturnMethod!;
+      _autoSwitchReturnMethod = null;
+      final specific = appdata.isComicSpecificSettingsEnabled(
+        data.id,
+        data.sourceKey,
+      );
+      appdata.setReaderSetting(
+        specific ? data.id : null,
+        specific ? data.sourceKey : null,
+        9,
+        (restored.index + 1).toString(),
+      );
+      try {
+        appdata.updateSettings();
+      } catch (e) {
+        if (!e.toString().contains('LateInitializationError')) rethrow;
+      }
+    }
     data.dispose();
     jumpToLastPageOnChapterLoad = false;
     isReaderActive = false;
+    final pad = XboxGamepadService.instance;
+    pad.readerMenus.remove(_readerMenuHandler);
+    if (_consoleModeListener != null) {
+      pad.console.removeListener(_consoleModeListener!);
+      _consoleModeListener = null;
+    }
+    if (_fullscreenTransitionListener != null) {
+      pad.fullscreenTransitioning.removeListener(_fullscreenTransitionListener!);
+      _fullscreenTransitionListener = null;
+    }
+    if (pad.onReaderBack == handleConsoleBack) pad.onReaderBack = null;
+    if (pad.onReaderTabStep == stepConsoleMenuTab) pad.onReaderTabStep = null;
+    final resetBypass = consoleCompareOriginal;
+    if (consoleCompareOriginal) {
+      consoleCompareOriginal = false;
+    }
+    if (SchedulerBinding.instance.schedulerPhase != SchedulerPhase.idle) {
+      scheduleMicrotask(() {
+        pad.readerMenuOpen.value = false;
+        pad.readerErrorFocus.value = false;
+        if (resetBypass) EnhancedComicImage.bypass.value = false;
+      });
+    } else {
+      pad.readerMenuOpen.value = false;
+      pad.readerErrorFocus.value = false;
+      if (resetBypass) EnhancedComicImage.bypass.value = false;
+    }
+    pad.leaveReader(this);
     _gamepadBtnSub?.cancel();
     _gamepadBtnSub = null;
     _gamepadAnalogSub?.cancel();
     _gamepadAnalogSub = null;
+    _translationNoticeTimer?.cancel();
+    _translationNoticeTimer = null;
+    translationDoneSub?.cancel();
+    translationDoneSub = null;
     runningAutoPageTurning = false;
     _autoTurnToken++;
     cancelCursorTimer();
@@ -1034,7 +1719,13 @@ class ComicReadingPageLogic extends StateController {
     noScroll = false;
     currentScale = 1.0;
     _index = 1;
-    urls.clear();
+    _consoleChapterGroupIndex = -1;
+    isOnChapterCommentsPage = false;
+    _resumeAnchor = null;
+    pendingSavePrompt = null;
+    suppressSavePromptForSession = false;
+    // Sources may return immutable or shared lists.
+    urls = [];
     isLoading = true;
     tools = false;
     showSettings = false;
@@ -1049,6 +1740,7 @@ class ComicReadingPageLogic extends StateController {
   bool _wasMaximized = false;
 
   void fullscreen() async {
+    if (App.isWindows && XboxGamepadService.instance.console.value) return;
     if (_togglingFullscreen) {
       if (!isFullScreen) return;
       _pendingExitFullscreen = true;
@@ -1058,25 +1750,29 @@ class ComicReadingPageLogic extends StateController {
     try {
       if (App.isDesktop) {
         if (isFullScreen) {
-          isFullScreen = false;
           await windowManager.setFullScreen(false);
+          isFullScreen = false;
           if (_wasMaximized) {
             await windowManager.maximize();
           } else if (_preFullscreenRect != null) {
             await windowManager.setBounds(_preFullscreenRect!);
           }
         } else {
-          isFullScreen = true;
-          _wasMaximized = await windowManager.isMaximized();
-          if (!_wasMaximized) {
-            _preFullscreenRect = await windowManager.getBounds();
+          final wasMaximized = await windowManager.isMaximized();
+          Rect? preRect;
+          if (!wasMaximized) {
+            preRect = await windowManager.getBounds();
           }
           await windowManager.setFullScreen(true);
+          _wasMaximized = wasMaximized;
+          _preFullscreenRect = preRect;
+          isFullScreen = true;
         }
       } else {
         const channel = MethodChannel("pica_comic/full_screen");
-        channel.invokeMethod("set", !isFullScreen);
-        isFullScreen = !isFullScreen;
+        final target = !isFullScreen;
+        await channel.invokeMethod("set", target);
+        isFullScreen = target;
       }
       try {
         final ctx = App.globalContext;
@@ -1087,6 +1783,8 @@ class ComicReadingPageLogic extends StateController {
       if (!_disposed) {
         focusNode.requestFocus();
       }
+    } catch (e, s) {
+      LogManager.addLog(LogLevel.error, "Fullscreen", "$e\n$s");
     } finally {
       _togglingFullscreen = false;
       if (_pendingExitFullscreen && isFullScreen) {
@@ -1099,7 +1797,21 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void handleKeyboard(KeyEvent event) {
+    if (_disposed || !_isReaderRouteCurrent()) return;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return;
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    final focusCtx = primaryFocus?.context;
+    final isEditableFocused = focusCtx != null &&
+        (focusCtx.widget is EditableText ||
+            focusCtx.findAncestorStateOfType<EditableTextState>() != null);
+    if (isEditableFocused) {
+      if (event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        primaryFocus?.unfocus();
+      }
+      return;
+    }
+    if (isOnChapterCommentsPage) return;
     final config = InputControlConfig.instance;
     if (!config.keyboardEnabled) return;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
@@ -1121,12 +1833,15 @@ class ComicReadingPageLogic extends StateController {
     }
     final action = config.matchKeyEvent(event, inReader: true);
     if (action != null) {
+      if (event is KeyRepeatEvent && !action.supportsRepeat) return;
       _executeInputAction(action, isShift: isShift);
     }
   }
 
   late final void Function() openEpsView;
 
+  int? lastSecondaryTapPageIndex;
+  Future<void> Function(int pageIndex)? translatePageCallback;
   void Function()? saveCurrentImageCallback;
   void Function()? saveTranslatedCallback;
   void Function()? exportTranslatedCallback;

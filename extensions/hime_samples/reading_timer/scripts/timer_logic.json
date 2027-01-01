@@ -32,7 +32,12 @@
             "value": "{{sessionLabel}}"
           },
           {
-            "type": "storage.save"
+            "type": "storage.save",
+            "keys": [
+              "elapsedSeconds",
+              "goalMinutes",
+              "sessions"
+            ]
           },
           {
             "type": "log",

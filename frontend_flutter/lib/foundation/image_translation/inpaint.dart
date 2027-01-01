@@ -35,8 +35,87 @@ abstract final class TextInpainter {
   /// Erases a single already-computed mask. Used by the AI path as a fallback
   /// when the model rejects a tile, so both paths share the fill.
   static void eraseWithMask(RgbaImage image, TextMask m) {
+    final uniform = _ringUniformColor(
+      image.pixels,
+      image.width,
+      m.left,
+      m.top,
+      m.rw,
+      m.rh,
+    );
+    if (uniform != null) {
+      final (r, g, b) = uniform;
+      final pixels = image.pixels;
+      final imgW = image.width;
+      final mask = m.mask;
+      for (var y = 0; y < m.rh; y++) {
+        final rowOffset = (m.top + y) * imgW + m.left;
+        final mRow = y * m.rw;
+        for (var x = 0; x < m.rw; x++) {
+          if (mask[mRow + x] == 0) continue;
+          final di = (rowOffset + x) * 4;
+          pixels[di] = r;
+          pixels[di + 1] = g;
+          pixels[di + 2] = b;
+          pixels[di + 3] = 255;
+        }
+      }
+      _relax(image.pixels, image.width, m.left, m.top, m.rw, m.rh, m.mask, 1);
+      return;
+    }
     _fillNearest(image.pixels, image.width, m.left, m.top, m.rw, m.rh, m.mask);
-    _relax(image.pixels, image.width, m.left, m.top, m.rw, m.rh, m.mask, 2);
+    _relax(image.pixels, image.width, m.left, m.top, m.rw, m.rh, m.mask, 5);
+  }
+
+  /// Returns mean `(r, g, b)` if the outer border ring of the crop is uniform
+  /// (typical solid-color manga speech bubble), or null for textured backgrounds.
+  static (int, int, int)? _ringUniformColor(
+    Uint8List pixels,
+    int imgW,
+    int left,
+    int top,
+    int rw,
+    int rh,
+  ) {
+    var sumR = 0.0, sumG = 0.0, sumB = 0.0;
+    var sumR2 = 0.0, sumG2 = 0.0, sumB2 = 0.0;
+    var count = 0;
+    void sample(int x, int y) {
+      final i = ((top + y) * imgW + (left + x)) * 4;
+      final r = pixels[i].toDouble();
+      final g = pixels[i + 1].toDouble();
+      final b = pixels[i + 2].toDouble();
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      sumR2 += r * r;
+      sumG2 += g * g;
+      sumB2 += b * b;
+      count++;
+    }
+
+    for (var x = 0; x < rw; x++) {
+      sample(x, 0);
+      sample(x, rh - 1);
+    }
+    for (var y = 1; y < rh - 1; y++) {
+      sample(0, y);
+      sample(rw - 1, y);
+    }
+    if (count < 8) return null;
+    final meanR = sumR / count;
+    final meanG = sumG / count;
+    final meanB = sumB / count;
+    final varR = math.max(0.0, sumR2 / count - meanR * meanR);
+    final varG = math.max(0.0, sumG2 / count - meanG * meanG);
+    final varB = math.max(0.0, sumB2 / count - meanB * meanB);
+    final maxStd = math.sqrt(math.max(varR, math.max(varG, varB)));
+    if (maxStd >= 10.0) return null;
+    return (
+      meanR.round().clamp(0, 255),
+      meanG.round().clamp(0, 255),
+      meanB.round().clamp(0, 255),
+    );
   }
 
   /// Splits the region's luminance (Otsu) into background and text strokes,
@@ -47,12 +126,14 @@ abstract final class TextInpainter {
   static TextMask? computeMask(RgbaImage image, IntRect region) {
     var w = image.width;
     var h = image.height;
+    if (w < 6 || h < 6) return null;
     // Region plus a border: the fill needs known pixels to borrow, and the ring
     // sampling needs to see the true background.
-    var pad = math.max(
-      4,
-      (math.min(region.width, region.height) * 0.25).round(),
-    );
+    // Tight border context avoids sampling dark hair/borders outside small
+    // translucent oval bubbles while keeping known pixels for interpolation.
+    var pad = math
+        .max(3, (math.min(region.width, region.height) * 0.12).round())
+        .clamp(3, 10);
     var left = (region.left - pad).clamp(0, w - 1);
     var top = (region.top - pad).clamp(0, h - 1);
     var right = (region.right + pad).clamp(1, w);
@@ -77,7 +158,7 @@ abstract final class TextInpainter {
       }
     }
 
-    var bgLum = _ringMeanLuminance(lum, rw, rh);
+    var bgLum = _ringMedianLuminance(lum, rw, rh);
     var threshold = _otsu(lum);
 
     // Class means around the split, so the text class is chosen by which mean
@@ -156,19 +237,19 @@ abstract final class TextInpainter {
     return TextMask(left, top, rw, rh, mask);
   }
 
-  static int _ringMeanLuminance(Uint8List lum, int rw, int rh) {
-    var sum = 0, count = 0;
+  static int _ringMedianLuminance(Uint8List lum, int rw, int rh) {
+    final samples = <int>[];
     for (var x = 0; x < rw; x++) {
-      sum += lum[x];
-      sum += lum[(rh - 1) * rw + x];
-      count += 2;
+      samples.add(lum[x]);
+      samples.add(lum[(rh - 1) * rw + x]);
     }
     for (var y = 1; y < rh - 1; y++) {
-      sum += lum[y * rw];
-      sum += lum[y * rw + rw - 1];
-      count += 2;
+      samples.add(lum[y * rw]);
+      samples.add(lum[y * rw + rw - 1]);
     }
-    return count == 0 ? 255 : (sum / count).round();
+    if (samples.isEmpty) return 255;
+    samples.sort();
+    return samples[samples.length ~/ 2];
   }
 
   /// Otsu's method: luminance threshold maximising between-class variance.
@@ -279,29 +360,37 @@ abstract final class TextInpainter {
     return kept;
   }
 
-  /// Separable box dilation (two 1-D passes).
+  /// O(N) separable sliding-window box dilation (two 1-D passes).
   static Uint8List _dilate(Uint8List mask, int rw, int rh, int radius) {
     var tmp = Uint8List(mask.length);
     for (var y = 0; y < rh; y++) {
       var row = y * rw;
+      var count = 0;
+      final initEnd = math.min(rw - 1, radius);
+      for (var x = 0; x <= initEnd; x++) {
+        count += mask[row + x];
+      }
       for (var x = 0; x < rw; x++) {
-        var on = false;
-        for (var dx = -radius; dx <= radius && !on; dx++) {
-          var nx = x + dx;
-          if (nx >= 0 && nx < rw && mask[row + nx] == 1) on = true;
-        }
-        tmp[row + x] = on ? 1 : 0;
+        tmp[row + x] = count > 0 ? 1 : 0;
+        final dropX = x - radius;
+        if (dropX >= 0) count -= mask[row + dropX];
+        final addX = x + radius + 1;
+        if (addX < rw) count += mask[row + addX];
       }
     }
     var out = Uint8List(mask.length);
     for (var x = 0; x < rw; x++) {
+      var count = 0;
+      final initEnd = math.min(rh - 1, radius);
+      for (var y = 0; y <= initEnd; y++) {
+        count += tmp[y * rw + x];
+      }
       for (var y = 0; y < rh; y++) {
-        var on = false;
-        for (var dy = -radius; dy <= radius && !on; dy++) {
-          var ny = y + dy;
-          if (ny >= 0 && ny < rh && tmp[ny * rw + x] == 1) on = true;
-        }
-        out[y * rw + x] = on ? 1 : 0;
+        out[y * rw + x] = count > 0 ? 1 : 0;
+        final dropY = y - radius;
+        if (dropY >= 0) count -= tmp[dropY * rw + x];
+        final addY = y + radius + 1;
+        if (addY < rh) count += tmp[addY * rw + x];
       }
     }
     return out;
@@ -391,8 +480,8 @@ abstract final class TextInpainter {
     Uint8List mask,
     int passes,
   ) {
+    var snap = Uint8List(rw * rh * 4);
     for (var p = 0; p < passes; p++) {
-      var snap = Uint8List(rw * rh * 4);
       for (var y = 0; y < rh; y++) {
         for (var x = 0; x < rw; x++) {
           var di = ((top + y) * imgW + (left + x)) * 4;

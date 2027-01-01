@@ -6,18 +6,21 @@ import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import okhttp3.Cache
 import okhttp3.CompressionInterceptor
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.Gzip
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.brotli.Brotli
 import okhttp3.zstd.Zstd
+import xyz.nulldev.androidcompat.webkit.CookieManagerImpl
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.CookieHandler
-import java.net.CookieManager
+import java.net.HttpCookie
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.nio.file.Files
@@ -33,29 +36,45 @@ private val proxyHostRegex =
     Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\\.?$")
 private val proxyIpv6Regex = Regex("^[0-9a-fA-F:.]+$")
 
-private fun parseProxy(raw: String?): Proxy? {
-    val value = raw?.trim() ?: return null
-    if (value.isEmpty()) return null
+internal fun parseProxy(raw: String?): Proxy? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    val schemeSep = trimmed.indexOf("://")
+    val proxyType: Proxy.Type
+    val authority: String
+    if (schemeSep >= 0) {
+        val scheme = trimmed.substring(0, schemeSep).lowercase()
+        proxyType = when (scheme) {
+            "http" -> Proxy.Type.HTTP
+            "socks", "socks5" -> Proxy.Type.SOCKS
+            else -> return null
+        }
+        authority = trimmed.substring(schemeSep + 3).removeSuffix("/")
+    } else {
+        proxyType = Proxy.Type.HTTP
+        authority = trimmed.removeSuffix("/")
+    }
+    if (authority.isEmpty() || '/' in authority || '@' in authority) return null
     val host: String
     val portText: String
-    if (value.startsWith("[")) {
-        val close = value.indexOf("]:")
+    if (authority.startsWith("[")) {
+        val close = authority.indexOf("]:")
         if (close <= 1) return null
-        host = value.substring(1, close)
+        host = authority.substring(1, close)
         if (!host.contains(':') || !proxyIpv6Regex.matches(host)) return null
-        portText = value.substring(close + 2)
+        portText = authority.substring(close + 2)
     } else {
-        val colon = value.indexOf(':')
-        if (colon <= 0 || colon != value.lastIndexOf(':')) return null
-        host = value.substring(0, colon)
+        val colon = authority.indexOf(':')
+        if (colon <= 0 || colon != authority.lastIndexOf(':')) return null
+        host = authority.substring(0, colon)
         if (!proxyHostRegex.matches(host)) return null
-        portText = value.substring(colon + 1)
+        portText = authority.substring(colon + 1)
     }
     if (portText.isEmpty() || !portText.all { it in '0'..'9' }) return null
     val port = portText.toIntOrNull() ?: return null
     if (port !in 1..65535) return null
     return runCatching {
-        Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port))
+        Proxy(proxyType, InetSocketAddress.createUnresolved(host, port))
     }.getOrNull()
 }
 
@@ -132,13 +151,35 @@ internal fun shouldThrottleRequest(
     return true
 }
 
+private val staleWorkerCachePruned = java.util.concurrent.atomic.AtomicBoolean(false)
+private val workerCacheDirRegex = Regex("^worker-(\\d+)-.+$")
+
+internal fun pruneStaleWorkerCacheDirs(httpCacheRoot: File) {
+    val currentPid = ProcessHandle.current().pid()
+    val children = httpCacheRoot.listFiles() ?: return
+    for (dir in children) {
+        if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) continue
+        val match = workerCacheDirRegex.matchEntire(dir.name) ?: continue
+        val pid = match.groupValues[1].toLongOrNull() ?: continue
+        if (pid == currentPid) continue
+        val alive = runCatching { ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }.getOrDefault(false)
+        if (!alive) {
+            runCatching { dir.deleteRecursively() }
+        }
+    }
+}
+
 private fun resolveHttpCacheDir(): File {
     val rootDir = System.getProperty("suwayomi.tachidesk.config.server.rootDir")
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
     val suffix = "${ProcessHandle.current().pid()}-${UUID.randomUUID().toString().take(8)}"
     if (rootDir != null) {
-        val dir = File(File(rootDir, "http-cache"), "worker-$suffix")
+        val httpCacheRoot = File(rootDir, "http-cache")
+        if (staleWorkerCachePruned.compareAndSet(false, true)) {
+            runCatching { pruneStaleWorkerCacheDirs(httpCacheRoot) }
+        }
+        val dir = File(httpCacheRoot, "worker-$suffix")
         runCatching { dir.mkdirs() }
         return dir
     }
@@ -152,11 +193,89 @@ private fun resolveHttpCacheDir(): File {
  * ([client] / [cloudflareClient]). Requests routed outside these client instances are not
  * paced by [awaitHostSlotForRequest].
  */
+class SharedCookieJar : CookieJar {
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookies.isEmpty()) return
+        val uri = url.toUri()
+        val nowMs = System.currentTimeMillis()
+        val topPrivate = url.topPrivateDomain()?.lowercase()
+        val requestHost = url.host.lowercase()
+        synchronized(CookieManagerImpl.storeLock) {
+            val store = CookieManagerImpl.sharedCookieManager().cookieStore
+            for (cookie in cookies) {
+                val cleanDomain = cookie.domain.removePrefix(".").lowercase()
+                if (!cookie.hostOnly) {
+                    val hostMatches = requestHost == cleanDomain || requestHost.endsWith(".$cleanDomain")
+                    val pslAllowed = if (topPrivate != null) {
+                        cleanDomain == topPrivate || cleanDomain.endsWith(".$topPrivate")
+                    } else {
+                        cleanDomain == requestHost
+                    }
+                    if (!hostMatches || !pslAllowed) continue
+                }
+                val httpCookie = HttpCookie(cookie.name, cookie.value).apply {
+                    domain = if (cookie.hostOnly) url.host else ".$cleanDomain"
+                    path = cookie.path
+                    secure = cookie.secure
+                    isHttpOnly = cookie.httpOnly
+                    version = 0
+                }
+                if (cookie.persistent && cookie.expiresAt <= nowMs) {
+                    httpCookie.maxAge = 0L
+                    store.remove(uri, httpCookie)
+                    store.remove(null, httpCookie)
+                } else {
+                    httpCookie.maxAge = if (!cookie.persistent) {
+                        -1L
+                    } else {
+                        ((cookie.expiresAt - nowMs) / 1000L).coerceAtLeast(1L)
+                    }
+                    store.add(uri, httpCookie)
+                }
+            }
+        }
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val uri = url.toUri()
+        val nowMs = System.currentTimeMillis()
+        return synchronized(CookieManagerImpl.storeLock) {
+            val store = CookieManagerImpl.sharedCookieManager().cookieStore
+            store.get(uri).mapNotNull { hc ->
+                if (hc.hasExpired()) return@mapNotNull null
+                val rawDomain = hc.domain?.trim()?.takeIf { it.isNotEmpty() }
+                val isSubdomain = rawDomain != null && rawDomain.startsWith(".")
+                val cleanDomain = rawDomain?.removePrefix(".")?.lowercase() ?: url.host
+                val path = hc.path?.takeIf { it.startsWith("/") } ?: "/"
+                val builder = Cookie.Builder()
+                    .name(hc.name)
+                    .value(hc.value.orEmpty())
+                    .path(path)
+                if (isSubdomain) {
+                    runCatching { builder.domain(cleanDomain) }.onFailure { builder.hostOnlyDomain(url.host) }
+                } else {
+                    runCatching { builder.hostOnlyDomain(cleanDomain) }.onFailure { builder.hostOnlyDomain(url.host) }
+                }
+                if (hc.secure) builder.secure()
+                if (hc.isHttpOnly) builder.httpOnly()
+                if (hc.maxAge >= 0L) {
+                    builder.expiresAt(nowMs + hc.maxAge * 1000L)
+                }
+                runCatching { builder.build() }.getOrNull()?.takeIf { it.matches(url) }
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(CookieManagerImpl.storeLock) {
+            CookieManagerImpl.sharedCookieManager().cookieStore.removeAll()
+        }
+    }
+}
+
 class NetworkHelper(app: Application) {
     init {
-        if (CookieHandler.getDefault() !is CookieManager) {
-            CookieHandler.setDefault(CookieManager())
-        }
+        CookieManagerImpl.sharedCookieManager()
         registerInstance(this)
     }
 
@@ -216,7 +335,7 @@ class NetworkHelper(app: Application) {
     }
 
     fun defaultUserAgentProvider() = customUa.ifEmpty { DEFAULT_USER_AGENT }
-    val cookieJar = MemoryCookieJar()
+    val cookieJar = SharedCookieJar()
     val client = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -231,7 +350,15 @@ class NetworkHelper(app: Application) {
                 httpCache = it
                 cache(it)
             }
-            parseProxy(System.getProperty("yomihime.proxy"))?.let { proxy(it) }
+            val rawProxy = System.getProperty("yomihime.proxy")?.trim()
+            if (!rawProxy.isNullOrEmpty()) {
+                val parsed = parseProxy(rawProxy)
+                if (parsed == null) {
+                    System.err.println("Invalid yomihime.proxy configuration: '$rawProxy'")
+                    throw IllegalArgumentException("Invalid yomihime.proxy configuration: '$rawProxy'")
+                }
+                proxy(parsed)
+            }
         }
         // Extensions inspect these class names and may reorder them on newBuilder().
         .addInterceptor(UncaughtExceptionInterceptor())
@@ -311,11 +438,15 @@ class NetworkHelper(app: Application) {
 
     fun clearCookies() {
         cookieJar.clear()
-        runCatching { (CookieHandler.getDefault() as? CookieManager)?.cookieStore?.removeAll() }
         runCatching { client.cache?.evictAll() }
     }
 
     fun closeCache() {
+        runCatching { downloadDispatcher.cancelAll() }
+        runCatching { downloadExecutor.shutdownNow() }
+        runCatching { client.dispatcher.cancelAll() }
+        runCatching { client.dispatcher.executorService.shutdownNow() }
+        runCatching { client.connectionPool.evictAll() }
         runCatching { httpCache?.close() }
         httpCache = null
         cacheDir?.let { dir ->

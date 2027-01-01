@@ -26,7 +26,11 @@ class _PicacgSettingsState extends State<PicacgSettings> {
           leading: const Icon(Icons.dns),
           title: Text("设置分流".tl),
           trailing: components.Select(
-            initialValue: int.parse(picacg.data['appChannel']) - 1,
+            initialValue:
+                ((int.tryParse(picacg.data['appChannel']?.toString() ?? '') ??
+                            1) -
+                        1)
+                    .clamp(0, 2),
             values: ["分流1".tl, "分流2".tl, "分流3".tl],
             onChange: (i) {
               picacg.data['appChannel'] = (i + 1).toString();
@@ -38,8 +42,11 @@ class _PicacgSettingsState extends State<PicacgSettings> {
           leading: const Icon(Icons.image),
           title: Text("设置图片质量".tl),
           trailing: components.Select(
-            initialValue:
-                _imageQualityValues.indexOf(picacg.data['imageQuality']),
+            initialValue: (() {
+              final idx =
+                  _imageQualityValues.indexOf(picacg.data['imageQuality']);
+              return idx >= 0 ? idx : 3;
+            })(),
             width: App.locale.languageCode == "en" ? 140 : 120,
             values: ["低".tl, "中".tl, "高".tl, "原图".tl],
             onChange: (i) {
@@ -62,7 +69,7 @@ class _PicacgSettingsState extends State<PicacgSettings> {
         ListTile(
           leading: const Icon(Icons.collections_bookmark_outlined),
           trailing: components.Select(
-            initialValue: int.parse(appdata.settings[30]),
+            initialValue: (int.tryParse(appdata.settings[30]) ?? 0).clamp(0, 1),
             values: ["旧到新".tl, "新到旧".tl],
             onChange: (i) {
               appdata.settings[30] = i.toString();

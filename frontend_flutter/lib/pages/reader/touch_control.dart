@@ -1,6 +1,28 @@
 part of 'comic_reading_page.dart';
 
-const _kMaxTapOffset = 4.0;
+const _kMaxTapOffset = 100.0;
+
+/// Returns the 0-based `(leftPageIndex, rightPageIndex)` displayed in a
+/// double-page spread matching `buildType56()` in `image_view.dart`.
+(int?, int?) resolveDoublePageSpread({
+  required int currentIndex,
+  required int totalPages,
+  required bool singlePageForFirstScreen,
+  required bool reversed,
+}) {
+  if (totalPages <= 0) return (null, null);
+  final pageIdx = (currentIndex - 1).clamp(0, totalPages - 1);
+  final int firstImage;
+  if (singlePageForFirstScreen) {
+    firstImage = pageIdx == 0 ? -1 : (pageIdx.isOdd ? pageIdx : pageIdx - 1);
+  } else {
+    firstImage = pageIdx.isEven ? pageIdx : pageIdx - 1;
+  }
+  int? inBounds(int i) => (i >= 0 && i < totalPages) ? i : null;
+  final rawLeft = reversed ? firstImage + 1 : firstImage;
+  final rawRight = reversed ? firstImage : firstImage + 1;
+  return (inBounds(rawLeft), inBounds(rawRight));
+}
 
 /// Control scroll when readingMethod is [ReadingMethod.topToBottomContinuously]
 /// and the image has been enlarge
@@ -44,9 +66,9 @@ class ScrollManager {
             .clamp(1, 1000000)
             .toDouble();
         final offset = moveOffset! / dt * 100;
-        logic.photoViewController.animatePosition?.call(
-            logic.photoViewController.position,
-            logic.photoViewController.position + offset);
+        final controller = logic.maybePhotoViewController;
+        controller?.animatePosition?.call(
+            controller.position, controller.position + offset);
       }
     }
     moveOffset = null;
@@ -55,26 +77,43 @@ class ScrollManager {
 
   /// handle pointer move event
   void addOffset(Offset value) {
-    if (((logic.photoViewController.scale ?? 1.0) - 1.0).abs() <= 0.02) {
-      // 未放大时列表自身负责滚动, 到达章节边界后继续拖动则直接切章。
-      if (value.dy < 0 && logic.isAtChapterEnd) {
-        logic.jumpToNextChapter();
-      } else if (value.dy > 0 && logic.isAtChapterStart) {
-        logic.jumpToLastChapter(jumpToLast: true);
+    final controller = logic.maybePhotoViewController;
+    if (controller == null) return;
+    final initial = controller.getInitialScale?.call() ?? 1.0;
+    if (((controller.scale ?? initial) - initial).abs() <= 0.02) {
+      // 未放大时列表自身负责滚动, 到达章节边界后继续拖动则按阈值/冷却切章。
+      final atEnd = value.dy < 0 && logic.isAtChapterEnd;
+      final atStart = value.dy > 0 && logic.isAtChapterStart;
+      if ((atEnd || atStart) && !logic.tools) {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (ScrollExtension.overscrollAccum * value.dy < 0) {
+          ScrollExtension.overscrollAccum = 0.0;
+        }
+        ScrollExtension.overscrollAccum += value.dy;
+        if (ScrollExtension.overscrollAccum.abs() >= 180.0 &&
+            nowMs - ScrollExtension.lastChapterSwitchMs >= 600) {
+          ScrollExtension.overscrollAccum = 0.0;
+          ScrollExtension.lastChapterSwitchMs = nowMs;
+          if (atEnd) {
+            logic.jumpToNextChapter();
+          } else {
+            logic.jumpToLastChapter(jumpToLast: true);
+          }
+        }
+      } else {
+        ScrollExtension.overscrollAccum = 0.0;
       }
       return;
     }
     if (moveOffset != null) {
       moveOffset = moveOffset! + value;
     }
-    if (logic.scrollController.offset !=
-            logic.scrollController.position.maxScrollExtent &&
-        logic.scrollController.offset !=
-            logic.scrollController.position.minScrollExtent) {
+    if (logic.scrollController.hasClients &&
+        !logic.isAtScrollEnd &&
+        !logic.isAtScrollStart) {
       value = Offset(value.dx, 0);
     }
-    logic.photoViewController
-        .updateMultiple(position: logic.photoViewController.position + value);
+    controller.updateMultiple(position: controller.position + value);
     return;
   }
 }
@@ -119,11 +158,14 @@ class TapController {
 
   static void onTapCancel(PointerCancelEvent event) {
     _activePointers.remove(event.pointer);
+    if (_tapDownPointer?.id == event.pointer) {
+      _tapDownPointer = null;
+      _tapOffset = null;
+    }
   }
 
   static void onTapDown(PointerDownEvent event) {
-    if (event.buttons == kSecondaryMouseButton) {
-      handleSecondaryTapUp(event);
+    if ((event.buttons & kSecondaryMouseButton) != 0) {
       return;
     }
     _activePointers.add(event.pointer);
@@ -132,13 +174,15 @@ class TapController {
       return;
     }
     var logic = StateController.findOrNull<ComicReadingPageLogic>();
-    if (logic == null) return;
+    if (logic == null || logic._disposed) return;
 
-    if (appdata.settings[55] == "1") {
+    if (logic.readerSetting(55) == "1") {
       _tapDownPointer = _TapDownPointer(event.pointer);
       Future.delayed(const Duration(milliseconds: 300), () {
         if (event.pointer == _tapDownPointer?.id &&
-            StateController.findOrNull<ComicReadingPageLogic>() != null) {
+            !logic._disposed &&
+            identical(
+                StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
           onTapUpReplacement = _handleLongPressEnd;
           _handleLongPressStart(event.position);
         }
@@ -147,10 +191,13 @@ class TapController {
       _tapDownPointer = _TapDownPointer(event.pointer);
       Future.delayed(const Duration(milliseconds: 500), () {
         if (event.pointer == _tapDownPointer?.id &&
-            StateController.findOrNull<ComicReadingPageLogic>() != null) {
+            !logic._disposed &&
+            logic._isReaderRouteCurrent() &&
+            identical(
+                StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
           _tapDownPointer = null;
           _tapOffset = null;
-          handleSecondaryTapUp(event);
+          handleSecondaryTapAt(event.position);
         }
       });
     }
@@ -178,11 +225,92 @@ class TapController {
 
   static void Function(PointerUpEvent detail)? _doubleClickRecognizer;
 
-  static void handleSecondaryTapUp(PointerDownEvent detail) {
+  static void handleSecondaryTapAt(Offset position) {
     if (!appdata.appSettings.readerLongTapMenu) return;
     final ctx = App.globalContext;
     final logic = StateController.findOrNull<ComicReadingPageLogic>();
-    if (ctx == null || logic == null) return;
+    if (ctx == null ||
+        !ctx.mounted ||
+        logic == null ||
+        logic._disposed ||
+        !logic._isReaderRouteCurrent()) {
+      return;
+    }
+    showReaderMenu(ctx, logic, position);
+  }
+
+  static void showReaderMenu(
+      BuildContext ctx, ComicReadingPageLogic logic, Offset position) {
+    if (!ctx.mounted || logic._disposed || !logic._isReaderRouteCurrent()) {
+      return;
+    }
+    final overlay =
+        Overlay.maybeOf(ctx)?.context.findRenderObject() as RenderBox?;
+    final overlaySize = overlay?.size ?? MediaQuery.sizeOf(ctx);
+    final hasPages = !logic.isLoading && logic.urls.isNotEmpty;
+    final tappedIndex = logic.lastSecondaryTapPageIndex;
+    logic.lastSecondaryTapPageIndex = null;
+    int primaryPageIndex = 0;
+    int? secondaryPageIndex;
+    if (hasPages) {
+      if (logic.effectiveIsTwoPage) {
+        final (leftIdx, rightIdx) = resolveDoublePageSpread(
+          currentIndex: logic.index,
+          totalPages: logic.urls.length,
+          singlePageForFirstScreen: logic.singlePageForFirstScreen,
+          reversed: logic.readingMethod == ReadingMethod.twoPageReversed,
+        );
+        final clickedLeft = position.dx < overlaySize.width / 2;
+        final fallbackPrimary = clickedLeft
+            ? (leftIdx ??
+                rightIdx ??
+                (logic.index - 1).clamp(0, logic.urls.length - 1))
+            : (rightIdx ??
+                leftIdx ??
+                (logic.index - 1).clamp(0, logic.urls.length - 1));
+        if (tappedIndex != null &&
+            (tappedIndex == leftIdx || tappedIndex == rightIdx)) {
+          primaryPageIndex = tappedIndex;
+        } else {
+          primaryPageIndex = fallbackPrimary;
+        }
+        final other = primaryPageIndex == leftIdx ? rightIdx : leftIdx;
+        if (other != null && other != primaryPageIndex) {
+          secondaryPageIndex = other;
+        }
+      } else {
+        primaryPageIndex =
+            (tappedIndex ?? (logic.index - 1)).clamp(0, logic.urls.length - 1);
+      }
+    }
+    final primaryPageNumber = primaryPageIndex + 1;
+    final targetEid = logic.data.hasEp
+        ? logic.data.eps?.keys.elementAtOrNull(logic.order - 1) ?? '0'
+        : '0';
+    final mode = TranslationConfig.of(logic.data.id, logic.data.sourceKey).mode;
+    final primaryCacheKey = hasPages
+        ? ImageTranslationService.cacheKeyFor(
+            logic.data.sourceKey,
+            logic.data.id,
+            targetEid,
+            primaryPageNumber,
+          )
+        : '';
+    final primaryTranslated = hasPages &&
+        ImageTranslationService.instance.isTranslated(primaryCacheKey, mode);
+    final secondaryPageNumber =
+        secondaryPageIndex == null ? null : secondaryPageIndex + 1;
+    final secondaryTranslated = hasPages &&
+        secondaryPageNumber != null &&
+        ImageTranslationService.instance.isTranslated(
+          ImageTranslationService.cacheKeyFor(
+            logic.data.sourceKey,
+            logic.data.id,
+            targetEid,
+            secondaryPageNumber,
+          ),
+          mode,
+        );
     PopupMenuItem<void> menuItem({
       required IconData icon,
       required String label,
@@ -201,16 +329,13 @@ class TapController {
       );
     }
 
-    final overlay =
-        Overlay.maybeOf(ctx)?.context.findRenderObject() as RenderBox?;
-    final overlaySize = overlay?.size ?? MediaQuery.sizeOf(ctx);
     showMenu<void>(
       context: ctx,
       position: RelativeRect.fromLTRB(
-        detail.position.dx,
-        detail.position.dy,
-        (overlaySize.width - detail.position.dx).clamp(0.0, overlaySize.width),
-        (overlaySize.height - detail.position.dy)
+        position.dx,
+        position.dy,
+        (overlaySize.width - position.dx).clamp(0.0, overlaySize.width),
+        (overlaySize.height - position.dy)
             .clamp(0.0, overlaySize.height),
       ),
       items: [
@@ -234,25 +359,53 @@ class TapController {
             logic.update();
           },
         ),
-        if (logic.saveCurrentImageCallback != null)
+        if (hasPages && logic.saveCurrentImageCallback != null)
           menuItem(
             icon: Icons.download_outlined,
             label: "保存图片".tl,
             onTap: logic.saveCurrentImageCallback!,
           ),
-        if (logic.saveTranslatedCallback != null)
+        if (hasPages && logic.translatePageCallback != null)
+          menuItem(
+            icon: Icons.g_translate_rounded,
+            label: primaryTranslated
+                ? '重新翻译本页（第 $primaryPageNumber 页）'
+                : '翻译本页（第 $primaryPageNumber 页）',
+            onTap: () => unawaited(
+              logic.translatePageCallback!(primaryPageIndex),
+            ),
+          ),
+        if (hasPages &&
+            logic.translatePageCallback != null &&
+            secondaryPageIndex != null &&
+            secondaryPageNumber != null)
+          menuItem(
+            icon: Icons.g_translate_outlined,
+            label: secondaryTranslated
+                ? '重新翻译另一页（第 $secondaryPageNumber 页）'
+                : '翻译另一页（第 $secondaryPageNumber 页）',
+            onTap: () => unawaited(
+              logic.translatePageCallback!(secondaryPageIndex!),
+            ),
+          ),
+        menuItem(
+          icon: Icons.monitor_heart_outlined,
+          label: '翻译处理窗口',
+          onTap: () => showTranslationActivityWindow(ctx),
+        ),
+        if (hasPages && logic.saveTranslatedCallback != null)
           menuItem(
             icon: Icons.translate,
             label: '保存译图',
             onTap: logic.saveTranslatedCallback!,
           ),
-        if (logic.exportTranslatedCallback != null)
+        if (hasPages && logic.exportTranslatedCallback != null)
           menuItem(
             icon: Icons.collections_outlined,
             label: '保存当前章节已翻译图片',
             onTap: logic.exportTranslatedCallback!,
           ),
-        if (logic.shareCurrentImageCallback != null)
+        if (hasPages && logic.shareCurrentImageCallback != null)
           menuItem(
             icon: Icons.share_outlined,
             label: "分享".tl,
@@ -307,18 +460,22 @@ class TapController {
       return;
     }
 
-    if (appdata.settings[49] == "1") {
+    if (logic.readerSetting(49) == "1") {
       if (_doubleClickRecognizer == null) {
         bool flag = false;
-        _doubleClickRecognizer = (another) {
-          var d = detail.delta - another.delta;
+        void recognizer(PointerUpEvent another) {
+          var d = detail.position - another.position;
           if (d.dx.abs() < 30 && d.dy.abs() < 30) {
             flag = true;
           }
-        };
+        }
+        _doubleClickRecognizer = recognizer;
         await Future.delayed(const Duration(milliseconds: 200));
-        _doubleClickRecognizer = null;
+        if (identical(_doubleClickRecognizer, recognizer)) {
+          _doubleClickRecognizer = null;
+        }
         if (flag &&
+            !logic._disposed &&
             identical(StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
           _handleDoubleClick(detail.position);
           return;
@@ -332,6 +489,7 @@ class TapController {
     final globalCtx = App.globalContext;
     if (globalCtx != null &&
         globalCtx.mounted &&
+        !logic._disposed &&
         identical(StateController.findOrNull<ComicReadingPageLogic>(), logic)) {
       _handleClick(detail, logic, globalCtx);
     }
@@ -356,18 +514,16 @@ class TapController {
   static void _handleClick(PointerUpEvent detail, ComicReadingPageLogic logic,
       BuildContext context) {
     if (logic.isOnChapterCommentsPage) {
-      logic.tools = !logic.tools;
-      logic.update(["ToolBar", "Cursor"]);
-      _setReaderSystemUi(showBars: logic.tools);
+      logic.toggleTools();
       return;
     }
     bool flag = false;
     bool flag2 = false;
-    final range = int.parse(appdata.settings[40]) / 100;
+    final range = (int.tryParse(logic.readerSetting(40)) ?? 30) / 100;
     final viewportSize = MediaQuery.sizeOf(context);
-    if (appdata.settings[0] == "1" && !logic.tools) {
+    if (logic.readerSetting(0) == "1" && !logic.tools) {
       void updatePageWithSetting(bool next) {
-        if (appdata.settings[70] == "1") {
+        if (logic.readerSetting(70) == "1") {
           next = !next;
         }
         next ? logic.jumpToNextPage() : logic.jumpToLastPage();
@@ -413,17 +569,15 @@ class TapController {
       flag = flag2 = true;
     }
     if (flag && flag2) {
-      logic.tools = !logic.tools;
-      logic.update(["ToolBar", "Cursor"]);
-      _setReaderSystemUi(showBars: logic.tools);
+      logic.toggleTools();
     }
   }
 
   static void _handleDoubleClick(Offset position) async {
     if (!appdata.appSettings.readerPinchZoom) return;
     var logic = StateController.find<ComicReadingPageLogic>();
-    if (logic.photoViewControllers.isEmpty) return;
-    var controller = logic.photoViewController;
+    var controller = logic.maybePhotoViewController;
+    if (controller == null) return;
     final initial = controller.getInitialScale?.call();
     if (controller.scale == null || initial == null) {
       return;
@@ -438,7 +592,9 @@ class TapController {
     } else {
       target = initial * 1.75;
     }
-    var size = MediaQuery.sizeOf(App.globalContext!);
+    final ctx = App.globalContext;
+    if (ctx == null || !ctx.mounted) return;
+    var size = MediaQuery.sizeOf(ctx);
     controller.animateScale?.call(target,
         Offset(size.width / 2 - position.dx, size.height / 2 - position.dy));
   }
@@ -446,8 +602,8 @@ class TapController {
   static void _handleLongPressStart(Offset position) {
     if (!appdata.appSettings.readerPinchZoom) return;
     var logic = StateController.find<ComicReadingPageLogic>();
-    if (logic.photoViewControllers.isEmpty) return;
-    var controller = logic.photoViewController;
+    var controller = logic.maybePhotoViewController;
+    if (controller == null) return;
     final initial = controller.getInitialScale?.call();
     if (controller.scale == null || initial == null) {
       return;
@@ -456,7 +612,9 @@ class TapController {
       return;
     }
     final target = initial * (logic.effectiveIsTwoPage ? 2.0 : 1.75);
-    var size = MediaQuery.sizeOf(App.globalContext!);
+    final ctx = App.globalContext;
+    if (ctx == null || !ctx.mounted) return;
+    var size = MediaQuery.sizeOf(ctx);
     controller.animateScale?.call(target,
         Offset(size.width / 2 - position.dx, size.height / 2 - position.dy));
     controller.updateState?.call(null);
@@ -464,8 +622,8 @@ class TapController {
 
   static void _handleLongPressEnd(PointerUpEvent event) {
     var logic = StateController.find<ComicReadingPageLogic>();
-    if (logic.photoViewControllers.isEmpty) return;
-    var controller = logic.photoViewController;
+    var controller = logic.maybePhotoViewController;
+    if (controller == null) return;
     final initial = controller.getInitialScale?.call();
     if (controller.scale == null || initial == null) {
       return;

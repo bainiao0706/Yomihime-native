@@ -540,8 +540,16 @@ class SuwayomiProcessManager {
           jarFile.absolute.path,
         ],
       );
+      final IOSink sink;
+      try {
+        sink = logFile.openWrite(mode: FileMode.append);
+      } catch (_) {
+        try {
+          proc.kill();
+        } catch (_) {}
+        rethrow;
+      }
       _process = proc;
-      final sink = logFile.openWrite(mode: FileMode.append);
       final stdoutDone = Completer<void>();
       final stderrDone = Completer<void>();
       proc.stdout.listen(

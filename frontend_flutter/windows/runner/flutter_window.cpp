@@ -5,12 +5,16 @@
 #include <flutter/event_channel.h>
 #include <flutter/event_sink.h>
 #include <flutter/event_stream_handler_functions.h>
+#include <cstdint>
 #include <optional>
+#include <variant>
 #include "flutter/generated_plugin_registrant.h"
 #include <flutter/standard_method_codec.h>
 #include <Windows.h>
 #include <winbase.h>
 #define _CRT_SECURE_NO_WARNINGS
+
+constexpr UINT kMsgApplyFullScreen = WM_APP + 0x47;
 
 std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> mouseEvents;
 
@@ -76,11 +80,30 @@ bool FlutterWindow::OnCreate() {
     );
     channel3.SetMethodCallHandler(
         [this](const flutter::MethodCall<>& call, const std::unique_ptr<flutter::MethodResult<>>& result) {
-            auto value = static_cast<COLORREF>(std::get<int64_t>(*call.arguments()));
+            const auto* args = call.arguments();
+            if (args == nullptr) {
+                result->Error("INVALID_ARGUMENT", "Missing title bar color argument");
+                return;
+            }
+            int64_t raw_value = 0;
+            if (const auto* val64 = std::get_if<int64_t>(args)) {
+                raw_value = *val64;
+            } else if (const auto* val32 = std::get_if<int32_t>(args)) {
+                raw_value = static_cast<int64_t>(*val32);
+            } else {
+                result->Error("INVALID_ARGUMENT", "Expected integer color value");
+                return;
+            }
+            HWND hwnd = GetHandle();
+            if (hwnd == nullptr) {
+                result->Error("NO_WINDOW", "Window handle is unavailable");
+                return;
+            }
+            auto value = static_cast<COLORREF>(raw_value);
             COLORREF color = RGB(GetRValue(value), GetGValue(value), GetBValue(value));
-            DwmSetWindowAttribute(GetHandle(), DWMWA_CAPTION_COLOR,
+            DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR,
             &color, sizeof(color));
-            RedrawWindow(GetHandle(), NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            RedrawWindow(hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
             result->Success();
         });
 
@@ -90,26 +113,31 @@ bool FlutterWindow::OnCreate() {
     );
     channel4.SetMethodCallHandler(
         [this](const flutter::MethodCall<>& call, const std::unique_ptr<flutter::MethodResult<>>& result) {
-            if (std::get<bool>(*call.arguments())) {
-                GetWindowRect(GetHandle(), &windowRect);
-                HMONITOR monitor = MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi = { sizeof(mi) };
-                if (GetMonitorInfoW(monitor, &mi)) {
-                    const RECT& rc = mi.rcMonitor;
-                    SetWindowLong(GetHandle(), GWL_STYLE, WS_POPUP);
-                    SetWindowPos(GetHandle(), HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_SHOWWINDOW);
-                } else {
-                    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-                    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-                    SetWindowLong(GetHandle(), GWL_STYLE, WS_POPUP);
-                    SetWindowPos(GetHandle(), HWND_TOP, 0, 0, screenWidth, screenHeight, SWP_SHOWWINDOW);
-                }
+            if (call.method_name() == "get") {
+                result->Success(flutter::EncodableValue(is_fullscreen_));
+                return;
             }
-            else {
-                SetWindowLong(GetHandle(), GWL_STYLE, WS_OVERLAPPEDWINDOW);
-                SetWindowPos(GetHandle(), HWND_TOP, windowRect.left, windowRect.top, windowRect.right - windowRect.left, windowRect.bottom - windowRect.top, SWP_SHOWWINDOW);
+            const auto* args = call.arguments();
+            if (args == nullptr) {
+                result->Error("INVALID_ARGUMENT", "Missing full screen argument");
+                return;
             }
-            result->Success();
+            const auto* enable = std::get_if<bool>(args);
+            if (enable == nullptr) {
+                result->Error("INVALID_ARGUMENT", "Expected boolean argument");
+                return;
+            }
+            HWND hwnd = GetHandle();
+            if (hwnd == nullptr) {
+                result->Error("NO_WINDOW", "Window handle is unavailable");
+                return;
+            }
+            pending_fullscreen_ = *enable;
+            if (!fullscreen_queued_) {
+                fullscreen_queued_ = true;
+                PostMessage(hwnd, kMsgApplyFullScreen, 0, 0);
+            }
+            result->Success(flutter::EncodableValue(true));
         });
     
     SetChildContent(flutter_controller_->view()->GetNativeWindow());
@@ -119,6 +147,59 @@ bool FlutterWindow::OnCreate() {
     });
 
     return true;
+}
+
+void FlutterWindow::ApplyFullScreen(HWND hwnd, bool enable) {
+  if (hwnd == nullptr || !IsWindow(hwnd)) {
+    return;
+  }
+  if (enable) {
+    if (is_fullscreen_) {
+      return;
+    }
+    saved_style_ = GetWindowLong(hwnd, GWL_STYLE);
+    saved_placement_.length = sizeof(WINDOWPLACEMENT);
+    has_saved_placement_ = GetWindowPlacement(hwnd, &saved_placement_) != 0;
+    has_saved_rect_ = GetWindowRect(hwnd, &windowRect) != 0;
+    is_fullscreen_ = true;
+    const LONG fullscreen_style =
+        (saved_style_ & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP | WS_VISIBLE;
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    SetWindowLong(hwnd, GWL_STYLE, fullscreen_style);
+    if (GetMonitorInfoW(monitor, &mi)) {
+      const RECT& rc = mi.rcMonitor;
+      SetWindowPos(hwnd, HWND_TOP, rc.left, rc.top, rc.right - rc.left,
+                   rc.bottom - rc.top,
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+      int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+      int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+      SetWindowPos(hwnd, HWND_TOP, 0, 0, screenWidth, screenHeight,
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+  } else {
+    if (!is_fullscreen_) {
+      return;
+    }
+    is_fullscreen_ = false;
+    SetWindowLong(hwnd, GWL_STYLE, saved_style_ | WS_VISIBLE);
+    if (has_saved_placement_) {
+      SetWindowPlacement(hwnd, &saved_placement_);
+      SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else if (has_saved_rect_) {
+      SetWindowPos(hwnd, nullptr, windowRect.left, windowRect.top,
+                   windowRect.right - windowRect.left,
+                   windowRect.bottom - windowRect.top,
+                   SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+      SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+  }
 }
 
 void FlutterWindow::OnDestroy() {
@@ -142,15 +223,26 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kMsgApplyFullScreen) {
+    fullscreen_queued_ = false;
+    ApplyFullScreen(hwnd, pending_fullscreen_);
+    return 0;
+  }
+  if (is_fullscreen_ && message == WM_NCCALCSIZE && wparam) {
+    return 0;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
-    UINT button = GET_XBUTTON_WPARAM(wparam);  
-    if (button == XBUTTON1 && message == 528)
+    if (message == WM_PARENTNOTIFY && LOWORD(wparam) == WM_XBUTTONDOWN)
     {
-        mouse_side_button_listener(0);
-    }
-    else if (button == XBUTTON2 && message == 528)
-    {
-        mouse_side_button_listener(1);
+        UINT button = GET_XBUTTON_WPARAM(wparam);
+        if (button == XBUTTON1)
+        {
+            mouse_side_button_listener(0);
+        }
+        else if (button == XBUTTON2)
+        {
+            mouse_side_button_listener(1);
+        }
     }
     if (flutter_controller_) {
         std::optional<LRESULT> result =
@@ -163,7 +255,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
     switch (message) {
       case WM_FONTCHANGE:
-          flutter_controller_->engine()->ReloadSystemFonts();
+          if (flutter_controller_ && flutter_controller_->engine()) {
+            flutter_controller_->engine()->ReloadSystemFonts();
+          }
           break;
     }
 

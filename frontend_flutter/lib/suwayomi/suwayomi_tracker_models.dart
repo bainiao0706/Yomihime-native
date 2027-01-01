@@ -14,10 +14,10 @@ class SuwayomiTracker {
 
   factory SuwayomiTracker.fromJson(Map<String, dynamic> json) {
     return SuwayomiTracker(
-      id: json['id'] as int,
-      name: json['name'] as String,
-      icon: json['icon'] as String,
-      isLoggedIn: json['isLoggedIn'] as bool,
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      name: json['name'] as String? ?? '',
+      icon: json['icon'] as String? ?? '',
+      isLoggedIn: json['isLoggedIn'] as bool? ?? false,
       authUrl: json['authUrl'] as String?,
       supportsTrackDeletion: json['supportsTrackDeletion'] as bool? ?? false,
       supportsReadingDates: json['supportsReadingDates'] as bool? ?? false,
@@ -25,11 +25,12 @@ class SuwayomiTracker {
           json['supportsPrivateTracking'] as bool? ?? false,
       statuses: List.unmodifiable(
         (json['statuses'] as List? ?? const [])
-            .cast<Map<String, dynamic>>()
+            .whereType<Map<String, dynamic>>()
             .map(SuwayomiTrackerStatus.fromJson),
       ),
       scores: List.unmodifiable(
-        (json['scores'] as List? ?? const []).cast<String>(),
+        (json['scores'] as List? ?? const [])
+            .map((e) => e?.toString() ?? ''),
       ),
     );
   }
@@ -51,8 +52,8 @@ class SuwayomiTrackerStatus {
 
   factory SuwayomiTrackerStatus.fromJson(Map<String, dynamic> json) {
     return SuwayomiTrackerStatus(
-      value: json['value'] as int,
-      name: json['name'] as String,
+      value: (json['value'] as num?)?.toInt() ?? 0,
+      name: json['name'] as String? ?? '',
     );
   }
 
@@ -86,14 +87,14 @@ class SuwayomiTrackSearch {
 
   factory SuwayomiTrackSearch.fromJson(Map<String, dynamic> json) {
     return SuwayomiTrackSearch(
-      id: json['id'] as int,
-      trackerId: json['trackerId'] as int,
-      remoteId: json['remoteId'] as String,
-      title: json['title'] as String,
-      coverUrl: json['coverUrl'] as String,
-      trackingUrl: json['trackingUrl'] as String,
-      totalChapters: json['totalChapters'] as int,
-      summary: json['summary'] as String,
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      trackerId: (json['trackerId'] as num?)?.toInt() ?? 0,
+      remoteId: json['remoteId']?.toString() ?? '',
+      title: json['title'] as String? ?? '',
+      coverUrl: json['coverUrl'] as String? ?? '',
+      trackingUrl: json['trackingUrl'] as String? ?? '',
+      totalChapters: (json['totalChapters'] as num?)?.toInt() ?? 0,
+      summary: json['summary'] as String? ?? '',
     );
   }
 
@@ -130,21 +131,21 @@ class SuwayomiTrackRecord {
 
   factory SuwayomiTrackRecord.fromJson(Map<String, dynamic> json) {
     return SuwayomiTrackRecord(
-      id: json['id'] as int,
-      mangaId: json['mangaId'] as int,
-      trackerId: json['trackerId'] as int,
-      remoteId: json['remoteId'] as String,
-      libraryId: json['libraryId'] as String?,
-      title: json['title'] as String,
-      lastChapterRead: (json['lastChapterRead'] as num).toDouble(),
-      totalChapters: json['totalChapters'] as int,
-      status: json['status'] as int,
-      score: (json['score'] as num).toDouble(),
-      displayScore: json['displayScore'] as String,
-      remoteUrl: json['remoteUrl'] as String,
-      startDate: json['startDate'] as String,
-      finishDate: json['finishDate'] as String,
-      isPrivate: json['private'] as bool,
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      mangaId: (json['mangaId'] as num?)?.toInt() ?? 0,
+      trackerId: (json['trackerId'] as num?)?.toInt() ?? 0,
+      remoteId: json['remoteId']?.toString() ?? '',
+      libraryId: json['libraryId']?.toString(),
+      title: json['title'] as String? ?? '',
+      lastChapterRead: (json['lastChapterRead'] as num?)?.toDouble() ?? 0.0,
+      totalChapters: (json['totalChapters'] as num?)?.toInt() ?? 0,
+      status: (json['status'] as num?)?.toInt() ?? 0,
+      score: (json['score'] as num?)?.toDouble() ?? 0.0,
+      displayScore: json['displayScore'] as String? ?? '',
+      remoteUrl: json['remoteUrl'] as String? ?? '',
+      startDate: json['startDate']?.toString() ?? '',
+      finishDate: json['finishDate']?.toString() ?? '',
+      isPrivate: json['private'] as bool? ?? false,
     );
   }
 

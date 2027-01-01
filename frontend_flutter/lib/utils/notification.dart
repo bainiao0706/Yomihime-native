@@ -11,6 +11,7 @@ class Notifications {
   FlutterLocalNotificationsPlugin? flutterLocalNotificationsPlugin;
   final progressId = 72382;
   bool _androidDownloadServiceRequested = false;
+  int _progressEpoch = 0;
 
   Future<void> _startAndroidDownloadService(
       String title, String content) async {
@@ -39,10 +40,10 @@ class Notifications {
   Future<bool?> requestPermission() async {
     try {
       if (App.isAndroid) {
-        return await flutterLocalNotificationsPlugin!
-            .resolvePlatformSpecificImplementation<
-                AndroidFlutterLocalNotificationsPlugin>()!
-            .requestNotificationsPermission();
+        return await flutterLocalNotificationsPlugin
+            ?.resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin>()
+            ?.requestNotificationsPermission();
       } else if (App.isIOS) {
         return await flutterLocalNotificationsPlugin
             ?.resolvePlatformSpecificImplementation<
@@ -96,8 +97,10 @@ class Notifications {
     if (!(App.isAndroid || App.isIOS)) return;
     final plugin = flutterLocalNotificationsPlugin;
     if (plugin == null) return;
+    final epoch = _progressEpoch;
     try {
       await _startAndroidDownloadService(title, content);
+      if (epoch != _progressEpoch) return;
       AndroidNotificationDetails androidNotificationDetails =
           AndroidNotificationDetails('download', '下载漫画'.tl,
               channelDescription: '显示下载进度'.tl,
@@ -125,6 +128,7 @@ class Notifications {
 
   void endProgress() async {
     if (!(App.isAndroid || App.isIOS)) return;
+    _progressEpoch++;
     try {
       await flutterLocalNotificationsPlugin?.cancel(progressId);
     } catch (_) {
@@ -136,8 +140,9 @@ class Notifications {
 
   void cancelAll() async {
     if (!(App.isAndroid || App.isIOS)) return;
+    _progressEpoch++;
     try {
-      await flutterLocalNotificationsPlugin!.cancelAll();
+      await flutterLocalNotificationsPlugin?.cancelAll();
     } catch (e) {
       // ignore
     }

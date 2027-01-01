@@ -1,7 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:cookie_jar/cookie_jar.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
@@ -63,6 +64,221 @@ class JsEngine with _JSEngineApi {
 
   Dio? _dio;
 
+  static final Object _sourceKeyZoneKey = Object();
+
+  String? _activeSourceKey;
+
+  Future<void>? _initFuture;
+
+  static final RegExp _sourceKeyPattern = RegExp(r'^[a-zA-Z0-9_]+$');
+
+  static const int _maxHttpRedirects = 5;
+
+  String? get _currentSourceKey =>
+      (Zone.current[_sourceKeyZoneKey] as String?) ?? _activeSourceKey;
+
+  /// Runs [action] with the active comic source key scoped for JS callbacks.
+  T runWithSourceKey<T>(String sourceKey, T Function() action) {
+    final prev = _activeSourceKey;
+    _activeSourceKey = sourceKey;
+    try {
+      return runZoned(
+        action,
+        zoneValues: {_sourceKeyZoneKey: sourceKey},
+      );
+    } finally {
+      _activeSourceKey = prev;
+    }
+  }
+
+  String _requireSourceKey(dynamic rawKey) {
+    if (rawKey is! String || !_sourceKeyPattern.hasMatch(rawKey)) {
+      throw JavaScriptRuntimeException('Invalid source key: $rawKey');
+    }
+    final active = _currentSourceKey;
+    if (active != null && rawKey != active) {
+      throw JavaScriptRuntimeException(
+          'Source "$active" cannot access data for "$rawKey"');
+    }
+    return rawKey;
+  }
+
+  static InternetAddress? _tryParseNonCanonicalIpv4(String rawHost) {
+    final host = rawHost.trim().toLowerCase();
+    if (host.isEmpty) return null;
+    final parts = host.split('.');
+    if (parts.isEmpty || parts.length > 4) return null;
+    final values = <int>[];
+    for (final part in parts) {
+      if (part.isEmpty) return null;
+      int? parsed;
+      if (part.startsWith('0x') && part.length > 2) {
+        parsed = int.tryParse(part.substring(2), radix: 16);
+      } else if (part.startsWith('0') && part.length > 1) {
+        parsed = int.tryParse(part.substring(1), radix: 8);
+      } else if (RegExp(r'^[0-9]+$').hasMatch(part)) {
+        parsed = int.tryParse(part, radix: 10);
+      } else {
+        return null;
+      }
+      if (parsed == null || parsed < 0) return null;
+      values.add(parsed);
+    }
+    int ip;
+    switch (values.length) {
+      case 1:
+        if (values[0] > 0xffffffff) return null;
+        ip = values[0];
+      case 2:
+        if (values[0] > 0xff || values[1] > 0xffffff) return null;
+        ip = (values[0] << 24) | values[1];
+      case 3:
+        if (values[0] > 0xff || values[1] > 0xff || values[2] > 0xffff) {
+          return null;
+        }
+        ip = (values[0] << 24) | (values[1] << 16) | values[2];
+      case 4:
+        if (values.any((v) => v > 0xff)) return null;
+        ip = (values[0] << 24) |
+            (values[1] << 16) |
+            (values[2] << 8) |
+            values[3];
+      default:
+        return null;
+    }
+    return InternetAddress.fromRawAddress(
+      Uint8List.fromList([
+        (ip >> 24) & 0xff,
+        (ip >> 16) & 0xff,
+        (ip >> 8) & 0xff,
+        ip & 0xff,
+      ]),
+      type: InternetAddressType.IPv4,
+    );
+  }
+
+  static String _normalizeHost(String rawHost) {
+    var host = rawHost.trim().toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    return host.replaceAll(RegExp(r'\.+$'), '');
+  }
+
+  static bool _isBlockedIp(InternetAddress address) {
+    if (address.isLoopback || address.isLinkLocal || address.isMulticast) {
+      return true;
+    }
+    final bytes = address.rawAddress;
+    if (address.type == InternetAddressType.IPv4 && bytes.length == 4) {
+      final a = bytes[0];
+      final b = bytes[1];
+      if (a == 0) return true; // 0.0.0.0/8
+      if (a == 10) return true; // 10.0.0.0/8
+      if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+      if (a == 127) return true; // 127.0.0.0/8
+      if (a == 169 && b == 254) return true; // 169.254.0.0/16
+      if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+      if (a == 192 && b == 168) return true; // 192.168.0.0/16
+      if (a >= 240) return true; // 240.0.0.0/4 reserved & broadcast
+      return false;
+    }
+    if (address.type == InternetAddressType.IPv6 && bytes.length == 16) {
+      final allZero = bytes.every((x) => x == 0);
+      if (allZero) return true; // ::
+      if ((bytes[0] & 0xfe) == 0xfc) return true; // fc00::/7 (ULA)
+      if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) {
+        return true; // fe80::/10 (link-local)
+      }
+      // IPv4-mapped IPv6 ::ffff:a.b.c.d
+      final isV4Mapped = bytes.sublist(0, 10).every((x) => x == 0) &&
+          bytes[10] == 0xff &&
+          bytes[11] == 0xff;
+      if (isV4Mapped) {
+        final v4 = InternetAddress.fromRawAddress(
+            Uint8List.fromList(bytes.sublist(12, 16)),
+            type: InternetAddressType.IPv4);
+        return _isBlockedIp(v4);
+      }
+      // Deprecated IPv4-compatible IPv6 ::a.b.c.d
+      final isV4Compat = bytes.sublist(0, 12).every((x) => x == 0);
+      if (isV4Compat) {
+        final v4 = InternetAddress.fromRawAddress(
+            Uint8List.fromList(bytes.sublist(12, 16)),
+            type: InternetAddressType.IPv4);
+        return _isBlockedIp(v4);
+      }
+      // NAT64 well-known prefix 64:ff9b::/96
+      final isNat64 = bytes[0] == 0x00 &&
+          bytes[1] == 0x64 &&
+          bytes[2] == 0xff &&
+          bytes[3] == 0x9b &&
+          bytes.sublist(4, 12).every((x) => x == 0);
+      if (isNat64) {
+        final v4 = InternetAddress.fromRawAddress(
+            Uint8List.fromList(bytes.sublist(12, 16)),
+            type: InternetAddressType.IPv4);
+        return _isBlockedIp(v4);
+      }
+      // 6to4 prefix 2002::/16 embedding IPv4 in bytes 2..5
+      if (bytes[0] == 0x20 && bytes[1] == 0x02) {
+        final v4 = InternetAddress.fromRawAddress(
+            Uint8List.fromList(bytes.sublist(2, 6)),
+            type: InternetAddressType.IPv4);
+        return _isBlockedIp(v4);
+      }
+    }
+    return false;
+  }
+
+  static Future<void> _validateHttpTarget(Uri uri) async {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw JavaScriptRuntimeException('Blocked non-http(s) scheme: $scheme');
+    }
+    final host = _normalizeHost(uri.host);
+    if (host.isEmpty) {
+      throw JavaScriptRuntimeException('Invalid empty host');
+    }
+    if (host == 'localhost' || host.endsWith('.localhost')) {
+      throw JavaScriptRuntimeException('Blocked loopback host: $host');
+    }
+    final literal =
+        InternetAddress.tryParse(host) ?? _tryParseNonCanonicalIpv4(host);
+    if (literal != null) {
+      if (_isBlockedIp(literal)) {
+        throw JavaScriptRuntimeException('Blocked private/loopback IP: $host');
+      }
+      return;
+    }
+    try {
+      final addresses = await InternetAddress.lookup(host)
+          .timeout(const Duration(seconds: 5));
+      for (final addr in addresses) {
+        if (_isBlockedIp(addr)) {
+          throw JavaScriptRuntimeException(
+              'Blocked host resolving to private/loopback IP: $host');
+        }
+      }
+    } on JavaScriptRuntimeException {
+      rethrow;
+    } catch (_) {
+      // Allow DNS failures to surface through Dio / proxy resolution.
+    }
+  }
+
+  static bool _isBlockedHostSync(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return true;
+    final host = _normalizeHost(uri.host);
+    if (host.isEmpty || host == 'localhost' || host.endsWith('.localhost')) {
+      return true;
+    }
+    final literal =
+        InternetAddress.tryParse(host) ?? _tryParseNonCanonicalIpv4(host);
+    return literal != null && _isBlockedIp(literal);
+  }
+
   static Uint8List? _jsInitCache;
 
   static void cacheJsInit(Uint8List jsInit) {
@@ -80,6 +296,23 @@ class JsEngine with _JSEngineApi {
     if (!_closed) {
       return;
     }
+    final existing = _initFuture;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _doInit();
+    _initFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_initFuture, future)) {
+        _initFuture = null;
+      }
+    }
+  }
+
+  Future<void> _doInit() async {
+    FlutterQjs? engine;
     try {
       if (_dio == null) {
         _dio = logDio(BaseOptions(
@@ -94,11 +327,10 @@ class JsEngine with _JSEngineApi {
         _cookieJar = SingleInstanceCookieJar.instance;
         _dio!.interceptors.add(CookieManagerSql(_cookieJar!));
       }
-      _closed = false;
-      _engine = FlutterQjs();
-      _engine!.dispatch();
+      engine = FlutterQjs();
+      engine.dispatch();
       var setGlobalFunc =
-          _engine!.evaluate("(key, value) => { this[key] = value; }");
+          engine.evaluate("(key, value) => { this[key] = value; }");
       (setGlobalFunc as JSInvokable)(["sendMessage", _messageReceiver]);
       // Set appVersion for venera-style comic sources compatibility
       setGlobalFunc(["appVersion", appVersion]);
@@ -110,8 +342,13 @@ class JsEngine with _JSEngineApi {
         var buffer = await rootBundle.load("assets/init.js");
         jsInit = buffer.buffer.asUint8List();
       }
-      _engine!.evaluate(utf8.decode(jsInit), name: "<init>");
+      engine.evaluate(utf8.decode(jsInit), name: "<init>");
+      _engine = engine;
+      _closed = false;
     } catch (e, s) {
+      _closed = true;
+      engine?.close();
+      engine?.port.close();
       log('JS Engine Init Error:\n$e\n$s', 'JS Engine', LogLevel.error);
     }
   }
@@ -136,18 +373,19 @@ class JsEngine with _JSEngineApi {
             }
           case 'load_data':
             {
-              String key = message["key"];
-              String dataKey = message["data_key"];
+              final key = _requireSourceKey(message["key"]);
+              final dataKey = message["data_key"];
+              if (dataKey is! String || dataKey.isEmpty) {
+                throw JavaScriptRuntimeException('Invalid data_key');
+              }
               return ComicSource.sources
                   .firstWhereOrNull((element) => element.key == key)
                   ?.data[dataKey];
             }
           case 'isLogged':
             {
-              if (message["key"] == "jm") {
-                return ComicSource.find("jm")?.isLogin ?? false;
-              }
-              return ComicSource.find(message["key"])?.isLogin ?? false;
+              final key = _requireSourceKey(message["key"]);
+              return ComicSource.find(key)?.isLogin ?? false;
             }
           case 'UI':
             {
@@ -180,7 +418,7 @@ class JsEngine with _JSEngineApi {
             }
           case 'jm_ui':
             {
-              if (message["key"] != "jm") return null;
+              if (_requireSourceKey(message["key"]) != "jm") return null;
               switch (message["function"]) {
                 case "supported":
                   return true;
@@ -242,7 +480,7 @@ class JsEngine with _JSEngineApi {
             }
           case 'nhentai_state':
             {
-              if (message["key"] != "nhentai") {
+              if (_requireSourceKey(message["key"]) != "nhentai") {
                 throw "Invalid source for nhentai_state";
               }
               final network = NhentaiNetwork();
@@ -256,15 +494,18 @@ class JsEngine with _JSEngineApi {
             }
           case 'htmanga_state':
             {
-              if (message["key"] != "htmanga") {
+              if (_requireSourceKey(message["key"]) != "htmanga") {
                 throw "Invalid source for htmanga_state";
               }
               return {"baseUrl": appdata.settings[31]};
             }
           case 'save_data':
             {
-              String key = message["key"];
-              String dataKey = message["data_key"];
+              final key = _requireSourceKey(message["key"]);
+              final dataKey = message["data_key"];
+              if (dataKey is! String || dataKey.isEmpty) {
+                throw JavaScriptRuntimeException('Invalid data_key');
+              }
               var data = message["data"];
               var source = ComicSource.sources
                   .firstWhereOrNull((element) => element.key == key);
@@ -276,8 +517,11 @@ class JsEngine with _JSEngineApi {
             }
           case 'delete_data':
             {
-              String key = message["key"];
-              String dataKey = message["data_key"];
+              final key = _requireSourceKey(message["key"]);
+              final dataKey = message["data_key"];
+              if (dataKey is! String || dataKey.isEmpty) {
+                throw JavaScriptRuntimeException('Invalid data_key');
+              }
               var source = ComicSource.sources
                   .firstWhereOrNull((element) => element.key == key);
               source?.data.remove(dataKey);
@@ -286,8 +530,11 @@ class JsEngine with _JSEngineApi {
             }
           case 'load_setting':
             {
-              String key = message["key"];
-              String settingKey = message["setting_key"];
+              final key = _requireSourceKey(message["key"]);
+              final settingKey = message["setting_key"];
+              if (settingKey is! String || settingKey.isEmpty) {
+                throw JavaScriptRuntimeException('Invalid setting_key');
+              }
               var source = ComicSource.sources
                   .firstWhereOrNull((element) => element.key == key);
               if (source == null) {
@@ -325,9 +572,11 @@ class JsEngine with _JSEngineApi {
             }
           case 'delay':
             {
-              final milliseconds =
-                  (message['time'] as num).toInt().clamp(0, 60000);
-              return Future<void>.delayed(Duration(milliseconds: milliseconds));
+              final rawTime = message['time'];
+              final ms = (rawTime is num && rawTime.isFinite)
+                  ? rawTime.toInt().clamp(0, 60000)
+                  : 0;
+              return Future<void>.delayed(Duration(milliseconds: ms));
             }
           case 'html':
             {
@@ -347,7 +596,8 @@ class JsEngine with _JSEngineApi {
             }
           case "cookie":
             {
-              return handleCookieCallback(Map.from(message));
+              return handleCookieCallback(Map.from(message),
+                  activeSourceKey: _currentSourceKey);
             }
           case "getLocale":
             return "${App.locale.languageCode}_${App.locale.countryCode}";
@@ -381,17 +631,80 @@ class JsEngine with _JSEngineApi {
     String? error;
 
     try {
+      final dio = _dio;
+      if (dio == null) {
+        throw JavaScriptRuntimeException(
+            'JS engine HTTP client is not initialized');
+      }
+      final rawUrl = req["url"];
+      if (rawUrl is! String || rawUrl.isEmpty) {
+        throw JavaScriptRuntimeException('Invalid request URL');
+      }
+      var currentUri = Uri.parse(rawUrl);
+      await _validateHttpTarget(currentUri);
+
       var headers = Map<String, dynamic>.from(req["headers"] ?? {});
       if (!headers.keys.any((k) => k.toLowerCase() == "user-agent")) {
         headers["User-Agent"] = effectiveWebUA;
       }
-      // Always use bytes responseType to avoid Content-Type parsing issues
-      response = await _dio!.request(req["url"],
-          data: req["data"],
+      var method = (req['http_method']?.toString() ?? 'GET').toUpperCase();
+      dynamic bodyData = req["data"];
+      final visited = <String>{currentUri.removeFragment().toString()};
+      int redirects = 0;
+
+      while (true) {
+        // Always use bytes responseType to avoid Content-Type parsing issues
+        response = await dio.requestUri(
+          currentUri,
+          data: bodyData,
           options: Options(
-              method: req['http_method'],
-              responseType: ResponseType.bytes,
-              headers: headers));
+            method: method,
+            responseType: ResponseType.bytes,
+            headers: headers,
+            followRedirects: false,
+          ),
+        );
+        final status = response.statusCode ?? 0;
+        if (status < 300 || status >= 400) break;
+        final location = response.headers.value('location')?.trim();
+        if (location == null || location.isEmpty) break;
+        redirects++;
+        if (redirects > _maxHttpRedirects) {
+          throw JavaScriptRuntimeException(
+              'Exceeded maximum redirects ($_maxHttpRedirects)');
+        }
+        final nextUri = currentUri.resolve(location);
+        await _validateHttpTarget(nextUri);
+        if (!visited.add(nextUri.removeFragment().toString())) {
+          throw JavaScriptRuntimeException('Redirect loop detected');
+        }
+        final isCrossOrigin =
+            nextUri.scheme.toLowerCase() != currentUri.scheme.toLowerCase() ||
+                nextUri.host.toLowerCase() != currentUri.host.toLowerCase() ||
+                nextUri.port != currentUri.port;
+        if (isCrossOrigin) {
+          headers = Map<String, dynamic>.from(headers)
+            ..removeWhere((k, _) {
+              final lower = k.toLowerCase();
+              return lower == 'authorization' ||
+                  lower == 'cookie' ||
+                  lower == 'host';
+            });
+        } else {
+          headers = Map<String, dynamic>.from(headers)
+            ..removeWhere((k, _) => k.toLowerCase() == 'host');
+        }
+        if ((status == 303 && method != 'HEAD') ||
+            ((status == 301 || status == 302) && method == 'POST')) {
+          method = 'GET';
+          bodyData = null;
+          headers.removeWhere((k, _) {
+            final lower = k.toLowerCase();
+            return lower == 'content-type' || lower == 'content-length';
+          });
+        }
+        currentUri = nextUri;
+      }
     } catch (e) {
       error = e.toString();
     }
@@ -430,96 +743,180 @@ class JsEngine with _JSEngineApi {
     clear();
     _cache = null;
     _closed = true;
+    _initFuture = null;
+    _activeSourceKey = null;
+    _cookieJar = null;
+    _dio?.close(force: true);
+    _dio = null;
     _engine?.close();
     _engine?.port.close();
   }
 }
 
 mixin class _JSEngineApi {
+  static const int _maxDocuments = 64;
+  static const int _maxDomHandles = 10000;
   final Map<int, dom.Document> _documents = {};
   final Map<int, dom.Element> _elements = {};
   final Map<int, dom.Node> _nodes = {};
+  final Map<int, Set<int>> _docElements = {};
+  final Map<int, Set<int>> _docNodes = {};
+  final Map<int, int> _elementDoc = {};
+  final Map<int, int> _nodeDoc = {};
+  int _nextElementKey = 0;
+  int _nextNodeKey = 0;
   CookieJarSql? _cookieJar;
+
+  int _registerElement(dom.Element element, int? docKey) {
+    if (_elements.length + _nodes.length >= _maxDomHandles) {
+      throw JavaScriptRuntimeException('DOM handle limit exceeded');
+    }
+    final key = _nextElementKey++;
+    _elements[key] = element;
+    if (docKey != null) {
+      _elementDoc[key] = docKey;
+      _docElements.putIfAbsent(docKey, () => <int>{}).add(key);
+    }
+    return key;
+  }
+
+  int _registerNode(dom.Node node, int? docKey) {
+    if (_elements.length + _nodes.length >= _maxDomHandles) {
+      throw JavaScriptRuntimeException('DOM handle limit exceeded');
+    }
+    final key = _nextNodeKey++;
+    _nodes[key] = node;
+    if (docKey != null) {
+      _nodeDoc[key] = docKey;
+      _docNodes.putIfAbsent(docKey, () => <int>{}).add(key);
+    }
+    return key;
+  }
+
+  void _disposeDocument(int? docKey) {
+    if (docKey == null) return;
+    _documents.remove(docKey);
+    final elemKeys = _docElements.remove(docKey);
+    if (elemKeys != null) {
+      for (final k in elemKeys) {
+        _elements.remove(k);
+        _elementDoc.remove(k);
+      }
+    }
+    final nodeKeys = _docNodes.remove(docKey);
+    if (nodeKeys != null) {
+      for (final k in nodeKeys) {
+        _nodes.remove(k);
+        _nodeDoc.remove(k);
+      }
+    }
+  }
 
   dynamic handleHtmlCallback(Map<String, dynamic> data) {
     switch (data["function"]) {
       case "parse":
-        _documents[data["key"]] = html.parse(data["data"]);
+        final docKey = data["key"] as int?;
+        if (docKey == null) return null;
+        _disposeDocument(docKey);
+        if (_documents.length >= _maxDocuments) {
+          _disposeDocument(_documents.keys.first);
+        }
+        _documents[docKey] = html.parse(data["data"]?.toString() ?? '');
         return null;
       case "dispose":
-        _documents.remove(data["key"]);
+        _disposeDocument(data["key"] as int?);
         return null;
       case "querySelector":
-        var res = _documents[data["key"]]!.querySelector(data["query"]);
+        final docKey = data["key"] as int?;
+        final doc = _documents[docKey];
+        if (doc == null) return null;
+        var res = doc.querySelector(data["query"]);
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "querySelectorAll":
-        var res = _documents[data["key"]]!.querySelectorAll(data["query"]);
+        final docKey = data["key"] as int?;
+        final doc = _documents[docKey];
+        if (doc == null) return <int>[];
+        var res = doc.querySelectorAll(data["query"]);
         var keys = <int>[];
         for (var element in res) {
-          _elements[_elements.length] = element;
-          keys.add(_elements.length - 1);
+          keys.add(_registerElement(element, docKey));
         }
         return keys;
       case "getText":
-        return _elements[data["key"]]!.text;
+        return _elements[data["key"]]?.text ?? '';
       case "getAttributes":
-        return _elements[data["key"]]!.attributes;
+        return _elements[data["key"]]?.attributes ?? const <String, String>{};
       case "dom_querySelector":
-        var res = _elements[data["key"]]!.querySelector(data["query"]);
+        final el = _elements[data["key"]];
+        if (el == null) return null;
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.querySelector(data["query"]);
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "dom_querySelectorAll":
-        var res = _elements[data["key"]]!.querySelectorAll(data["query"]);
+        final el = _elements[data["key"]];
+        if (el == null) return <int>[];
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.querySelectorAll(data["query"]);
         var keys = <int>[];
         for (var element in res) {
-          _elements[_elements.length] = element;
-          keys.add(_elements.length - 1);
+          keys.add(_registerElement(element, docKey));
         }
         return keys;
       case "getChildren":
-        var res = _elements[data["key"]]!.children;
+        final el = _elements[data["key"]];
+        if (el == null) return <int>[];
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.children;
         var keys = <int>[];
         for (var element in res) {
-          _elements[_elements.length] = element;
-          keys.add(_elements.length - 1);
+          keys.add(_registerElement(element, docKey));
         }
         return keys;
       case "getNodes":
-        var res = _elements[data["key"]]!.nodes;
+        final el = _elements[data["key"]];
+        if (el == null) return <int>[];
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.nodes;
         var keys = <int>[];
         for (var node in res) {
-          _nodes[_nodes.length] = node;
-          keys.add(_nodes.length - 1);
+          keys.add(_registerNode(node, docKey));
         }
         return keys;
       case "getParent":
-        var res = _elements[data["key"]]!.parent;
+        final el = _elements[data["key"]];
+        if (el == null) return null;
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.parent;
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "getPreviousSibling":
-        var res = _elements[data["key"]]!.previousElementSibling;
+        final el = _elements[data["key"]];
+        if (el == null) return null;
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.previousElementSibling;
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "getNextSibling":
-        var res = _elements[data["key"]]!.nextElementSibling;
+        final el = _elements[data["key"]];
+        if (el == null) return null;
+        final docKey = (data["doc"] as int?) ?? _elementDoc[data["key"]];
+        var res = el.nextElementSibling;
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "getClassNames":
-        return _elements[data["key"]]!.classes.toList();
+        return _elements[data["key"]]?.classes.toList() ?? <String>[];
       case "getId":
-        return _elements[data["key"]]!.id;
+        return _elements[data["key"]]?.id ?? '';
       case "getLocalName":
-        return _elements[data["key"]]!.localName;
+        return _elements[data["key"]]?.localName;
       case "node_text":
-        return _nodes[data["key"]]!.text;
+        return _nodes[data["key"]]?.text;
       case "node_type":
-        return switch (_nodes[data["key"]]!.nodeType) {
+        final node = _nodes[data["key"]];
+        if (node == null) return "unknown";
+        return switch (node.nodeType) {
           dom.Node.ELEMENT_NODE => "element",
           dom.Node.TEXT_NODE => "text",
           dom.Node.COMMENT_NODE => "comment",
@@ -527,37 +924,89 @@ mixin class _JSEngineApi {
           _ => "unknown",
         };
       case "node_toElement":
-        var node = _nodes[data["key"]]!;
+        final docKey = (data["doc"] as int?) ?? _nodeDoc[data["key"]];
+        var node = _nodes[data["key"]];
         if (node is dom.Element) {
-          _elements[_elements.length] = node;
-          return _elements.length - 1;
+          return _registerElement(node, docKey);
         }
         return null;
       case "getElementById":
-        var res = _documents[data["key"]]!.getElementById(data["id"]);
+        final docKey = data["key"] as int?;
+        final doc = _documents[docKey];
+        if (doc == null) return null;
+        var res = doc.getElementById(data["id"]);
         if (res == null) return null;
-        _elements[_elements.length] = res;
-        return _elements.length - 1;
+        return _registerElement(res, docKey);
       case "getInnerHTML":
-        return _elements[data["key"]]!.innerHtml;
+        return _elements[data["key"]]?.innerHtml ?? '';
     }
   }
 
-  Future<dynamic> handleCookieCallback(Map<String, dynamic> data) async {
+  void _checkCookieAccessAllowed(Uri uri, String? activeSourceKey) {
+    if (JsEngine._isBlockedHostSync(uri)) {
+      throw JavaScriptRuntimeException('Blocked cookie URL: $uri');
+    }
+    if (activeSourceKey == null) return;
+    final targetHost = JsEngine._normalizeHost(uri.host);
+    for (final src in ComicSource.sources) {
+      if (src.key == activeSourceKey || src.url.isEmpty) continue;
+      final srcUri = Uri.tryParse(src.url);
+      final srcHost =
+          srcUri == null ? '' : JsEngine._normalizeHost(srcUri.host);
+      if (srcHost.isEmpty) continue;
+      if (targetHost == srcHost ||
+          targetHost.endsWith('.$srcHost') ||
+          srcHost.endsWith('.$targetHost')) {
+        throw JavaScriptRuntimeException(
+            'Source "$activeSourceKey" cannot access cookies for "${src.key}" ($targetHost)');
+      }
+    }
+  }
+
+  Future<dynamic> handleCookieCallback(Map<String, dynamic> data,
+      {String? activeSourceKey}) async {
+    final cookieJar = _cookieJar;
+    if (cookieJar == null) {
+      Log.warning('JS Engine', 'CookieJar is not initialized');
+      return data['function'] == 'get' ? const <Map<String, dynamic>>[] : null;
+    }
+    final rawUrl = data["url"];
+    if (rawUrl is! String || rawUrl.isEmpty) {
+      throw JavaScriptRuntimeException('Invalid cookie URL');
+    }
+    final uri = Uri.parse(rawUrl);
+    _checkCookieAccessAllowed(uri, activeSourceKey);
     switch (data["function"]) {
       case "set":
-        await _cookieJar!.saveFromResponse(
-            Uri.parse(data["url"]),
-            (data["cookies"] as List).map((e) {
-              var c = Cookie(e["name"], e["value"]);
-              if (e['domain'] != null) {
-                c.domain = e['domain'];
-              }
-              return c;
-            }).toList());
+        final rawCookies = data["cookies"];
+        if (rawCookies is! List) return null;
+        final cookies = <Cookie>[];
+        for (final e in rawCookies) {
+          if (e is! Map) continue;
+          final name = e["name"];
+          final value = e["value"];
+          if (name is! String || name.isEmpty || value is! String) continue;
+          final c = Cookie(name, value);
+          final domain = e['domain'];
+          if (domain is String && domain.isNotEmpty) {
+            c.domain = domain;
+          }
+          final cookiePath = e['path'];
+          if (cookiePath is String && cookiePath.isNotEmpty) {
+            c.path = cookiePath;
+          }
+          if (e['secure'] is bool) {
+            c.secure = e['secure'] as bool;
+          }
+          if (e['httpOnly'] is bool) {
+            c.httpOnly = e['httpOnly'] as bool;
+          }
+          cookies.add(c);
+        }
+        await cookieJar.saveFromResponse(uri, cookies);
         return null;
       case "get":
-        var cookies = await _cookieJar!.loadForRequest(Uri.parse(data["url"]));
+        var cookies = await cookieJar.loadForRequest(uri);
         return cookies
             .map((e) => {
                   "name": e.name,
@@ -573,15 +1022,15 @@ mixin class _JSEngineApi {
             .toList();
       case "delete":
         if (data['names'] is List) {
-          final uri = Uri.parse(data['url']);
-          for (final cookie in await _cookieJar!.loadForRequest(uri)) {
-            if ((data['names'] as List).contains(cookie.name)) {
-              await _cookieJar!
+          final names = (data['names'] as List).toSet();
+          for (final cookie in await cookieJar.loadForRequest(uri)) {
+            if (names.contains(cookie.name)) {
+              await cookieJar
                   .delete(uri.replace(path: cookie.path ?? '/'), cookie.name);
             }
           }
         } else {
-          await clearCookies([data["url"]]);
+          await cookieJar.deleteUri(uri);
         }
         return null;
     }
@@ -591,13 +1040,19 @@ mixin class _JSEngineApi {
     _documents.clear();
     _elements.clear();
     _nodes.clear();
+    _docElements.clear();
+    _docNodes.clear();
+    _elementDoc.clear();
+    _nodeDoc.clear();
   }
 
   Future<void> clearCookies(List<String> domains) async {
+    final cookieJar = _cookieJar;
+    if (cookieJar == null) return;
     for (var domain in domains) {
       var uri = Uri.tryParse(domain);
       if (uri == null) continue;
-      await _cookieJar!.deleteUri(uri);
+      await cookieJar.deleteUri(uri);
     }
   }
 
@@ -817,11 +1272,13 @@ mixin class _JSEngineApi {
   }
 
   int _randomInt(int min, int max) {
-    return (min + (max - min) * math.Random().nextDouble()).toInt();
+    if (max <= min) return min;
+    final rng = math.Random.secure();
+    return (min + (max - min) * rng.nextDouble()).toInt();
   }
 
   String _generateUuid() {
-    final random = math.Random();
+    final random = math.Random.secure();
     final bytes = List<int>.generate(16, (_) => random.nextInt(256));
     // Set version (4) and variant bits
     bytes[6] = (bytes[6] & 0x0F) | 0x40;

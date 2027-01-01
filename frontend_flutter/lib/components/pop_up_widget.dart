@@ -63,16 +63,29 @@ class PopUpWidget<T> extends PopupRoute<T> {
   }
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 350);
+  Duration get transitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 180);
 
   @override
   Widget buildTransitions(BuildContext context, Animation<double> animation,
       Animation<double> secondaryAnimation, Widget child) {
+    final reduced = InteractionTheme.reduced(context);
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: AppMotion.morphIn,
+      reverseCurve: AppMotion.morphOut,
+    );
+    if (reduced || MediaQuery.sizeOf(context).width <= 500) {
+      return FadeTransition(opacity: curved, child: child);
+    }
     return FadeTransition(
-      opacity: animation.drive(
-        Tween(begin: 0.0, end: 1.0).chain(CurveTween(curve: Curves.ease)),
+      opacity: curved,
+      child: ScaleTransition(
+        scale: Tween<double>(begin: 0.955, end: 1.0).animate(curved),
+        child: child,
       ),
-      child: child,
     );
   }
 }
@@ -88,10 +101,10 @@ class PopupIndicatorWidget extends InheritedWidget {
   }
 }
 
-Future<T> showPopUpWidget<T>(BuildContext context, Widget widget,
+Future<T?> showPopUpWidget<T>(BuildContext context, Widget widget,
     {bool dismissible = true}) async {
   return await Navigator.of(context)
-      .push(PopUpWidget(widget, dismissible: dismissible));
+      .push<T>(PopUpWidget<T>(widget, dismissible: dismissible));
 }
 
 class PopUpWidgetScaffold extends StatefulWidget {
@@ -215,12 +228,15 @@ class _PopUpWidgetScaffoldState extends State<PopUpWidgetScaffold> {
                 const SizedBox(
                   width: 16,
                 ),
-                Text(
-                  widget.title,
-                  style: const TextStyle(
-                      fontSize: 22, fontWeight: FontWeight.w500),
+                Expanded(
+                  child: Text(
+                    widget.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w500),
+                  ),
                 ),
-                const Spacer(),
                 if (widget.tailing != null) ...widget.tailing!,
                 const SizedBox(width: 8),
               ],

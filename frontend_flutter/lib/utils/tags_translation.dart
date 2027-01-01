@@ -67,7 +67,7 @@ extension TagsTranslation on String {
   String get translateTagsToCN {
     if (endsWith(" ♀")) {
       return "${_translateTags(replaceLast(" ♀", ''))} ♀";
-    } else if (contains(" ♂")) {
+    } else if (endsWith(" ♂")) {
       return "${_translateTags(replaceLast(" ♂", ''))} ♂";
     }
     return _translateTags(this);
@@ -75,23 +75,55 @@ extension TagsTranslation on String {
 
   static String translationTagWithNamespace(String text, String namespace) {
     text = text.toLowerCase();
-    if (text != "reclass" && text.endsWith('s')) {
-      text.replaceLast('s', '');
+    String? lookup(String key) => switch (namespace) {
+          "male" => maleTags[key],
+          "female" => femaleTags[key],
+          "mixed" => mixedTags[key],
+          "other" => otherTags[key],
+          "parody" => parodyTags[key],
+          "character" => characterTranslations[key],
+          "group" => groupTags[key],
+          "cosplayer" => cosplayerTags[key],
+          "reclass" => reclassTags[key],
+          "language" => languageTranslations[key],
+          "artist" => artistTags[key],
+          _ => null
+        };
+    final exact = lookup(text);
+    if (exact != null) return exact;
+    if (namespace != "reclass" && text.endsWith('s')) {
+      final singular = text.replaceLast('s', '');
+      final singularHit = lookup(singular);
+      if (singularHit != null) return singularHit;
+      if (namespace == "male" ||
+          namespace == "female" ||
+          namespace == "mixed" ||
+          namespace == "other" ||
+          namespace == "parody" ||
+          namespace == "character" ||
+          namespace == "group" ||
+          namespace == "cosplayer" ||
+          namespace == "reclass" ||
+          namespace == "language" ||
+          namespace == "artist") {
+        return singular;
+      }
+      return singular.translateTagsToCN;
     }
-    return switch (namespace) {
-      "male" => maleTags[text] ?? text,
-      "female" => femaleTags[text] ?? text,
-      "mixed" => mixedTags[text] ?? text,
-      "other" => otherTags[text] ?? text,
-      "parody" => parodyTags[text] ?? text,
-      "character" => characterTranslations[text] ?? text,
-      "group" => groupTags[text] ?? text,
-      "cosplayer" => cosplayerTags[text] ?? text,
-      "reclass" => reclassTags[text] ?? text,
-      "language" => languageTranslations[text] ?? text,
-      "artist" => artistTags[text] ?? text,
-      _ => text.translateTagsToCN
-    };
+    if (namespace == "male" ||
+        namespace == "female" ||
+        namespace == "mixed" ||
+        namespace == "other" ||
+        namespace == "parody" ||
+        namespace == "character" ||
+        namespace == "group" ||
+        namespace == "cosplayer" ||
+        namespace == "reclass" ||
+        namespace == "language" ||
+        namespace == "artist") {
+      return text;
+    }
+    return text.translateTagsToCN;
   }
 
   String _categoryTextDynamic(String c) {

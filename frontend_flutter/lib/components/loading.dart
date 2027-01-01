@@ -158,6 +158,8 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
 
   String? error;
 
+  int _requestToken = 0;
+
   Future<Res<S>> loadData();
 
   Widget buildContent(BuildContext context, S data);
@@ -172,12 +174,10 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
     );
   }
 
-  void retry() {
-    setState(() {
-      isLoading = true;
-      error = null;
-    });
+  void _runLoad() {
+    final token = ++_requestToken;
     loadData().then((value) {
+      if (!mounted || token != _requestToken) return;
       if (value.success) {
         setState(() {
           isLoading = false;
@@ -186,10 +186,25 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
       } else {
         setState(() {
           isLoading = false;
-          error = value.errorMessage!;
+          error = value.errorMessage ?? "Network Error";
         });
       }
+    }).catchError((Object e) {
+      if (!mounted || token != _requestToken) return;
+      setState(() {
+        isLoading = false;
+        error = e.toString();
+      });
     });
+  }
+
+  void retry() {
+    if (!mounted) return;
+    setState(() {
+      isLoading = true;
+      error = null;
+    });
+    _runLoad();
   }
 
   Widget buildError() {
@@ -216,19 +231,8 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
   void initState() {
     isLoading = true;
     Future.microtask(() {
-      loadData().then((value) {
-        if (value.success) {
-          setState(() {
-            isLoading = false;
-            data = value.data;
-          });
-        } else {
-          setState(() {
-            isLoading = false;
-            error = value.errorMessage!;
-          });
-        }
-      });
+      if (!mounted) return;
+      _runLoad();
     });
     super.initState();
   }
@@ -263,6 +267,8 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
 
   int _maxPage = 1;
 
+  int _requestToken = 0;
+
   Future<Res<List<S>>> loadData(int page);
 
   Widget? buildFrame(BuildContext context, Widget child) => null;
@@ -277,9 +283,11 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
 
   void nextPage() {
     if (_page > _maxPage) return;
-    if (_isLoading) return;
+    if (_isFirstLoading || _isLoading) return;
+    final token = _requestToken;
     _isLoading = true;
     loadData(_page).then((value) {
+      if (token != _requestToken) return;
       _isLoading = false;
       if (mounted) {
         if (value.success) {
@@ -298,24 +306,39 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
           context.showMessage(message: message);
         }
       }
+    }).catchError((Object e) {
+      if (token != _requestToken) return;
+      _isLoading = false;
+      if (mounted) {
+        var message = e.toString();
+        if (message.length > 20) {
+          message = "${message.substring(0, 20)}...";
+        }
+        context.showMessage(message: message);
+      }
     });
   }
 
   void reset() {
+    _requestToken++;
+    if (!mounted) return;
     setState(() {
       _isFirstLoading = true;
       _isLoading = false;
       data = null;
       _error = null;
       _page = 1;
+      _maxPage = 1;
     });
     firstLoad();
   }
 
   void firstLoad() {
+    final token = _requestToken;
     Future.microtask(() {
+      if (!mounted || token != _requestToken) return;
       loadData(_page).then((value) {
-        if (!mounted) return;
+        if (!mounted || token != _requestToken) return;
         if (value.success) {
           _page++;
           if (value.subData is int) {
@@ -328,9 +351,15 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
         } else {
           setState(() {
             _isFirstLoading = false;
-            _error = value.errorMessage!;
+            _error = value.errorMessage ?? "Network Error";
           });
         }
+      }).catchError((Object e) {
+        if (!mounted || token != _requestToken) return;
+        setState(() {
+          _isFirstLoading = false;
+          _error = e.toString();
+        });
       });
     });
   }

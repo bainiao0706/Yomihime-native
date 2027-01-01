@@ -1,6 +1,12 @@
 library pica_settings;
 
 import '../language_picker.dart';
+import '../../components/input_mode.dart';
+import '../../suwayomi/gamepad_console.dart';
+import '../../suwayomi/gamepad_file_browser.dart';
+import '../../suwayomi/gamepad_focus.dart';
+import '../../suwayomi/xbox_gamepad_service.dart';
+import '../../suwayomi/suwayomi_input_config.dart';
 import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:async';
 import 'dart:convert';
@@ -60,9 +66,13 @@ import 'user_comments_page.dart';
 import 'pikacg_leavemsg_page.dart';
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:uuid/uuid.dart';
+import 'package:pica_comic/foundation/image_translation/local_vision_cli.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
+import 'package:pica_comic/foundation/image_translation/ort_ffi.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
 import 'package:pica_comic/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:pica_comic/foundation/image_translation/script_translator.dart';
+import 'package:pica_comic/foundation/image_translation/translation_activity.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
 import 'package:pica_comic/foundation/image_translation/translation_models.dart';
 import 'package:pica_comic/foundation/image_translation/translation_performance_config.dart';
@@ -70,6 +80,7 @@ import 'package:pica_comic/foundation/image_translation/translation_service.dart
 import 'package:pica_comic/foundation/image_translation/translation_sources.dart';
 import 'package:pica_comic/foundation/image_translation/translation_targets.dart';
 import 'package:pica_comic/foundation/image_translation/translation_worker.dart';
+import 'package:pica_comic/pages/reader/translation_activity_window.dart';
 
 part "reading_settings.dart";
 part "picacg_settings.dart";
@@ -97,6 +108,7 @@ part 'translation_languages_settings.dart';
 part 'ai_translation_settings.dart';
 part 'about.dart';
 part 'settings_search.dart';
+part 'console_settings.dart';
 
 String get _platformName {
   if (Platform.isIOS) {
@@ -1012,7 +1024,7 @@ final List<_SettingsSectionSpec> _allSettingsSections = <_SettingsSectionSpec>[
     title: "外观",
     description: "主题、语言与界面",
     icon: Icons.palette_outlined,
-    builder: (context, state) => App.isFluent
+    builder: (context, state) => App.isFluent && !state._console
         ? state.buildFluentAppearanceSettings(context)
         : state.buildAppearanceSettings(context),
   ),
@@ -1273,6 +1285,19 @@ class _SettingsPageState extends State<SettingsPage> {
 
   late final HorizontalDragGestureRecognizer gestureRecognizer;
 
+  bool get _console=>XboxGamepadService.instance.console.value;
+  String? _lastConsoleCategory;
+  void _consoleChanged(){
+    if(mounted)setState((){});
+  }
+  void _openConsoleCategory(String? id){
+    FocusScope.of(context).unfocus();
+    setState((){
+      _lastConsoleCategory=id??_currentSectionId;
+      _currentSectionId=id;
+    });
+  }
+
   void _onLabsConfigChanged() {
     if (!mounted) return;
     setState(() {
@@ -1304,6 +1329,7 @@ class _SettingsPageState extends State<SettingsPage> {
     } else {
       _currentSectionId = _legacyIndexToSectionId(widget.initialPage);
     }
+    XboxGamepadService.instance.console.addListener(_consoleChanged);
     LabsConfig.instance.addListener(_onLabsConfigChanged);
     unawaited(LabsConfig.instance.load());
     gestureRecognizer = HorizontalDragGestureRecognizer(debugOwner: this)
@@ -1312,13 +1338,21 @@ class _SettingsPageState extends State<SettingsPage> {
         if (details.velocity.pixelsPerSecond.dx.abs() > 1 &&
             details.velocity.pixelsPerSecond.dx >= 0) {
           setState(() {
-            Future.delayed(const Duration(milliseconds: 300), () => offset = 0);
             _currentSectionId = null;
+          });
+          Future.delayed(const Duration(milliseconds: 300), () {
+            if (mounted) {
+              setState(() => offset = 0);
+            }
           });
         } else if (offset > MediaQuery.of(context).size.width / 2) {
           setState(() {
-            Future.delayed(const Duration(milliseconds: 300), () => offset = 0);
             _currentSectionId = null;
+          });
+          Future.delayed(const Duration(milliseconds: 300), () {
+            if (mounted) {
+              setState(() => offset = 0);
+            }
           });
         } else {
           int i = 10;
@@ -1353,6 +1387,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    XboxGamepadService.instance.console.removeListener(_consoleChanged);
     LabsConfig.instance.removeListener(_onLabsConfigChanged);
     _searchController.dispose();
     gestureRecognizer.dispose();
@@ -1364,7 +1399,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, constraints) {
           final visibleSections = _visibleSettingsSections();
-          enableTwoViews = constraints.maxWidth >= 720;
+          enableTwoViews = !_console && constraints.maxWidth >= 720;
           if (_currentSectionId != null &&
               _findVisibleSettingsSection(_currentSectionId) == null) {
             _currentSectionId = SettingsSectionIds.appearance;
@@ -1382,10 +1417,10 @@ class _SettingsPageState extends State<SettingsPage> {
               } else if (showDetail &&
                   !_settingsNavigators.values
                       .any((key) => key.currentState?.canPop() == true)) {
-                setState(() => _currentSectionId = null);
+                _openConsoleCategory(null);
               }
             },
-            child: Material(
+            child: _console ? _consoleSettings(visibleSections) : Material(
                 color: colors.surface,
                 child: SafeArea(bottom: false, child: buildBody())),
           );
@@ -1699,6 +1734,57 @@ class _SettingsPageState extends State<SettingsPage> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final borderColor =
         colors.outlineVariant.withValues(alpha: isDark ? 0.32 : 0.55);
+    final textField = TextField(
+      controller: _searchController,
+      style: TextStyle(fontSize: _console ? 17 : 13.5),
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        hintText: "搜索设置".tl,
+        hintStyle: TextStyle(
+            fontSize: _console ? 17 : 13.5, color: colors.onSurfaceVariant),
+        prefixIcon: Icon(
+          Icons.search_rounded,
+          size: 18,
+          color: colors.onSurfaceVariant,
+        ),
+        filled: true,
+        fillColor: isDark
+            ? colors.surfaceContainer
+            : colors.surfaceContainerHighest.withValues(alpha: 0.6),
+        isDense: !_console,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 11,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: enableTwoViews
+              ? BorderSide(color: borderColor, width: 0.8)
+              : BorderSide.none,
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: colors.primary, width: 1.4),
+        ),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: enableTwoViews
+              ? BorderSide(color: borderColor, width: 0.8)
+              : BorderSide.none,
+        ),
+        suffixIcon: _searchQuery.isEmpty
+            ? null
+            : IconButton(
+                tooltip: "清除".tl,
+                icon: const Icon(Icons.close_rounded, size: 17),
+                onPressed: () {
+                  _searchController.clear();
+                  setState(() => _searchQuery = '');
+                },
+              ),
+      ),
+      onChanged: (value) => setState(() => _searchQuery = value),
+    );
     return Padding(
       padding: EdgeInsets.fromLTRB(
         enableTwoViews ? 12 : 20,
@@ -1706,56 +1792,7 @@ class _SettingsPageState extends State<SettingsPage> {
         enableTwoViews ? 12 : 20,
         10,
       ),
-      child: TextField(
-        controller: _searchController,
-        style: const TextStyle(fontSize: 13.5),
-        textInputAction: TextInputAction.search,
-        decoration: InputDecoration(
-          hintText: "搜索设置".tl,
-          hintStyle: TextStyle(fontSize: 13.5, color: colors.onSurfaceVariant),
-          prefixIcon: Icon(
-            Icons.search_rounded,
-            size: 18,
-            color: colors.onSurfaceVariant,
-          ),
-          filled: true,
-          fillColor: isDark
-              ? colors.surfaceContainer
-              : colors.surfaceContainerHighest.withValues(alpha: 0.6),
-          isDense: true,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 11,
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: enableTwoViews
-                ? BorderSide(color: borderColor, width: 0.8)
-                : BorderSide.none,
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: colors.primary, width: 1.4),
-          ),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: enableTwoViews
-                ? BorderSide(color: borderColor, width: 0.8)
-                : BorderSide.none,
-          ),
-          suffixIcon: _searchQuery.isEmpty
-              ? null
-              : IconButton(
-                  tooltip: "清除".tl,
-                  icon: const Icon(Icons.close_rounded, size: 17),
-                  onPressed: () {
-                    _searchController.clear();
-                    setState(() => _searchQuery = '');
-                  },
-                ),
-        ),
-        onChanged: (value) => setState(() => _searchQuery = value),
-      ),
+      child: textField,
     );
   }
 
@@ -1832,16 +1869,25 @@ class _SettingsPageState extends State<SettingsPage> {
     PlatformException? lastError;
 
     Future<FilePickerResult?> pick({
-      required FileType type,
       List<String>? allowedExtensions,
     }) async {
       try {
-        return await FilePicker.platform.pickFiles(
-          type: type,
+        final paths = await pickFilesAdaptive(
+          context,
+          title: '选择字体文件'.tl,
           allowedExtensions: allowedExtensions,
-          withData: true,
           allowMultiple: false,
         );
+        if (paths.isEmpty) {
+          return null;
+        }
+        final path = paths.first;
+        final file = File(path);
+        final name = path.split(RegExp(r'[\\/]')).last;
+        final size = file.existsSync() ? file.lengthSync() : 0;
+        return FilePickerResult([
+          PlatformFile(name: name, size: size, path: path),
+        ]);
       } on PlatformException catch (e) {
         if (e.code == 'unknown_activity' ||
             e.code == 'unknown_activity_error') {
@@ -1853,16 +1899,17 @@ class _SettingsPageState extends State<SettingsPage> {
     }
 
     final filtered = await pick(
-      type: FileType.custom,
       allowedExtensions: const ['ttf', 'otf'],
     );
     if (filtered != null) {
       return filtered;
     }
 
-    final unfiltered = await pick(type: FileType.any);
-    if (unfiltered != null) {
-      return unfiltered;
+    if (!XboxGamepadService.instance.console.value && lastError != null) {
+      final unfiltered = await pick();
+      if (unfiltered != null) {
+        return unfiltered;
+      }
     }
 
     if (lastError != null &&
@@ -1913,7 +1960,7 @@ class _SettingsPageState extends State<SettingsPage> {
         return;
       }
 
-      final path = await _fontImportPath(result.files.single);
+      final path = await _fontImportPath(result.files.first);
       if (path == null) {
         return;
       }
@@ -2056,18 +2103,42 @@ class _SettingsPageState extends State<SettingsPage> {
             runSpacing: 10,
             children: [
               for (final swatch in _accentSwatches)
-                _AccentSwatchChip(
-                  label: swatch.$2.tl,
-                  color: swatch.$3,
-                  selected: selected == swatch.$1,
-                  onTap: () {
-                    setState(() {
-                      appdata.settings[27] = swatch.$1.toString();
-                    });
-                    appdata.updateSettings();
-                    MyApp.updater?.call();
-                  },
-                ),
+                if (_console)
+                  PadTile(
+                    preferred: selected == swatch.$1,
+                    onTap: () {
+                      setState(() {
+                        appdata.settings[27] = swatch.$1.toString();
+                      });
+                      appdata.updateSettings();
+                      MyApp.updater?.call();
+                    },
+                    child: _AccentSwatchChip(
+                      label: swatch.$2.tl,
+                      color: swatch.$3,
+                      selected: selected == swatch.$1,
+                      onTap: () {
+                        setState(() {
+                          appdata.settings[27] = swatch.$1.toString();
+                        });
+                        appdata.updateSettings();
+                        MyApp.updater?.call();
+                      },
+                    ),
+                  )
+                else
+                  _AccentSwatchChip(
+                    label: swatch.$2.tl,
+                    color: swatch.$3,
+                    selected: selected == swatch.$1,
+                    onTap: () {
+                      setState(() {
+                        appdata.settings[27] = swatch.$1.toString();
+                      });
+                      appdata.updateSettings();
+                      MyApp.updater?.call();
+                    },
+                  ),
             ],
           ),
         ],
@@ -2082,7 +2153,80 @@ class _SettingsPageState extends State<SettingsPage> {
     Widget? trailing,
     VoidCallback? onTap,
   }) {
-    if (App.isFluent) {
+    if (_console) {
+      if (trailing is AdaptiveSwitch) {
+        return PadSwitchRow(
+          icon: icon,
+          title: title,
+          subtitle: subtitle,
+          value: trailing.value,
+          onChanged: trailing.onChanged,
+        );
+      }
+      if (trailing is Switch) {
+        return PadSwitchRow(
+          icon: icon,
+          title: title,
+          subtitle: subtitle,
+          value: trailing.value,
+          onChanged: trailing.onChanged,
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: PadTile(
+          onTap: onTap ?? () {},
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 64),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+            decoration: BoxDecoration(
+              color: colors.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, color: colors.primary, size: 24),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              color: colors.onSurface,
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                      if (subtitle != null && subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                    fontSize: 13,
+                                  ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (trailing != null) ...[
+                  const SizedBox(width: 12),
+                  trailing,
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    if (App.isFluent && !_console) {
       return fluent.ListTile(
         contentPadding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
         leading: Icon(icon, size: 20, color: colors.onSurfaceVariant),
@@ -2216,25 +2360,10 @@ class _SettingsPageState extends State<SettingsPage> {
             title: "液态玻璃效果".tl,
             subtitle: "毛玻璃质感导航与界面".tl,
             trailing: AdaptiveSwitch(
-              value: (() {
-                while (appdata.settings.length <= 103) {
-                  appdata.settings.add("0");
-                }
-                final fluentEnabled =
-                    appdata.settings.length > 91 && appdata.settings[91] == "1";
-                if (fluentEnabled && appdata.settings[103] == "1") {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (!mounted) return;
-                    setState(() {
-                      appdata.settings[103] = "0";
-                    });
-                    appdata.updateSettings();
-                    MyApp.updater?.call();
-                  });
-                  return false;
-                }
-                return appdata.settings[103] == "1";
-              })(),
+              value: appdata.settings.length > 103 &&
+                  appdata.settings[103] == "1" &&
+                  !(appdata.settings.length > 91 &&
+                      appdata.settings[91] == "1"),
               onChanged: (b) {
                 setState(() {
                   while (appdata.settings.length <= 103) {
@@ -2410,27 +2539,59 @@ class _SettingsPageState extends State<SettingsPage> {
             for (final mode in modes.entries) ...[
               if (mode.key != modes.keys.first) const SizedBox(width: 10),
               Expanded(
-                child: _ThemeModeCard(
-                  label: mode.value.tl,
-                  selected: selected == mode.key,
-                  isDark: isDark,
-                  preview: mode.key == 0
-                      ? Row(
-                          children: [
-                            Expanded(child: _themeSample(false)),
-                            const SizedBox(width: 3),
-                            Expanded(child: _themeSample(true)),
-                          ],
-                        )
-                      : _themeSample(mode.key == 2),
-                  onTap: () {
-                    setState(() {
-                      appdata.settings[32] = mode.key.toString();
-                    });
-                    appdata.updateSettings();
-                    MyApp.updater?.call();
-                  },
-                ),
+                child: _console
+                    ? PadTile(
+                        preferred: selected == mode.key,
+                        onTap: () {
+                          setState(() {
+                            appdata.settings[32] = mode.key.toString();
+                          });
+                          appdata.updateSettings();
+                          MyApp.updater?.call();
+                        },
+                        child: _ThemeModeCard(
+                          label: mode.value.tl,
+                          selected: selected == mode.key,
+                          isDark: isDark,
+                          preview: mode.key == 0
+                              ? Row(
+                                  children: [
+                                    Expanded(child: _themeSample(false)),
+                                    const SizedBox(width: 3),
+                                    Expanded(child: _themeSample(true)),
+                                  ],
+                                )
+                              : _themeSample(mode.key == 2),
+                          onTap: () {
+                            setState(() {
+                              appdata.settings[32] = mode.key.toString();
+                            });
+                            appdata.updateSettings();
+                            MyApp.updater?.call();
+                          },
+                        ),
+                      )
+                    : _ThemeModeCard(
+                        label: mode.value.tl,
+                        selected: selected == mode.key,
+                        isDark: isDark,
+                        preview: mode.key == 0
+                            ? Row(
+                                children: [
+                                  Expanded(child: _themeSample(false)),
+                                  const SizedBox(width: 3),
+                                  Expanded(child: _themeSample(true)),
+                                ],
+                              )
+                            : _themeSample(mode.key == 2),
+                        onTap: () {
+                          setState(() {
+                            appdata.settings[32] = mode.key.toString();
+                          });
+                          appdata.updateSettings();
+                          MyApp.updater?.call();
+                        },
+                      ),
               ),
             ],
           ],
@@ -2451,26 +2612,58 @@ class _SettingsPageState extends State<SettingsPage> {
               child: _themeModes(),
             ),
             _accentColorSwatches(),
-            _appearanceRow(
-              icon: Icons.font_download_outlined,
-              title: "字体".tl,
-              trailing: components.Select(
-                initialValue: (() {
-                  final font = appdata.appSettings.customFontFamily;
-                  if (font.isEmpty) return 0;
-                  final index = FontManager().availableFonts.indexOf(font);
-                  return index == -1 ? 0 : index + 1;
-                })(),
-                values: ["默认".tl] + FontManager().availableFonts,
-                onChange: (i) {
-                  appdata.appSettings.customFontFamily =
-                      i == 0 ? "" : FontManager().availableFonts[i - 1];
-                  appdata.updateSettings();
-                  MyApp.updater?.call();
-                },
-                width: 140,
+            if (_console)
+              Builder(builder: (context) {
+                final font = appdata.appSettings.customFontFamily;
+                final fonts = FontManager().availableFonts;
+                final rawIndex = font.isEmpty ? -1 : fonts.indexOf(font);
+                final currentIndex = rawIndex == -1 ? 0 : rawIndex + 1;
+                final labels = ["默认".tl, ...fonts];
+                return PadActionRow(
+                  icon: Icons.font_download_outlined,
+                  title: "字体".tl,
+                  trailingText: labels[currentIndex],
+                  onTap: () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: "字体".tl,
+                      current: currentIndex,
+                      options: [
+                        for (int i = 0; i < labels.length; i++)
+                          (value: i, label: labels[i], subtitle: null),
+                      ],
+                    );
+                    if (chosen == null || !mounted) return;
+                    setState(() {
+                      appdata.appSettings.customFontFamily =
+                          chosen == 0 ? "" : fonts[chosen - 1];
+                    });
+                    appdata.updateSettings();
+                    MyApp.updater?.call();
+                  },
+                );
+              })
+            else
+              _appearanceRow(
+                icon: Icons.font_download_outlined,
+                title: "字体".tl,
+                trailing: components.Select(
+                  initialValue: (() {
+                    final font = appdata.appSettings.customFontFamily;
+                    if (font.isEmpty) return 0;
+                    final index = FontManager().availableFonts.indexOf(font);
+                    return index == -1 ? 0 : index + 1;
+                  })(),
+                  values: ["默认".tl] + FontManager().availableFonts,
+                  onChange: (i) {
+                    appdata.appSettings.customFontFamily =
+                        i == 0 ? "" : FontManager().availableFonts[i - 1];
+                    appdata.updateSettings();
+                    MyApp.updater?.call();
+                  },
+                  width: 140,
+                ),
               ),
-            ),
             _appearanceRow(
               icon: Icons.add_circle_outline_rounded,
               title: "导入字体".tl,
@@ -2526,25 +2719,10 @@ class _SettingsPageState extends State<SettingsPage> {
               title: "液态玻璃效果".tl,
               subtitle: "毛玻璃质感导航与界面".tl,
               trailing: AdaptiveSwitch(
-                value: (() {
-                  while (appdata.settings.length <= 103) {
-                    appdata.settings.add("0");
-                  }
-                  final fluentEnabled = appdata.settings.length > 91 &&
-                      appdata.settings[91] == "1";
-                  if (fluentEnabled && appdata.settings[103] == "1") {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (!mounted) return;
-                      setState(() {
-                        appdata.settings[103] = "0";
-                      });
-                      appdata.updateSettings();
-                      MyApp.updater?.call();
-                    });
-                    return false;
-                  }
-                  return appdata.settings[103] == "1";
-                })(),
+                value: appdata.settings.length > 103 &&
+                    appdata.settings[103] == "1" &&
+                    !(appdata.settings.length > 91 &&
+                        appdata.settings[91] == "1"),
                 onChanged: (b) {
                   setState(() {
                     while (appdata.settings.length <= 103) {
@@ -2604,23 +2782,23 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 trailing: AdaptiveSwitch(
                   value: appdata.settings[38] == "1",
-                  onChanged: (b) {
+                  onChanged: (b) async {
                     setState(() {
                       appdata.settings[38] = b ? "1" : "0";
                     });
                     appdata.updateSettings();
-                    if (b) {
-                      try {
-                        FlutterDisplayMode.setHighRefreshRate();
-                      } catch (e) {
-                        // ignore
+                    try {
+                      if (b) {
+                        await FlutterDisplayMode.setHighRefreshRate();
+                      } else {
+                        await FlutterDisplayMode.setLowRefreshRate();
                       }
-                    } else {
-                      try {
-                        FlutterDisplayMode.setLowRefreshRate();
-                      } catch (e) {
-                        // ignore
-                      }
+                    } catch (e) {
+                      LogManager.addLog(
+                        LogLevel.warning,
+                        'FlutterDisplayMode',
+                        e.toString(),
+                      );
                     }
                   },
                 ),
@@ -2855,7 +3033,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget buildRight() {
     final section = _findVisibleSettingsSection(_currentSectionId) ??
         _visibleSettingsSections().first;
-    final destination = 'settings-$enableTwoViews-${section.id}';
+    final destination = 'settings-$_console-$enableTwoViews-${section.id}';
     // A rapid return can overlap an outgoing pane during its fade.
     _settingsNavigators.removeWhere(
       (name, _) => name != destination,
@@ -2872,7 +3050,17 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget _buildRightPage(BuildContext context, _SettingsSectionSpec section) {
     final body = section.builder(context, this);
     // Logs owns its Scaffold, toolbar actions and bounded list.
-    if (section.ownsScaffold) return body;
+    if (section.ownsScaffold) {
+      if (_console) {
+        return PadShell(
+          pageTitle: section.title.tl,
+          onBack: () => _openConsoleCategory(null),
+          child: body,
+        );
+      }
+      return body;
+    }
+    if (_console) return _consoleSection(context,section,body);
     final header = section.title.tl;
     final pane = Column(children: [
       if (enableTwoViews)

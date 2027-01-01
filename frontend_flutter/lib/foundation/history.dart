@@ -201,6 +201,7 @@ class HistoryManager {
   bool _dbAvailable = false;
   bool _dbWarningIssued = false;
   Timer? _ohosWidgetSyncDebounce;
+  int _widgetSyncSeq = 0;
   final Map<String, String> _ohosWidgetCoverDataCache = {};
   Map<String, History> _historyCache = {};
 
@@ -218,76 +219,74 @@ class HistoryManager {
 
   int get length => _historyCache.length;
 
-  Future<void> tryUpdateDb() async {
-    final file = File("${App.dataPath}/history_temp.db");
-    if (!await file.exists()) {
-      LogManager.addLog(
-          LogLevel.info, "HistoryManager.tryUpdateDb", "db file not exist");
-      return;
+  static void _ensureHistorySchema(Database db) {
+    db.execute("""
+      create table if not exists history  (
+        target text primary key,
+        title text,
+        subtitle text,
+        cover text,
+        time int,
+        type int,
+        ep int,
+        page int,
+        readEpisode text,
+        max_page int
+      );
+    """);
+    final res = db.select("PRAGMA table_info(history);");
+    if (res.every((row) => row["name"] != "max_page")) {
+      db.execute("alter table history add column max_page int;");
     }
-    final imported = await DatabaseGateway.instance.isolateOp(file.path, (db) {
-      final histories = db.select("""
-        select * from history
-        order by time DESC;
-      """).map((element) => History.fromRow(element)).toList();
-      final images = db
-          .select("select * from image_favorites;")
-          .map((e) => ImageFavorite(e["id"], e["cover"], e["title"], e["ep"],
-              e["page"], jsonDecode(e["other"])))
-          .toList();
-      return (histories: histories, images: images);
-    });
+  }
 
-    var skips = 0;
-    for (final history in imported.histories) {
-      if (findSync(history.target) == null) {
-        await addHistory(history);
-        LogManager.addLog(
-            LogLevel.info, "HistoryManager", "merge history ${history.target}");
-      } else {
-        skips++;
-      }
+  /// Called only on a private staging copy. Preserve the original timestamp,
+  /// and never overwrite another source sharing the same legacy primary key.
+  static void mergeBackup(Database db, Database? source, List legacy) {
+    _ensureHistorySchema(db);
+    void merge(History h) {
+      db.execute("""
+        INSERT INTO history(target,title,subtitle,cover,time,type,ep,page,readEpisode,max_page)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(target) DO UPDATE SET
+          title=excluded.title, subtitle=excluded.subtitle, cover=excluded.cover,
+          time=excluded.time, ep=excluded.ep, page=excluded.page,
+          readEpisode=excluded.readEpisode, max_page=excluded.max_page
+        WHERE history.type=excluded.type AND history.time < excluded.time
+      """, [h.target, h.title, h.subtitle, h.cover, h.time.millisecondsSinceEpoch,
+        h.type.value, h.ep, h.page, h.readEpisode.join(','), h.maxPage]);
     }
-    LogManager.addLog(LogLevel.info, "HistoryManager",
-        "merge history, skipped $skips, added ${imported.histories.length - skips}");
 
-    skips = 0;
+    for (final item in legacy) {
+      merge(History.fromMap(item as Map<String, dynamic>));
+    }
+    if (source == null) return;
+    for (final row in source.select('SELECT * FROM history')) {
+      merge(History.fromRow(row));
+    }
+    if (source.select("PRAGMA table_info(image_favorites)").isEmpty) return;
+    ImageFavoriteManager.ensureTable(db);
+    for (final row in source.select('SELECT * FROM image_favorites')) {
+      final item = _imageFavoriteFromRow(row);
+      db.execute("""
+        INSERT INTO image_favorites(id,title,cover,ep,page,other)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(id,ep,page) DO NOTHING
+      """, [item.id, item.title, item.imagePath, item.ep, item.page,
+        jsonEncode(item.otherInfo)]);
+    }
+  }
+
+  Future<void> reloadAfterRestore() async {
+    _dbAvailable = true;
+    await updateCache();
     await ImageFavoriteManager.init();
-    for (final image in imported.images) {
-      if (ImageFavoriteManager.exist(image.id, image.ep, image.page)) {
-        skips++;
-      } else {
-        await ImageFavoriteManager.add(image);
-        LogManager.addLog(LogLevel.info, "HistoryManager",
-            "merge favorite image ep ${image.ep} page ${image.page} @ ${image.id}");
-      }
-    }
-    LogManager.addLog(LogLevel.info, "HistoryManager",
-        "merge favorite images, skipped $skips, added ${imported.images.length - skips}");
-    await file.delete();
+    _scheduleOhosWidgetHistorySync();
   }
 
   Future<void> init() async {
     try {
       await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-        db.execute("""
-          create table if not exists history  (
-            target text primary key,
-            title text,
-            subtitle text,
-            cover text,
-            time int,
-            type int,
-            ep int,
-            page int,
-            readEpisode text,
-            max_page int
-          );
-        """);
-        final res = db.select("PRAGMA table_info(history);");
-        if (res.every((row) => row["name"] != "max_page")) {
-          db.execute("alter table history add column max_page int;");
-        }
+        _ensureHistorySchema(db);
       });
       _dbAvailable = true;
       await updateCache();
@@ -402,17 +401,26 @@ class HistoryManager {
     if (!_ensureDbAvailable()) {
       return;
     }
+    _widgetSyncSeq++;
+    _ohosWidgetSyncDebounce?.cancel();
+    _ohosWidgetCoverDataCache.clear();
     await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("delete from history;");
     });
     await updateCache();
-    _scheduleOhosWidgetHistorySync();
+    saveData();
+    await syncOhosWidgetHistory();
   }
 
   Future<void> remove(String id) async {
     if (!_ensureDbAvailable()) {
       return;
     }
+    _widgetSyncSeq++;
+    _ohosWidgetCoverDataCache.removeWhere((key, _) {
+      final sep = key.indexOf(':');
+      return sep >= 0 && key.substring(sep + 1) == id;
+    });
     await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       db.execute("delete from history where target == ?;", [id]);
     });
@@ -421,7 +429,6 @@ class HistoryManager {
   }
 
   void _scheduleOhosWidgetHistorySync() {
-    unawaited(syncOhosWidgetHistory());
     if (!PlatformUtils.isOhos && !App.isAndroid) {
       return;
     }
@@ -432,20 +439,29 @@ class HistoryManager {
   }
 
   Future<void> syncOhosWidgetHistory() async {
+    final seq = ++_widgetSyncSeq;
     if (!_ensureDbAvailable()) {
       await OhosWidgetService.instance.updateHistorySnapshot([]);
       return;
     }
     final histories = getRecent().take(6).toList();
+    final activeKeys = histories.map(_ohosWidgetCoverCacheKey).toSet();
+    _ohosWidgetCoverDataCache
+        .removeWhere((key, _) => !activeKeys.contains(key));
     final existingCovers = _readOhosWidgetCoverSnapshotCache();
     final covers = await Future.wait(
       histories.map(
-        (history) => _buildOhosWidgetCoverData(history).timeout(
+        (history) => _buildOhosWidgetCoverData(history, seq: seq).timeout(
           const Duration(seconds: 6),
           onTimeout: () => '',
         ),
       ),
     );
+    if (seq != _widgetSyncSeq) {
+      return;
+    }
+    _ohosWidgetCoverDataCache
+        .removeWhere((key, _) => !activeKeys.contains(key));
     final items =
         List<Map<String, Object?>>.generate(histories.length, (index) {
       final history = histories[index];
@@ -477,6 +493,9 @@ class HistoryManager {
       }
     }
     await OhosWidgetService.instance.updateHistorySnapshot(items);
+    if (seq != _widgetSyncSeq) {
+      return;
+    }
     await AndroidWidgetService.instance.updateHistorySnapshot(items);
   }
 
@@ -490,7 +509,7 @@ class HistoryManager {
     return '';
   }
 
-  Future<String> _buildOhosWidgetCoverData(History history) async {
+  Future<String> _buildOhosWidgetCoverData(History history, {int? seq}) async {
     if (!PlatformUtils.isOhos && !App.isAndroid) {
       return '';
     }
@@ -522,7 +541,7 @@ class HistoryManager {
         return '';
       }
       final dataUri = await compute(_encodeOhosWidgetCoverDataUri, imageBytes);
-      if (dataUri.isNotEmpty) {
+      if (dataUri.isNotEmpty && (seq == null || seq == _widgetSyncSeq)) {
         _ohosWidgetCoverDataCache[cacheKey] = dataUri;
       }
       return dataUri;
@@ -668,16 +687,26 @@ class HistoryManager {
     });
   }
 
+  /// Waits for all queued history and image-favorite writes and checkpoints WAL.
+  Future<void> flush() async {
+    if (!_ensureDbAvailable()) {
+      return;
+    }
+    await DatabaseGateway.instance.checkpoint(_dbPath);
+  }
+
   /// 获取最近一周的阅读数据, 用于生成图表, List中的元素是当天阅读的漫画数量
   List<int> getWeekData(int days) {
-    final start = DateTime.now().add(Duration(days: 1 - days));
-    final histories = _historyCache.values
-        .where((history) => history.time.isAfter(start))
-        .toList()
-      ..sort((a, b) => a.time.compareTo(b.time));
+    if (days <= 0) return const [];
+    final now = DateTime.now();
+    final todayUtc = DateTime.utc(now.year, now.month, now.day);
+    final startUtc = todayUtc.subtract(Duration(days: days - 1));
     final data = List<int>.filled(days, 0);
-    for (final history in histories) {
-      final index = DateTime.now().difference(history.time).inDays;
+    for (final history in _historyCache.values) {
+      final dateUtc =
+          DateTime.utc(history.time.year, history.time.month, history.time.day);
+      if (dateUtc.isBefore(startUtc)) continue;
+      final index = todayUtc.difference(dateUtc).inDays;
       if (index >= 0 && index < data.length) {
         data[index]++;
       }

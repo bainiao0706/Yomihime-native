@@ -61,7 +61,7 @@ class AnimatedImage extends StatefulWidget {
 
   final bool isAntiAlias;
 
-  static void clear() => _AnimatedImageState.clear();
+  static void clear() {}
 
   @override
   State<AnimatedImage> createState() => _AnimatedImageState();
@@ -79,10 +79,6 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
   Object? _lastException;
   ImageStreamCompleterHandle? _completerHandle;
 
-  static final Map<int, Size> _cache = {};
-
-  static clear() => _cache.clear();
-
   @override
   void initState() {
     super.initState();
@@ -92,7 +88,6 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
 
   @override
   void dispose() {
-    assert(_imageStream != null);
     WidgetsBinding.instance.removeObserver(this);
     _stopListeningToStream();
     _completerHandle?.dispose();
@@ -163,6 +158,7 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
         _handleImageFrame,
         onChunk: _handleImageChunk,
         onError: (Object error, StackTrace? stackTrace) {
+          if (!mounted) return;
           setState(() {
             _lastException = error;
           });
@@ -173,6 +169,10 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
   }
 
   void _handleImageFrame(ImageInfo imageInfo, bool synchronousCall) {
+    if (!mounted) {
+      imageInfo.dispose();
+      return;
+    }
     setState(() {
       _replaceImage(info: imageInfo);
       _loadingProgress = null;
@@ -183,6 +183,7 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
   }
 
   void _handleImageChunk(ImageChunkEvent event) {
+    if (!mounted) return;
     setState(() {
       _loadingProgress = event;
       _lastException = null;
@@ -208,14 +209,12 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
     }
 
     if (!widget.gaplessPlayback) {
-      setState(() { _replaceImage(info: null); });
+      _replaceImage(info: null);
     }
 
-    setState(() {
-      _loadingProgress = null;
-      _frameNumber = null;
-      _wasSynchronouslyLoaded = false;
-    });
+    _loadingProgress = null;
+    _frameNumber = null;
+    _wasSynchronouslyLoaded = false;
 
     _imageStream = newStream;
     if (_isListeningToStream) {
@@ -274,7 +273,8 @@ class _AnimatedImageState extends State<AnimatedImage> with WidgetsBindingObserv
         color: widget.color,
         opacity: widget.opacity,
         colorBlendMode: widget.colorBlendMode,
-        fit: appdata.settings[66] == "0" ? BoxFit.cover : BoxFit.contain,
+        fit: widget.fit ??
+            (appdata.settings[66] == "0" ? BoxFit.cover : BoxFit.contain),
         alignment: widget.alignment,
         repeat: widget.repeat,
         centerSlice: widget.centerSlice,

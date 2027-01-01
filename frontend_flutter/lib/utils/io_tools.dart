@@ -1,12 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'package:sqlite3/sqlite3.dart' show sqlite3, OpenMode;
+import 'package:synchronized/synchronized.dart';
 
 import 'package:file_picker/file_picker.dart';
 //import 'package:file_picker_ohos/file_picker_ohos.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_file_dialog/flutter_file_dialog.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
@@ -26,27 +29,48 @@ import 'package:pica_comic/utils/io_extensions.dart';
 import 'package:pica_comic/utils/zip_utils.dart';
 
 import '../foundation/app.dart';
+import 'backup_files.dart';
+
+export 'backup_files.dart' show copyDirectory;
 
 Future<double> getFolderSize(Directory path) async {
   double total = 0;
-  for (var f in path.listSync(recursive: true)) {
-    if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.file) {
-      total += File(f.path).lengthSync() / 1024 / 1024;
+  if (!path.existsSync()) return 0;
+  try {
+    for (var f in path.listSync(recursive: true, followLinks: false)) {
+      try {
+        if (FileSystemEntity.typeSync(f.path, followLinks: false) ==
+            FileSystemEntityType.file) {
+          total += File(f.path).lengthSync() / 1024 / 1024;
+        }
+      } catch (_) {}
     }
+  } catch (e, s) {
+    Log.error('IO', 'Failed to compute folder size for ${path.path}: $e\n$s');
   }
   return total;
 }
 
 Future<bool> exportComic(String id, String name,
     [List<String>? epNames]) async {
+  Directory? tempDir;
+  File? zipFile;
   try {
     name = sanitizeFileName(name, maxLength: 251);
+    final basePath = downloadManager.path;
+    if (basePath == null || basePath.isEmpty) {
+      return false;
+    }
+    tempDir = await Directory(basePath).createTemp('.export_comic_');
+    final outputPath = p.join(tempDir.path, '$name.zip');
+    zipFile = File(outputPath);
     var data = ExportComicData(
       id,
-      downloadManager.path!,
+      basePath,
       name,
       epNames,
       downloadManager.getDirectory(id),
+      outputPath: outputPath,
     );
     var res = await compute(runningExportComic, data);
     if (!res) {
@@ -57,11 +81,10 @@ Future<bool> exportComic(String id, String name,
       await FilePicker.platform.saveFile(
         fileName: '$name.zip',
         type: FileType.any,
-        bytes: await File('${data.path}$pathSep$name.zip').readAsBytes(),
+        bytes: await zipFile.readAsBytes(),
       );
     } else if (App.isMobile) {
-      var params =
-          SaveFileDialogParams(sourceFilePath: '${data.path}$pathSep$name.zip');
+      var params = SaveFileDialogParams(sourceFilePath: outputPath);
       await FlutterFileDialog.saveFile(params: params);
     } else {
       final FileSaveLocation? result =
@@ -69,46 +92,75 @@ Future<bool> exportComic(String id, String name,
 
       if (result != null) {
         const String mimeType = 'application/zip';
-        final XFile textFile =
-            XFile('${data.path}$pathSep$name.zip', mimeType: mimeType);
+        final XFile textFile = XFile(outputPath, mimeType: mimeType);
         await textFile.saveTo(result.path);
       }
     }
 
-    var file = File('${data.path}$pathSep$name.zip');
-    file.delete();
     return true;
-  } catch (e) {
+  } catch (e, s) {
+    Log.error('exportComic', '$e\n$s');
     return false;
+  } finally {
+    if (zipFile != null) {
+      try {
+        if (await zipFile.exists()) {
+          await zipFile.delete();
+        }
+      } catch (e, s) {
+        Log.error('exportComic', 'Failed to delete temp zip: $e\n$s');
+      }
+    }
+    if (tempDir != null) {
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (e, s) {
+        Log.error('exportComic', 'Failed to delete temp dir: $e\n$s');
+      }
+    }
   }
 }
 
 Future<bool> exportComics(List<DownloadedItem> comics) async {
+  if (comics.isEmpty) return false;
+  Directory? tempDir;
+  File? zipFile;
   try {
+    final basePath = downloadManager.path;
+    if (basePath == null || basePath.isEmpty) {
+      return false;
+    }
+    tempDir = await Directory(basePath).createTemp('.export_comics_');
+    final outputPath = p.join(tempDir.path, 'comics.zip');
+    zipFile = File(outputPath);
     var exportDatas = <ExportComicData>[];
     for (var comic in comics) {
       var id = comic.id;
       var name = sanitizeFileName(comic.name);
-      var path = downloadManager.path;
       var epNames = comic.eps;
       exportDatas.add(ExportComicData(
         id,
-        path!,
+        basePath,
         name,
         epNames,
         downloadManager.getDirectory(id),
+        outputPath: exportDatas.isEmpty ? outputPath : null,
       ));
     }
-    await Isolate.run(() => runningExportComics(exportDatas));
+    final ok = await Isolate.run(() => runningExportComics(exportDatas));
+    if (!ok) {
+      return false;
+    }
     if (PlatformUtils.isOhos) {
       await FilePicker.platform.saveFile(
         fileName: 'comics.zip',
         type: FileType.any,
-        bytes: await File('${downloadManager.path}/comics.zip').readAsBytes(),
+        bytes: await zipFile.readAsBytes(),
       );
     } else if (App.isMobile) {
-      var params = SaveFileDialogParams(
-          sourceFilePath: '${downloadManager.path}/comics.zip');
+      var params = SaveFileDialogParams(sourceFilePath: outputPath);
       await FlutterFileDialog.saveFile(params: params);
     } else {
       final FileSaveLocation? result =
@@ -116,35 +168,54 @@ Future<bool> exportComics(List<DownloadedItem> comics) async {
 
       if (result != null) {
         const String mimeType = 'application/zip';
-        final XFile textFile =
-            XFile('${downloadManager.path}/comics.zip', mimeType: mimeType);
+        final XFile textFile = XFile(outputPath, mimeType: mimeType);
         await textFile.saveTo(result.path);
       }
     }
-    var file = File('${downloadManager.path}/comics.zip');
-    if (file.existsSync()) {
-      file.delete();
-    }
     return true;
-  } catch (e) {
+  } catch (e, s) {
+    Log.error('exportComics', '$e\n$s');
     return false;
+  } finally {
+    if (zipFile != null) {
+      try {
+        if (await zipFile.exists()) {
+          await zipFile.delete();
+        }
+      } catch (e, s) {
+        Log.error('exportComics', 'Failed to delete temp zip: $e\n$s');
+      }
+    }
+    if (tempDir != null) {
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (e, s) {
+        Log.error('exportComics', 'Failed to delete temp dir: $e\n$s');
+      }
+    }
   }
 }
 
 Future<bool> exportPdf(String pdfPath) async {
   try {
+    var saved = false;
+    final pdfFile = File(pdfPath);
     if (PlatformUtils.isOhos) {
-      await FilePicker.platform.saveFile(
-        fileName: File(pdfPath).name,
+      final savedPath = await FilePicker.platform.saveFile(
+        fileName: pdfFile.name,
         type: FileType.any,
-        bytes: await File(pdfPath).readAsBytes(),
+        bytes: await pdfFile.readAsBytes(),
       );
+      saved = savedPath != null && savedPath.isNotEmpty;
     } else if (App.isMobile) {
       var params = SaveFileDialogParams(sourceFilePath: pdfPath);
-      await FlutterFileDialog.saveFile(params: params);
+      final savedPath = await FlutterFileDialog.saveFile(params: params);
+      saved = savedPath != null && savedPath.isNotEmpty;
     } else {
       final FileSaveLocation? result = await getSaveLocation(
-        suggestedName: File(pdfPath).name,
+        suggestedName: pdfFile.name,
         acceptedTypeGroups: [
           const XTypeGroup(label: 'pdf', extensions: ['pdf'])
         ],
@@ -154,13 +225,21 @@ Future<bool> exportPdf(String pdfPath) async {
         const String mimeType = 'application/pdf';
         final XFile textFile = XFile(pdfPath, mimeType: mimeType);
         await textFile.saveTo(result.path);
+        saved = true;
       }
     }
-    if (File(pdfPath).existsSync()) {
-      File(pdfPath).delete();
+    if (saved) {
+      try {
+        if (await pdfFile.exists()) {
+          await pdfFile.delete();
+        }
+      } catch (e, s) {
+        Log.error('exportPdf', 'Failed to delete exported pdf: $e\n$s');
+      }
     }
-    return true;
-  } catch (e) {
+    return saved;
+  } catch (e, s) {
+    Log.error('exportPdf', '$e\n$s');
     return false;
   }
 }
@@ -171,64 +250,35 @@ class ExportComicData {
   String name;
   String directory;
   List<String>? epNames;
+  String? outputPath;
 
-  ExportComicData(this.id, this.path, this.name, this.epNames, this.directory);
+  ExportComicData(
+    this.id,
+    this.path,
+    this.name,
+    this.epNames,
+    this.directory, {
+    this.outputPath,
+  });
 }
 
 Future<bool> runningExportComic(ExportComicData data) async {
-  final fileName = '${data.path}/${data.name}.zip';
+  final fileName = data.outputPath ?? '${data.path}/${data.name}.zip';
   try {
     final path = Directory("${data.path}/${data.directory}");
     var zipFile = createZipWriter(fileName);
-    String? currentDirName;
-
-    void walk(String path) {
-      for (var entry in Directory(path).listSync()) {
-        if (entry is Directory) {
-          var index = int.parse(entry.name) - 1;
-          currentDirName = sanitizeFileName(
-              data.epNames?.elementAtOrNull(index) ?? "Chapter ${index + 1}");
-          walk(entry.path);
-        } else {
-          var filePathInZip = sanitizeFileName(data.name);
-          if (currentDirName != null) {
-            filePathInZip += "/$currentDirName";
-          }
-          filePathInZip += "/${entry.name}";
-          zipFile.addFile(filePathInZip, entry.path);
-        }
-      }
-    }
-
-    walk(path.path);
-    zipFile.close();
-    return true;
-  } catch (e, s) {
-    LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
-    return false;
-  }
-}
-
-Future<bool> runningExportComics(List<ExportComicData> datas) async {
-  try {
-    var result = "${datas.first.path}/comics.zip";
-    if (File(result).existsSync()) {
-      File(result).deleteSync();
-    }
-    var zipFile = createZipWriter(result);
-    for (var data in datas) {
-      final directory = Directory('${data.path}/${data.directory}');
-
-      String? currentDirName;
-
-      void walk(String path) {
-        for (var entry in Directory(path).listSync()) {
+    try {
+      void walk(String path, [String? currentDirName]) {
+        for (var entry in Directory(path).listSync(followLinks: false)) {
+          if (entry is Link) continue;
           if (entry is Directory) {
-            var index = int.parse(entry.name) - 1;
-            currentDirName = sanitizeFileName(
-                data.epNames?.elementAtOrNull(index) ?? "Chapter ${index + 1}");
-            walk(entry.path);
-          } else {
+            final parsedIndex = int.tryParse(entry.name);
+            final index = parsedIndex != null ? parsedIndex - 1 : -1;
+            final nextDirName = sanitizeFileName(
+                (index >= 0 ? data.epNames?.elementAtOrNull(index) : null) ??
+                    (index >= 0 ? "Chapter ${index + 1}" : entry.name));
+            walk(entry.path, nextDirName);
+          } else if (entry is File) {
             var filePathInZip = sanitizeFileName(data.name);
             if (currentDirName != null) {
               filePathInZip += "/$currentDirName";
@@ -239,9 +289,55 @@ Future<bool> runningExportComics(List<ExportComicData> datas) async {
         }
       }
 
-      walk(directory.path);
+      walk(path.path);
+    } finally {
+      zipFile.close();
     }
-    zipFile.close();
+    return true;
+  } catch (e, s) {
+    LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
+    return false;
+  }
+}
+
+Future<bool> runningExportComics(List<ExportComicData> datas) async {
+  if (datas.isEmpty) return false;
+  try {
+    var result = datas.first.outputPath ?? "${datas.first.path}/comics.zip";
+    if (File(result).existsSync()) {
+      File(result).deleteSync();
+    }
+    var zipFile = createZipWriter(result);
+    try {
+      for (var data in datas) {
+        final directory = Directory('${data.path}/${data.directory}');
+
+        void walk(String path, [String? currentDirName]) {
+          for (var entry in Directory(path).listSync(followLinks: false)) {
+            if (entry is Link) continue;
+            if (entry is Directory) {
+              final parsedIndex = int.tryParse(entry.name);
+              final index = parsedIndex != null ? parsedIndex - 1 : -1;
+              final nextDirName = sanitizeFileName(
+                  (index >= 0 ? data.epNames?.elementAtOrNull(index) : null) ??
+                      (index >= 0 ? "Chapter ${index + 1}" : entry.name));
+              walk(entry.path, nextDirName);
+            } else if (entry is File) {
+              var filePathInZip = sanitizeFileName(data.name);
+              if (currentDirName != null) {
+                filePathInZip += "/$currentDirName";
+              }
+              filePathInZip += "/${entry.name}";
+              zipFile.addFile(filePathInZip, entry.path);
+            }
+          }
+        }
+
+        walk(directory.path);
+      }
+    } finally {
+      zipFile.close();
+    }
     return true;
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
@@ -251,52 +347,6 @@ Future<bool> runningExportComics(List<ExportComicData> datas) async {
 
 Future<void> eraseCache() async {
   return CacheManager().clear();
-}
-
-Future<void> copyDirectory(Directory source, Directory destination) async {
-  try {
-    List<FileSystemEntity> contents = source.listSync();
-    for (FileSystemEntity content in contents) {
-      String newPath = destination.path +
-          Platform.pathSeparator +
-          content.path.split(Platform.pathSeparator).last;
-
-      if (content is File) {
-        content.copySync(newPath);
-      } else if (content is Directory) {
-        Directory newDirectory = Directory(newPath);
-        newDirectory.createSync();
-        copyDirectory(content.absolute, newDirectory.absolute);
-      }
-    }
-  } catch (e, s) {
-    LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
-    rethrow;
-  }
-}
-
-/// move all files and directories from source to destination
-Future<void> moveDirectory(Directory source, Directory destination) async {
-  try {
-    source = source.absolute;
-    destination = destination.absolute;
-    List<FileSystemEntity> contents = source.listSync();
-    for (FileSystemEntity content in contents) {
-      if (content is File) {
-        await content
-            .rename(destination.path + Platform.pathSeparator + content.name);
-      } else if (content is Directory) {
-        Directory newDirectory =
-            Directory(destination.path + Platform.pathSeparator + content.name);
-        newDirectory.createSync(recursive: true);
-        await moveDirectory(content, newDirectory);
-      }
-    }
-    await source.deleteIgnoreError(recursive: true);
-  } catch (e, s) {
-    LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
-    rethrow;
-  }
 }
 
 ///检查下载目录是否可用, 不可用则重置
@@ -320,12 +370,26 @@ Future<void> checkDownloadPath() async {
 
 Future<String?> _exportData(String path, String appdataString,
     String? downloadPath, String outPath) async {
-  var encode = createPortableZipWriter(outPath);
+  final scratch = p.dirname(outPath);
+  final encode = createPortableZipWriter(outPath);
   try {
+    void addDatabase(String name, File source) {
+      final copy = p.join(scratch, p.basename(name));
+      snapshotDatabase(source.path, copy);
+      encode.addFile(name, copy);
+    }
+
     void addDirectoryToZip(Directory directory, String zipPath) {
-      for (final entry in directory.listSync()) {
+      for (final entry in directory.listSync(followLinks: false)) {
+        if (p.equals(entry.path, scratch) || p.isWithin(scratch, entry.path)) continue;
         if (entry is File) {
-          encode.addFile('$zipPath/${entry.name}', entry.path);
+          if (zipPath == 'download' && entry.name == 'download.db') {
+            addDatabase('download/download.db', entry);
+          } else if (zipPath != 'download' ||
+              !const {'download.db-wal', 'download.db-shm', 'download.db-journal'}
+                  .contains(entry.name)) {
+            encode.addFile('$zipPath/${entry.name}', entry.path);
+          }
         } else if (entry is Directory) {
           addDirectoryToZip(entry, '$zipPath/${entry.name}');
         }
@@ -334,7 +398,7 @@ Future<String?> _exportData(String path, String appdataString,
 
     void addOptionalDirectoryWithMarker(String name) {
       final directory = Directory("$path$pathSep$name");
-      final marker = File("$path$pathSep$name.marker");
+      final marker = File(p.join(scratch, "$name.marker"));
       if (directory.existsSync()) {
         marker.writeAsStringSync("");
         encode.addFile(marker.name, marker.path);
@@ -342,145 +406,89 @@ Future<String?> _exportData(String path, String appdataString,
       }
     }
 
-    var filePath = "$path${pathSep}appdata";
-    var file = File(filePath);
-    if (file.existsSync()) {
-      file.deleteSync();
+    final file = File(p.join(scratch, 'appdata'))..writeAsStringSync(appdataString);
+    encode.addFile('appdata', file.path);
+    for (final name in [
+      'local_favorite.db', 'history.db', 'image_translation.db',
+      'details_cache.db', 'local_comic_folders.json', 'local_add_comic_ui.json', 'cookies.db',
+    ]) {
+      final item = File(p.join(path, name));
+      if (!item.existsSync()) continue;
+      if (name.endsWith('.db')) {
+        addDatabase(name, item);
+      } else {
+        encode.addFile(name, item.path);
+      }
     }
-    file.createSync();
-    file.writeAsStringSync(appdataString);
-    encode.addFile(file.uri.pathSegments.last, file.path);
-    var localFavorite = File("$path${pathSep}local_favorite.db");
-    var history = File("$path${pathSep}history.db");
-    var translationStore = File("$path${pathSep}image_translation.db");
-    var detailsCache = File("$path${pathSep}details_cache.db");
-    var localComicFolders = File("$path${pathSep}local_comic_folders.json");
-    var localAddComicUi = File("$path${pathSep}local_add_comic_ui.json");
-    var localAddComic = Directory("$path${pathSep}local_add_comic");
-    var localAddComicMarker = File("$path${pathSep}local_add_comic.marker");
-    if (!localFavorite.existsSync()) {
-      localFavorite.createSync();
-    }
-    if (!history.existsSync()) {
-      history.createSync();
-    }
-    if (!localComicFolders.existsSync()) {
-      localComicFolders.createSync();
-      localComicFolders.writeAsStringSync("[]");
-    }
-    if (!localAddComicUi.existsSync()) {
-      localAddComicUi.createSync();
-      localAddComicUi.writeAsStringSync("{}");
-    }
-    encode.addFile(
-        localFavorite.name, localFavorite.path.replaceAll("\\", "/"));
-    encode.addFile(history.name, history.path);
-    if (translationStore.existsSync()) {
-      encode.addFile(translationStore.name, translationStore.path);
-    }
-    if (detailsCache.existsSync()) {
-      encode.addFile(detailsCache.name, detailsCache.path);
-    }
-    encode.addFile(localComicFolders.name, localComicFolders.path);
-    encode.addFile(localAddComicUi.name, localAddComicUi.path);
-    encode.addFile('cookies.db', "$path/cookies.db");
-    await for (var entry in Directory("$path/comic_source").list()) {
-      if (entry is File) {
+    final sources = Directory(p.join(path, 'comic_source'));
+    if (sources.existsSync()) {
+      for (final entry in sources.listSync(followLinks: false).whereType<File>()) {
         encode.addFile('comic_source/${entry.name}', entry.path);
       }
     }
-    if (localAddComic.existsSync()) {
-      localAddComicMarker.writeAsStringSync("");
-      encode.addFile(localAddComicMarker.name, localAddComicMarker.path);
-      addDirectoryToZip(localAddComic, 'local_add_comic');
+    for (final name in ['local_add_comic', 'chapter_comments', 'comic_comments']) {
+      addOptionalDirectoryWithMarker(name);
     }
-    addOptionalDirectoryWithMarker('chapter_comments');
-    addOptionalDirectoryWithMarker('comic_comments');
     if (downloadPath != null) {
-      downloadPath = downloadPath.replaceAll('\\', '/');
-      var sourceFolder =
-          downloadPath.substring(0, downloadPath.lastIndexOf('/'));
-      void walk(String path) {
-        for (var entry in Directory(path).listSync()) {
-          if (entry is Directory) {
-            walk(entry.path);
-          } else {
-            var filePathInZip = entry.path.replaceFirst(sourceFolder, "");
-            if (filePathInZip.startsWith('/') ||
-                filePathInZip.startsWith('\\')) {
-              filePathInZip = filePathInZip.substring(1);
-            }
-            encode.addFile(filePathInZip, entry.path);
-          }
-        }
+      final downloadDir = Directory(downloadPath);
+      if (downloadDir.existsSync()) {
+        addDirectoryToZip(downloadDir, 'download');
       }
-
-      walk(downloadPath);
     }
     return null;
   } catch (e) {
     return e.toString();
   } finally {
-    final localAddComicMarker = File("$path${pathSep}local_add_comic.marker");
-    if (localAddComicMarker.existsSync()) {
-      localAddComicMarker.deleteSync();
-    }
-    for (final markerName in [
-      'chapter_comments.marker',
-      'comic_comments.marker'
-    ]) {
-      final marker = File("$path$pathSep$markerName");
-      if (marker.existsSync()) {
-        marker.deleteSync();
-      }
-    }
     encode.close();
   }
 }
 
-Future<String> exportDataToFile(bool includeDownload, String outPath) async {
-  var path = App.dataPath;
+// Keep file replacement and archive reads mutually exclusive, without
+// blocking unrelated database activity for the duration of ZIP compression.
+final _backupLock = Lock();
+
+Future<String> exportDataToFile(bool includeDownload, String outPath,
+    {String? syncVersion}) =>
+    _backupLock.synchronized(
+        () => _writeBackup(includeDownload, outPath, syncVersion));
+
+Future<String> _writeBackup(
+    bool includeDownload, String outPath, String? syncVersion) async {
+  final path = App.dataPath;
+  final output = File(outPath).absolute;
+  await output.parent.create(recursive: true);
+  final stage = await output.parent.createTemp('.export-');
   try {
-    var appdataString = const JsonEncoder().convert(appdata.toJson());
+    final snapshot = appdata.toJson();
+    if (syncVersion != null) (snapshot['settings'] as List)[46] = syncVersion;
+    final appdataString = jsonEncode(snapshot);
+    final archive = File(p.join(stage.path, 'backup.picadata'));
     var downloadPath = includeDownload ? DownloadManager().path : null;
-    var translationStorePath = "$path${pathSep}image_translation.db";
-    if (File(translationStorePath).existsSync()) {
-      try {
-        await DatabaseGateway.instance.isolateOp(translationStorePath, (db) {
-          db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
-        });
-      } catch (e, s) {
-        Log.warning('Export Data', 'Failed to checkpoint translations: $e\n$s');
-      }
-    }
-    var detailsCachePath = "$path${pathSep}details_cache.db";
-    if (File(detailsCachePath).existsSync()) {
-      try {
-        await DatabaseGateway.instance.isolateOp(detailsCachePath, (db) {
-          db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
-        });
-      } catch (e, s) {
-        Log.warning('Export Data', 'Failed to checkpoint details cache: $e\n$s');
-      }
-    }
+    await HistoryManager.cache?.flush();
+    await LocalFavoritesManager.cache?.flush();
+    if (TranslationStore().isInitialized) await TranslationStore().flush();
     var res = await compute<List<String?>, String?>(
         (message) =>
             _exportData(message[0]!, message[1]!, message[2], message[3]!),
-        [path, appdataString, downloadPath, outPath]);
+        [path, appdataString, downloadPath, archive.path]);
 
     if (res != null) {
       throw Exception(res);
     }
+    await archive.rename(output.path);
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
     rethrow;
+  } finally {
+    await stage.deleteIgnoreError(recursive: true);
   }
   return outPath;
 }
 
 Future<bool> runExportData(bool includeDownload) async {
+  LoadingDialogController? dialog;
+  var outPath = '${App.cachePath}/userdata.picadata';
   try {
-    var outPath = '${App.cachePath}/userdata.picadata';
     if (App.isDesktop) {
       final FileSaveLocation? result =
           await getSaveLocation(suggestedName: 'userData.picadata');
@@ -489,16 +497,15 @@ Future<bool> runExportData(bool includeDownload) async {
       }
       outPath = result.path;
     }
-    if (await File(outPath).exists()) {
-      await File(outPath).delete();
+    final ctx = App.globalContext;
+    if (ctx != null && ctx.mounted) {
+      dialog = showLoadingDialog(
+        ctx,
+        barrierDismissible: false,
+        allowCancel: false,
+      );
     }
     await exportDataToFile(includeDownload, outPath);
-
-    var dialog = showLoadingDialog(
-      App.globalContext!,
-      barrierDismissible: false,
-      allowCancel: false,
-    );
 
     if (PlatformUtils.isOhos) {
       await downloadManager.init();
@@ -512,276 +519,312 @@ Future<bool> runExportData(bool includeDownload) async {
         targetFile = File("$downloadPath/userData_$timestamp.picadata");
       }
       await File(outPath).copy(targetFile.path);
-      await File(outPath).delete();
+      try {
+        await File(outPath).delete();
+      } catch (e, s) {
+        Log.error('runExportData', 'Failed to delete temp export file: $e\n$s');
+      }
     } else if (App.isMobile) {
       var params = SaveFileDialogParams(sourceFilePath: outPath);
       await FlutterFileDialog.saveFile(params: params);
-      File(outPath).delete();
+      try {
+        final tempFile = File(outPath);
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+      } catch (e, s) {
+        Log.error('runExportData', 'Failed to delete temp export file: $e\n$s');
+      }
     }
-
-    dialog.close();
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
     return false;
+  } finally {
+    dialog?.close();
   }
   return true;
 }
 
-/// import data, filePath is used for webdav
-Future<bool> importData([String? filePath]) async {
-  final enableCheck = filePath != null;
-  var path = (await getApplicationSupportDirectory()).path;
-  if (filePath == null) {
-    if (PlatformUtils.isOhos) {
-      try {
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.custom,
-          allowedExtensions: const ['picadata'],
-          allowMultiple: false,
-          withData: true,
-        );
-        if (result != null && result.files.isNotEmpty) {
-          final picked = result.files.first;
-          filePath = picked.path;
-          if ((filePath == null || filePath.isEmpty) &&
-              picked.bytes != null &&
-              picked.bytes!.isNotEmpty) {
-            final temp = File(
-                '$path${pathSep}picked_${DateTime.now().millisecondsSinceEpoch}.picadata');
-            temp.writeAsBytesSync(picked.bytes!);
-            filePath = temp.path;
-            LogManager.addLog(LogLevel.info, "importData",
-                "OHOS picker fallback: wrote bytes to $filePath");
+bool _importing = false;
+
+Future<({String root, Map<String, dynamic> settings})> _prepareImport(
+    (String, String) paths) async {
+  await extractZipFile(paths.$1, paths.$2);
+  final root = backupRoot(Directory(paths.$2));
+  return (root: root.path, settings: readBackupSettings(root));
+}
+
+/// Merge in private files. The caller holds the database queue until all
+/// replacements commit or roll back, so a local write cannot be overwritten.
+List<String> stageBackupDatabases(
+    (String, String, String, List) args) {
+  final (live, root, stage, history) = args;
+  final result = <String>[];
+  final legacy = File(p.join(root, 'localFavorite'));
+  for (final name in ['local_favorite.db', 'history.db', 'image_translation.db']) {
+    final replace = name == 'local_favorite.db' && legacy.existsSync();
+    final input = replace ? legacy : File(p.join(root, name));
+    if (!input.existsSync() && !(name == 'history.db' && history.isNotEmpty)) {
+      continue;
+    }
+    final target = p.join(stage, name);
+    final current = p.join(live, name);
+    if (File(current).existsSync()) snapshotDatabase(current, target);
+    final db = sqlite3.open(target);
+    try {
+      db.execute('PRAGMA journal_mode=DELETE');
+      if (name == 'local_favorite.db') {
+        LocalFavoritesManager.mergeBackup(db, input.path, legacy: replace);
+      } else {
+        final src = input.existsSync()
+            ? openSqliteDatabase(input.path, mode: OpenMode.readOnly)
+            : null;
+        try {
+          if (name == 'history.db') {
+            db.execute('BEGIN');
+            HistoryManager.mergeBackup(db, src, history);
+            db.execute('COMMIT');
+          } else {
+            TranslationStore.mergeBackup(db, src!);
           }
+        } finally {
+          src?.dispose();
         }
-      } catch (e, s) {
-        LogManager.addLog(
-            LogLevel.error, "importData", "OHOS file picker failed: $e\n$s");
+      }
+      if (db.select('PRAGMA quick_check(1)').first[0] != 'ok') {
+        throw FormatException('Invalid merged database: $name');
+      }
+    } finally {
+      db.dispose();
+    }
+    result.add(name);
+  }
+  return result;
+}
+
+Future<bool> importData([String? filePath, int? syncVersion, bool force = false]) {
+  if (_importing) return Future.value(false);
+  return _backupLock.synchronized(() => _restoreBackup(filePath, syncVersion, force));
+}
+
+Future<bool> _restoreBackup(String? filePath, int? syncVersion, bool force) async {
+  final enableCheck = filePath != null && !force;
+  var path = App.dataPath;
+  String? ohosTempFilePath;
+  try {
+    if (filePath == null) {
+      if (PlatformUtils.isOhos) {
+        try {
+          final result = await FilePicker.platform.pickFiles(
+            type: FileType.custom,
+            allowedExtensions: const ['picadata'],
+            allowMultiple: false,
+            withData: true,
+          );
+          if (result != null && result.files.isNotEmpty) {
+            final picked = result.files.first;
+            filePath = picked.path;
+            if ((filePath == null || filePath.isEmpty) &&
+                picked.bytes != null &&
+                picked.bytes!.isNotEmpty) {
+              final temp = File(
+                  '$path${pathSep}picked_${DateTime.now().millisecondsSinceEpoch}.picadata');
+              temp.writeAsBytesSync(picked.bytes!);
+              ohosTempFilePath = temp.path;
+              filePath = temp.path;
+              LogManager.addLog(LogLevel.info, "importData",
+                  "OHOS picker fallback: wrote bytes to $filePath");
+            }
+          }
+        } catch (e, s) {
+          LogManager.addLog(
+              LogLevel.error, "importData", "OHOS file picker failed: $e\n$s");
+        }
+        if (filePath == null) {
+          return false;
+        }
+      }
+      if (filePath == null && App.isMobile) {
+        var params = const OpenFileDialogParams();
+        filePath = await FlutterFileDialog.pickFile(params: params);
+      } else if (filePath == null && !PlatformUtils.isOhos) {
+        const XTypeGroup typeGroup = XTypeGroup(
+          label: 'data',
+        );
+        final XFile? file =
+            await openFile(acceptedTypeGroups: <XTypeGroup>[typeGroup]);
+        filePath = file?.path;
       }
       if (filePath == null) {
+        LogManager.addLog(LogLevel.error, "importData", "filePath is null");
         return false;
       }
     }
-    if (filePath == null && App.isMobile) {
-      var params = const OpenFileDialogParams();
-      filePath = await FlutterFileDialog.pickFile(params: params);
-    } else if (filePath == null && !PlatformUtils.isOhos) {
-      const XTypeGroup typeGroup = XTypeGroup(
-        label: 'data',
-      );
-      final XFile? file =
-          await openFile(acceptedTypeGroups: <XTypeGroup>[typeGroup]);
-      filePath = file?.path;
-    }
-    if (filePath == null) {
-      LogManager.addLog(LogLevel.error, "importData", "filePath is null");
-      return false;
-    }
-  }
-  try {
-    final pickedFile = File(filePath);
-    final exists = pickedFile.existsSync();
-    final size = exists ? pickedFile.lengthSync() : 0;
-    LogManager.addLog(LogLevel.info, "importData",
-        "准备导入: $filePath, 存在=$exists, 大小=${size}B");
-    if (!exists || size == 0) {
-      LogManager.addLog(LogLevel.error, "importData", "选中的备份文件不存在或大小为0");
-      return false;
-    }
-    final raf = pickedFile.openSync();
     try {
-      final header = raf.readSync(4);
+      final pickedFile = File(filePath);
+      final exists = pickedFile.existsSync();
+      final size = exists ? pickedFile.lengthSync() : 0;
       LogManager.addLog(LogLevel.info, "importData",
-          "文件头: ${header.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}");
-    } finally {
-      raf.closeSync();
+          "准备导入: $filePath, 存在=$exists, 大小=${size}B");
+      if (!exists || size == 0) {
+        LogManager.addLog(LogLevel.error, "importData", "选中的备份文件不存在或大小为0");
+        return false;
+      }
+      final raf = pickedFile.openSync();
+      try {
+        final header = raf.readSync(4);
+        LogManager.addLog(LogLevel.info, "importData",
+            "文件头: ${header.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}");
+      } finally {
+        raf.closeSync();
+      }
+    } catch (e, s) {
+      LogManager.addLog(
+          LogLevel.error, "importData", "检查备份文件出错: $e\n$s\n路径: $filePath");
+      return false;
     }
-  } catch (e, s) {
-    LogManager.addLog(
-        LogLevel.error, "importData", "检查备份文件出错: $e\n$s\n路径: $filePath");
-    return false;
-  }
-  SingleInstanceCookieJar.instance?.dispose();
-  DownloadManager().dispose();
-  ComicDetailsCache().close();
-  String data = '';
-  try {
-    data = await compute<List<String>, String>((data) async {
-      var path = data[0];
-      await extractZipFile(data[1], "$path/dataTemp");
-      _flattenExtractedRoot("$path/dataTemp");
-      var downloadPath = Directory(data[2]);
-      List<FileSystemEntity> contents = Directory("$path/dataTemp").listSync();
-      const knownDirectories = {
-        "comic_source",
-        "download",
-        "local_add_comic",
-        "chapter_comments",
-        "comic_comments",
-      };
-      for (FileSystemEntity item in contents) {
-        if (item is Directory) {
-          if (!knownDirectories.contains(item.name) &&
-              !Directory('$path/dataTemp/download').existsSync()) {
-            item.renameSync('$path/dataTemp/download');
-          }
-        }
+    if (_importing) return false;
+    _importing = true;
+    Directory? staging;
+    var paused = false;
+    var reloadSources = false;
+    final transaction = BackupFileTransaction();
+    var committed = false;
+    try {
+      staging = await Directory(path).createTemp('.import-');
+      final prepared = await compute(_prepareImport, (filePath, staging.path));
+      final json = prepared.settings;
+      final settings = json['settings'] as List;
+      // Older clients wrote the previous version inside the new archive.
+      if (syncVersion != null && settings.length > 46) {
+        settings[46] = syncVersion.toString();
       }
-      final appdataFile = File("$path/dataTemp/appdata");
-      if (!appdataFile.existsSync()) {
-        final dir = Directory("$path/dataTemp");
-        final entries = dir.listSync(recursive: true).map((entity) {
-          final relative =
-              entity.path.replaceFirst("$path/dataTemp", "dataTemp");
-          return "${entity is Directory ? "Dir" : "File"}:$relative";
-        }).toList();
-        final listing = entries.isEmpty ? "<empty>" : entries.join("\n");
+      final rawFileVersion = settings.elementAtOrNull(46)?.toString() ?? '1';
+      final fileVersion = syncVersion ?? int.tryParse(rawFileVersion) ?? 1;
+      final currentVersion = int.tryParse(appdata.settings[46]) ?? 0;
+      if (enableCheck && fileVersion <= currentVersion) {
         LogManager.addLog(
-            LogLevel.error, "importData", "未找到appdata，目录结构:\n$listing");
-        throw Exception("未找到appdata文件, 解压结果如下:\n$listing");
+            LogLevel.info, 'Appdata', 'Skipping old backup $fileVersion');
+        return false;
       }
-      final json = appdataFile.readAsStringSync();
-      int fileVersion = int.parse(
-          ((const JsonDecoder().convert(json))["settings"] as List)
-                  .elementAtOrNull(46) ??
-              "1");
-      if (fileVersion <= int.parse(data[3]) && data[4] == "1") {
-        return json;
+      final root = Directory(prepared.root);
+      final downloads = backupDownloads(root);
+      final destination = DownloadManager().path;
+      if (downloads != null &&
+          (destination == null ||
+              destination.isEmpty ||
+              !p.isAbsolute(destination) ||
+              p.equals(destination, p.rootPrefix(destination)) ||
+              p.equals(destination, path) ||
+              p.isWithin(destination, path))) {
+        throw const FormatException('无效的下载目录');
       }
-      var localFavorite = File('$path/dataTemp/localFavorite');
-      if (localFavorite.existsSync()) {
-        localFavorite.copySync('$path/localFavorite');
-      } else {
-        var localFavorite2 = File('$path/dataTemp/local_favorite.db');
-        localFavorite2.copySync('$path/local_favorite_temp.db');
-      }
-      var history = File('$path/dataTemp/history.db');
-      if (history.existsSync()) {
-        history.copySync('$path/history_temp.db');
-      }
-      var detailsCache = File('$path/dataTemp/details_cache.db');
-      if (detailsCache.existsSync()) {
-        detailsCache.copySync('$path/details_cache.db');
-      }
-      var localComicFolders = File('$path/dataTemp/local_comic_folders.json');
-      if (localComicFolders.existsSync()) {
-        localComicFolders.copySync('$path/local_comic_folders.json');
-      }
-      var localAddComicUi = File('$path/dataTemp/local_add_comic_ui.json');
-      if (localAddComicUi.existsSync()) {
-        localAddComicUi.copySync('$path/local_add_comic_ui.json');
-      }
-      var comicSource = Directory('$path/dataTemp/comic_source');
-      if (comicSource.existsSync()) {
-        Directory("$path/comic_source").deleteSync(recursive: true);
-        comicSource.renameSync('$path/comic_source');
-      }
-      var cookies = File('$path/dataTemp/cookies.db');
-      if (cookies.existsSync()) {
-        cookies.copySync('$path/cookies.db');
-      }
-      var downloadData = Directory("$path/dataTemp/download");
-      if (downloadData.existsSync()) {
-        downloadPath.deleteSync(recursive: true);
-        downloadPath.createSync();
-        await moveDirectory(downloadData, downloadPath);
-      }
-      var localAddComicMarker = File('$path/dataTemp/local_add_comic.marker');
-      var localAddComicData = Directory('$path/dataTemp/local_add_comic');
-      if (localAddComicMarker.existsSync() || localAddComicData.existsSync()) {
-        var currentLocalAddComic = Directory('$path/local_add_comic');
-        if (currentLocalAddComic.existsSync()) {
-          currentLocalAddComic.deleteSync(recursive: true);
-        }
-        currentLocalAddComic.createSync(recursive: true);
-        if (localAddComicData.existsSync()) {
-          await moveDirectory(localAddComicData, currentLocalAddComic);
-        }
-      }
-      for (final directoryName in ['chapter_comments', 'comic_comments']) {
-        final marker = File('$path/dataTemp/$directoryName.marker');
-        final backupDirectory = Directory('$path/dataTemp/$directoryName');
-        if (marker.existsSync() || backupDirectory.existsSync()) {
-          final currentDirectory = Directory('$path/$directoryName');
-          if (currentDirectory.existsSync()) {
-            currentDirectory.deleteSync(recursive: true);
+      paused = true;
+      SingleInstanceCookieJar.instance?.dispose();
+      DownloadManager().dispose();
+      ComicDetailsCache().close();
+      await LocalFavoritesManager.cache?.flush();
+      if (TranslationStore().isInitialized) await TranslationStore().flush();
+      final merged = await staging.createTemp('merged-');
+      final legacyHistory = json.remove('history') as List? ?? const [];
+      final changed = await DatabaseGateway.instance.runExclusive(() async {
+        try {
+          final names = await compute(stageBackupDatabases,
+              (path, root.path, merged.path, legacyHistory));
+          reloadSources = Directory(p.join(root.path, 'comic_source')).existsSync();
+          transaction.restoreFiles(root, Directory(path), merged: merged);
+          if (downloads != null) {
+            await transaction.restoreDownloads(downloads, Directory(destination!));
           }
-          currentDirectory.createSync(recursive: true);
-          if (backupDirectory.existsSync()) {
-            await moveDirectory(backupDirectory, currentDirectory);
+          transaction.protectSettings(Directory(path));
+          if (!await appdata.readDataFromJson(json)) {
+            throw StateError('Failed to save restored settings');
           }
+          committed = true;
+          return names;
+        } finally {
+          transaction.finish(commit: committed);
         }
+      });
+      if (changed.contains('local_favorite.db')) {
+        await LocalFavoritesManager().reloadAfterRestore();
       }
-      return json;
-    }, [
-      path,
-      filePath,
-      DownloadManager().path!,
-      appdata.settings[46],
-      (enableCheck ? "1" : "0")
-    ]);
-    var translationStoreFile = File("$path/dataTemp/image_translation.db");
-    if (await translationStoreFile.exists()) {
-      if (!TranslationStore().isInitialized) {
+      if (changed.contains('history.db')) {
+        await HistoryManager().reloadAfterRestore();
+      }
+      if (changed.contains('image_translation.db')) {
+        TranslationStore().close();
         await TranslationStore().init();
       }
-      await TranslationStore().mergeFrom(translationStoreFile.path);
+    } catch (e, s) {
+      Log.error('importData', '$e\n$s');
+      return false;
+    } finally {
+      try {
+        await staging?.deleteIgnoreError(recursive: true);
+        if (paused) {
+          try {
+            if (committed && reloadSources) await ComicSource.reload();
+          } finally {
+            SingleInstanceCookieJar.instance?.init();
+            await DownloadManager().init();
+          }
+        }
+      } finally {
+        _importing = false;
+      }
     }
-  } catch (e, s) {
-    Log.error("importData", "$e\n$s");
-    return false;
+    return true;
   } finally {
-    await ComicSource.reload();
-    SingleInstanceCookieJar.instance?.init();
-    await DownloadManager().init();
-    Directory("$path/dataTemp").deleteSync(recursive: true);
+    if (ohosTempFilePath != null) {
+      try {
+        final temp = File(ohosTempFilePath);
+        if (await temp.exists()) {
+          await temp.delete();
+        }
+      } catch (e, s) {
+        Log.error('importData', 'Failed to delete OHOS temp file: $e\n$s');
+      }
+    }
   }
-  var json = const JsonDecoder().convert(data);
-  int fileVersion =
-      int.parse((json["settings"] as List).elementAtOrNull(46) ?? "1");
-  int appVersion = int.parse(appdata.settings[46]);
-  if (fileVersion <= appVersion && enableCheck) {
-    LogManager.addLog(
-        LogLevel.info,
-        "Appdata",
-        "The data file version is $fileVersion, while the app data version is "
-            "$appVersion\nStop importing data");
-  }
-  var dataReadRes = appdata.readDataFromJson(json);
-  if (!dataReadRes) {
-    LogManager.addLog(
-        LogLevel.error, "Appdata", "appdata.readDataFromJson(json) failed");
-    return false;
-  }
-  await LocalFavoritesManager().readData();
-  LocalFavoritesManager().updateUI();
-  await HistoryManager().tryUpdateDb();
-  return true;
 }
 
-void saveLog(String log) async {
-  var path = (await getTemporaryDirectory()).path;
-  var file = File("$path${pathSep}logs.txt");
-  file.writeAsStringSync(log);
-  if (PlatformUtils.isOhos) {
-    await FilePicker.platform.saveFile(
-      fileName: "logs.txt",
-      type: FileType.any,
-      bytes: await file.readAsBytes(),
-    );
-  } else if (App.isMobile) {
-    var params =
-        SaveFileDialogParams(sourceFilePath: "$path${pathSep}logs.txt");
-    await FlutterFileDialog.saveFile(params: params);
-  } else {
-    final String? directoryPath = await getDirectoryPath();
-    if (directoryPath != null) {
-      await file.copy("$directoryPath${pathSep}logs.txt");
+Future<void> saveLog(String log) async {
+  File? file;
+  try {
+    var path = (await getTemporaryDirectory()).path;
+    file = File("$path${pathSep}logs.txt");
+    await file.writeAsString(log);
+    if (PlatformUtils.isOhos) {
+      await FilePicker.platform.saveFile(
+        fileName: "logs.txt",
+        type: FileType.any,
+        bytes: await file.readAsBytes(),
+      );
+    } else if (App.isMobile) {
+      var params = SaveFileDialogParams(sourceFilePath: file.path);
+      await FlutterFileDialog.saveFile(params: params);
+    } else {
+      final String? directoryPath = await getDirectoryPath();
+      if (directoryPath != null) {
+        await file.copy("$directoryPath${pathSep}logs.txt");
+      }
+    }
+  } catch (e, s) {
+    Log.error('saveLog', '$e\n$s');
+  } finally {
+    if (file != null) {
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
     }
   }
 }
 
 Future<void> exportStringDataAsFile(String data, String fileName) async {
+  fileName = sanitizeFileName(p.basename(fileName));
   if (PlatformUtils.isOhos) {
     final Uint8List fileData =
         Uint8List.fromList(const Utf8Encoder().convert(data));
@@ -860,49 +903,6 @@ Future<String?> getDataFromUserSelectedFile(List<String> extensions) async {
     return null;
   }
   return File(filePath).readAsStringSync();
-}
-
-void _flattenExtractedRoot(String dataTempPath) {
-  final tempDir = Directory(dataTempPath);
-  if (!tempDir.existsSync()) {
-    return;
-  }
-  const appdataName = 'appdata';
-  final appdataFile = File('$dataTempPath$pathSep$appdataName');
-  if (appdataFile.existsSync()) {
-    return;
-  }
-  final nestedAppdata = tempDir
-      .listSync(recursive: true)
-      .whereType<File>()
-      .firstWhere(
-          (file) =>
-              file.name == appdataName && file.parent.path != dataTempPath,
-          orElse: () => File(''));
-  if (nestedAppdata.path.isEmpty) {
-    return;
-  }
-  final nestedDir = nestedAppdata.parent;
-  _moveDirectoryContentsToRoot(nestedDir, tempDir);
-}
-
-void _moveDirectoryContentsToRoot(Directory source, Directory targetRoot) {
-  if (source.path == targetRoot.path) {
-    return;
-  }
-  for (final entity in source.listSync()) {
-    final targetPath = "${targetRoot.path}$pathSep${entity.name}";
-    final targetType = FileSystemEntity.typeSync(targetPath);
-    if (targetType == FileSystemEntityType.directory) {
-      Directory(targetPath).deleteSync(recursive: true);
-    } else if (targetType == FileSystemEntityType.file) {
-      File(targetPath).deleteSync();
-    }
-    entity.renameSync(targetPath);
-  }
-  if (source.existsSync()) {
-    source.deleteSync(recursive: true);
-  }
 }
 
 extension FileExtension on File {

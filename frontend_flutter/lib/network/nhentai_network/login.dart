@@ -857,7 +857,19 @@ class _NhentaiCaptchaPageState extends State<NhentaiCaptchaPage> {
     if (!mounted) return;
     controller.addJavaScriptHandler(
       handlerName: 'captchaToken',
-      callback: (args) {
+      callback: (args) async {
+        final currentUrl = await controller.getUrl();
+        final currentUri =
+            currentUrl == null ? null : Uri.tryParse(currentUrl.toString());
+        final expectedUri = Uri.tryParse(NhentaiNetwork().baseUrl);
+        if (currentUri == null ||
+            expectedUri == null ||
+            (currentUri.scheme != 'http' && currentUri.scheme != 'https') ||
+            currentUri.origin != expectedUri.origin) {
+          Log.warning('NHentaiCaptcha',
+              'Rejected captchaToken from unexpected origin: $currentUrl');
+          return;
+        }
         final token = args.isNotEmpty ? args[0]?.toString() : null;
         if (mounted && token != null && token.isNotEmpty && !_popped) {
           _popped = true;
@@ -882,7 +894,7 @@ class _NhentaiCaptchaPageState extends State<NhentaiCaptchaPage> {
         Navigator.of(context).pop(token.toString());
       }
     } catch (e) {
-      Log.error('NHentaiCaptcha', 'Error getting token: \$e');
+      Log.error('NHentaiCaptcha', 'Error getting token: $e');
     }
   }
 }

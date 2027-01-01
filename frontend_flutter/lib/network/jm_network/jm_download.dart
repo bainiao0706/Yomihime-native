@@ -95,7 +95,11 @@ class JmDownloadingItem extends DownloadingItem {
 
     while (retry < 3) {
       try {
-        res[key] = (await JmNetwork().getChapter(comic.series[key]!)).data;
+        final chapterRes = await JmNetwork().getChapter(comic.series[key]!);
+        if (chapterRes.error) {
+          throw Exception(chapterRes.errorMessage ?? 'Failed to get chapter');
+        }
+        res[key] = chapterRes.data;
         return;
       } catch (e) {
         await Future.delayed(const Duration(seconds: 3));
@@ -129,12 +133,12 @@ class JmDownloadingItem extends DownloadingItem {
   @override
   Future<Stream<DownloadProgress>> downloadImage(String link) async {
     var bookId = "";
-    for (int i = link.length - 1; i >= 0; i--) {
-      if (link[i] == '/') {
-        bookId = link.substring(i + 1, link.length - 5);
-        break;
-      }
-    }
+    final parsed = Uri.tryParse(link);
+    final fileName = (parsed?.pathSegments.isNotEmpty ?? false)
+        ? parsed!.pathSegments.last
+        : link.split('/').last.split('?').first;
+    final dotIdx = fileName.lastIndexOf('.');
+    bookId = dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
     return ImageManager().getJmImage(
       link,
       {},

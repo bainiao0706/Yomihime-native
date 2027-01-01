@@ -55,6 +55,8 @@ class HtmangaNetwork {
       }
     } catch (e) {
       return Res(null, errorMessage: e.toString());
+    } finally {
+      dio.close(force: true);
     }
   }
 
@@ -83,6 +85,8 @@ class HtmangaNetwork {
       }
     } catch (e) {
       return Res(null, errorMessage: e.toString());
+    } finally {
+      dio.close(force: true);
     }
   }
 
@@ -266,8 +270,10 @@ class HtmangaNetwork {
           .querySelector(
               "div.userwrap > div.asTB > div.asTBcell.uwthumb > img")!
           .attributes["src"]!;
-      coverPath = "https:$coverPath";
-      coverPath = coverPath.replaceRange(6, 8, "");
+      coverPath = coverPath.replaceFirst(RegExp(r'^/+'), '');
+      if (!coverPath.startsWith('http://') && !coverPath.startsWith('https://')) {
+        coverPath = "https://$coverPath";
+      }
       var labels = document.querySelectorAll("div.asTBcell.uwconn > label");
       var category = labels[0].text.split("：")[1];
       var pages = int.parse(
@@ -372,7 +378,8 @@ class HtmangaNetwork {
 
   Future<Res<bool>> addFavorite(String comicId, String folderId) async {
     var res = await post(
-        "$baseUrl/users-save_fav-id-$comicId.html", "favc_id=$folderId");
+        "$baseUrl/users-save_fav-id-$comicId.html",
+        "favc_id=${Uri.encodeQueryComponent(folderId)}");
     if (res.error) {
       return Res(null, errorMessage: res.errorMessage);
     }

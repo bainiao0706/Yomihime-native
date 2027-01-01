@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:pica_comic/foundation/app.dart';
@@ -135,11 +136,19 @@ class TranslationStore with ChangeNotifier {
   final _pages = <String, _TranslationPageSnapshot>{};
   final _chapterIndex = <String, StoredTranslationChapter>{};
   final _pageCounts = <String, _ChapterPageCountSnapshot>{};
+  final _pendingWrites = <Future<void>>{};
   var _snapshotVersion = 0;
 
   Timer? _notifyTimer;
 
   bool isInitialized = false;
+
+  /// Awaits all in-flight asynchronous database writes initiated by this store.
+  Future<void> flush() async {
+    while (_pendingWrites.isNotEmpty) {
+      await Future.wait(_pendingWrites.toList());
+    }
+  }
 
   Future<void> init() async {
     if (isInitialized) return;
@@ -162,11 +171,16 @@ class TranslationStore with ChangeNotifier {
   /// one without dropping local rows — the WebDAV/backup import path. A device
   /// that translated chapters 1-5 and one that did 6-10 end up with all ten, and
   /// where both hold the same page the local row wins (INSERT OR IGNORE). The
-  /// source is opened read-only and disposed before returning. Tolerates a
-  /// foreign/absent file: an incompatible table simply merges nothing.
+  /// source is opened read-only and disposed before returning. Returns `0` when
+  /// [sourcePath] does not exist or is a valid SQLite database without a
+  /// `translated_page` table; propagates integrity/SQLite/I/O errors on
+  /// corrupted files so callers do not mistake a failed merge for 0 rows.
   Future<int> mergeFrom(String sourcePath) async {
     if (!isInitialized) {
       throw StateError("TranslationStore is not initialized; cannot merge");
+    }
+    if (!File(sourcePath).existsSync()) {
+      return 0;
     }
     var merged = 0;
     var pageCountsChanged = false;
@@ -181,6 +195,7 @@ class TranslationStore with ChangeNotifier {
       await _refreshSnapshot();
     } catch (e, s) {
       Log.error("TranslationStore", "merge failed: $e\n$s");
+      rethrow;
     }
     if ((merged > 0 || pageCountsChanged) && isInitialized) _notifyChanged();
     return merged;
@@ -261,24 +276,44 @@ class TranslationStore with ChangeNotifier {
   /// Columns a foreign database must have for [mergeFrom] to read it.
   static const _requiredColumns = ["cache_key", "regions", "time"];
 
+  static void mergeBackup(Database db, Database source) {
+    db.execute(_createTableSql);
+    db.execute(_createIndexTableSql);
+    db.execute(_createPageCountTableSql);
+    migrateSchema(db);
+    migrateLegacyKeys(db);
+    _backfillChapterIndex(db);
+    _mergeDatabases(db, source);
+  }
+
   static _TranslationMergeResult _mergeDatabases(Database db, Database src) {
+    final check = src.select("PRAGMA quick_check(1);");
+    if (check.isEmpty || check.first[0]?.toString().toLowerCase() != 'ok') {
+      throw FormatException(
+        'Source translation database failed integrity check: '
+        '${check.isEmpty ? "empty" : check.first[0]}',
+      );
+    }
     final cols = src
         .select("PRAGMA table_info(translated_page);")
-        .map((c) => c["name"] as String)
+        .map((c) => c["name"])
+        .whereType<String>()
         .toSet();
     final rows = _requiredColumns.every(cols.contains)
         ? src.select("select cache_key, regions, time from translated_page;")
         : const <Row>[];
     final indexColumns = src
         .select("PRAGMA table_info(translated_chapter_index);")
-        .map((c) => c["name"] as String)
+        .map((c) => c["name"])
+        .whereType<String>()
         .toSet();
     final indexRows = _indexColumns.every(indexColumns.contains)
         ? src.select("select * from translated_chapter_index;")
         : null;
     final pageCountColumns = src
         .select("PRAGMA table_info(chapter_page_count);")
-        .map((c) => c["name"] as String)
+        .map((c) => c["name"])
+        .whereType<String>()
         .toSet();
     final pageCountRows = _pageCountColumns.every(pageCountColumns.contains)
         ? src.select("select * from chapter_page_count;")
@@ -444,7 +479,8 @@ class TranslationStore with ChangeNotifier {
   /// i.e. the language pair sits where the generation number now goes. A key
   /// with no `@` at all is malformed rather than legacy and is left untouched.
   static const _isLegacyKey =
-      "cache_key like '$_keyPrefix%' and $_generation glob '*[^0-9]*'";
+      "substr(cache_key, 1, length('$_keyPrefix')) = '$_keyPrefix' "
+      "and $_generation glob '*[^0-9]*'";
 
   static final _currentKeyPattern = RegExp(
     r'^pageTranslation@2@([^@>]+)>([^@]+)@([^@]+)@([^@]+)@([^@]+)@',
@@ -580,11 +616,11 @@ class TranslationStore with ChangeNotifier {
   }
 
   static void _recordExistingChapter(Database db, List<Object?> chapter) {
-    final escaped = _escapeLike(chapter[0] as String);
+    final scopePrefix = chapter[0] as String;
     final stats = db.select(
       "select count(*) as page_count, max(time) as updated_at "
-      "from translated_page where cache_key like ? escape '\\';",
-      ['$escaped%'],
+      "from translated_page where substr(cache_key, 1, length(?)) = ?;",
+      [scopePrefix, scopePrefix],
     ).first;
     final pages = stats['page_count'] as int? ?? 0;
     if (pages <= 0) return;
@@ -859,11 +895,10 @@ class TranslationStore with ChangeNotifier {
   }
 
   static int _countByPrefix(Database db, String scopePrefix) {
-    final escaped = _escapeLike(scopePrefix);
     final rows = db.select(
       "select count(*) from translated_page "
-      "where cache_key like ? escape '\\';",
-      ['$escaped%'],
+      "where substr(cache_key, 1, length(?)) = ?;",
+      [scopePrefix, scopePrefix],
     );
     return rows.first[0] as int;
   }
@@ -1164,17 +1199,15 @@ class TranslationStore with ChangeNotifier {
   }
 
   static void _deleteByPrefix(Database db, String scopePrefix) {
-    // Escape LIKE wildcards in the prefix so a '%' or '_' inside a key can't
-    // widen the match; '\' is the explicit escape char below.
-    final escaped = _escapeLike(scopePrefix);
     db.execute(
-      "delete from translated_page where cache_key like ? escape '\\';",
-      ['$escaped%'],
+      "delete from translated_page "
+      "where substr(cache_key, 1, length(?)) = ?;",
+      [scopePrefix, scopePrefix],
     );
     db.execute(
       "delete from translated_chapter_index "
-      "where scope_prefix like ? escape '\\';",
-      ['$escaped%'],
+      "where substr(scope_prefix, 1, length(?)) = ?;",
+      [scopePrefix, scopePrefix],
     );
   }
 
@@ -1193,7 +1226,8 @@ class TranslationStore with ChangeNotifier {
     _chapterIndex.removeWhere(
       (prefix, _) => prefix.startsWith(scopePrefix),
     );
-    if (keys.isNotEmpty || oldChapterCount != _chapterIndex.length) {
+    final changed = keys.isNotEmpty || oldChapterCount != _chapterIndex.length;
+    if (changed) {
       _snapshotVersion++;
     }
     _trackWrite(
@@ -1202,7 +1236,7 @@ class TranslationStore with ChangeNotifier {
       }),
       'deleteByPrefix',
     );
-    if (keys.isNotEmpty) _notifyChanged();
+    if (changed) _notifyChanged();
     return keys.length;
   }
 
@@ -1236,11 +1270,6 @@ class TranslationStore with ChangeNotifier {
     return _pageStats(scopePrefix).$1;
   }
 
-  static String _escapeLike(String value) => value
-      .replaceAll('\\', '\\\\')
-      .replaceAll('%', '\\%')
-      .replaceAll('_', '\\_');
-
   void close() {
     if (!isInitialized) return;
     _notifyTimer?.cancel();
@@ -1253,15 +1282,18 @@ class TranslationStore with ChangeNotifier {
   }
 
   void _trackWrite(Future<void> write, String operation) {
-    Future<void> observe() async {
+    late final Future<void> tracked;
+    tracked = () async {
       try {
         await write;
       } catch (e, s) {
         Log.error('TranslationStore', '$operation failed: $e\n$s');
+      } finally {
+        _pendingWrites.remove(tracked);
       }
-    }
-
-    unawaited(observe());
+    }();
+    _pendingWrites.add(tracked);
+    unawaited(tracked);
   }
 
   void _notifyChanged() {

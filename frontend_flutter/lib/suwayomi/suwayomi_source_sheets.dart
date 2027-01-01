@@ -424,7 +424,7 @@ class _SuwayomiSourceSettingsPageState
     final ctrl = TextEditingController(
       text: pref.stringValue ?? pref.defaultString ?? '',
     );
-    var obscure = pref.isSensitiveText;
+    var obscure = pref.shouldObscureInput;
     String? result;
     try {
       result = await showDialog<String>(
@@ -471,7 +471,7 @@ class _SuwayomiSourceSettingsPageState
                     border: const OutlineInputBorder(),
                     labelText: pref.title,
                     alignLabelWithHint: isMultiline && !obscure,
-                    suffixIcon: (pref.isSensitiveText || isMultiline)
+                    suffixIcon: (pref.shouldObscureInput || isMultiline)
                         ? IconButton(
                             tooltip: obscure ? '显示内容' : '隐藏内容',
                             icon: Icon(obscure
@@ -641,7 +641,7 @@ class _SuwayomiSourceSettingsPageState
     final h = host.toLowerCase();
     final d = cookieDomain.toLowerCase().replaceFirst(RegExp(r'^\.+'), '');
     if (h.isEmpty || d.isEmpty) return false;
-    return h == d || h.endsWith('.$d') || d.endsWith('.$h');
+    return h == d || h.endsWith('.$d');
   }
 
   Future<void> _openWebViewLogin() async {

@@ -7,8 +7,11 @@ void mouseSideButtonCallback(){
   if (prefs.appLockEnabled && !prefs.appUnlocked) return;
   if(App.canPop){
     App.globalBack();
-  } else if(App.mainNavigatorKey!.currentState!.canPop()){
-    App.mainNavigatorKey!.currentState!.pop();
+  } else {
+    final navState = App.mainNavigatorKey?.currentState;
+    if (navState?.canPop() ?? false) {
+      navState?.pop();
+    }
   }
 }
 

@@ -1164,8 +1164,9 @@ class AutoUpdater {
 
   /// 从URL获取文件名
   String _getFileNameFromUrl(String url, String version) {
-    final uri = Uri.parse(url);
-    final fileName = uri.pathSegments.last;
+    final uri = Uri.tryParse(url);
+    final fileName =
+        (uri != null && uri.pathSegments.isNotEmpty) ? uri.pathSegments.last : '';
 
     if (fileName.isNotEmpty) {
       return fileName;
@@ -1184,6 +1185,6 @@ class AutoUpdater {
     } else if (PlatformUtils.isOhos) {
       extension = '.hap';
     }
-    return 'Kazumi-$version$extension';
+    return 'Yomihime-$version$extension';
   }
 }

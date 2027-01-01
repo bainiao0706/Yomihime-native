@@ -17,9 +17,47 @@ class ComicSourceParser {
 
   String? _name;
 
+  dynamic _runJs(String key, String code) =>
+      JsEngine().runWithSourceKey(key, () => JsEngine().runCode(code));
+
+  String _stripJsComments(String code) {
+    final out = StringBuffer();
+    var i = 0;
+    while (i < code.length) {
+      final ch = code[i];
+      final next = i + 1 < code.length ? code[i + 1] : '';
+      if (ch == '/' && next == '/') {
+        while (i < code.length && code[i] != '\n') {
+          i++;
+        }
+      } else if (ch == '/' && next == '*') {
+        i += 2;
+        while (i + 1 < code.length && !(code[i] == '*' && code[i + 1] == '/')) {
+          i++;
+        }
+        i += 2;
+      } else if (ch == '"' || ch == "'") {
+        final quote = ch;
+        out.write(code[i++]);
+        while (i < code.length) {
+          final c = code[i++];
+          out.write(c);
+          if (c == r'\' && i < code.length) {
+            out.write(code[i++]);
+          } else if (c == quote) {
+            break;
+          }
+        }
+      } else {
+        out.write(code[i++]);
+      }
+    }
+    return out.toString();
+  }
+
   ArchiveDownloader? _parseArchiveDownloader() {
     final key = _key!;
-    if (JsEngine().runCode("""
+    if (_runJs(key, """
       typeof ComicSource.sources.$key.comic?.archive?.getArchives === 'function' &&
       typeof ComicSource.sources.$key.comic?.archive?.getDownloadUrl === 'function'
     """) != true) {
@@ -28,7 +66,7 @@ class ComicSourceParser {
     return ArchiveDownloader(
       (cid) async {
         try {
-          final result = await JsEngine().runCode(
+          final result = await _runJs(key,
               'ComicSource.sources.$key.comic.archive.getArchives(${jsonEncode(cid)})');
           return Res((result as List)
               .map((e) => ArchiveInfo.fromJson(Map<String, dynamic>.from(e)))
@@ -40,7 +78,7 @@ class ComicSourceParser {
       },
       (cid, aid) async {
         try {
-          final result = await JsEngine().runCode(
+          final result = await _runJs(key,
               'ComicSource.sources.$key.comic.archive.getDownloadUrl('
               '${jsonEncode(cid)}, ${jsonEncode(aid)})');
           return Res(result as String);
@@ -86,159 +124,234 @@ class ComicSourceParser {
     var className =
         line1.trim().split("class")[1].split("extends ComicSource").first;
     className = className.trim();
-    JsEngine().runCode("""
-      (() => {
-        $js
-        this['temp'] = new $className()
-      }).call()
-    """);
-    _name = JsEngine().runCode("this['temp'].name")
-        ?? (throw ComicSourceParseException('name is required'));
-    var rawKey = JsEngine().runCode("this['temp'].key");
-    if (rawKey is! String || rawKey.isEmpty) {
-      throw ComicSourceParseException('key is required');
+    if (!RegExp(r'^[A-Za-z_$][A-Za-z0-9_$]*$').hasMatch(className)) {
+      throw ComicSourceParseException("Invalid class name: $className");
     }
-    final key = rawKey;
-    var version = JsEngine().runCode("this['temp'].version")
-        ?? (throw ComicSourceParseException('version is required'));
-    var minAppVersion = JsEngine().runCode("this['temp'].minAppVersion");
-    var url = JsEngine().runCode("this['temp'].url");
-    var matchBriefIdRegex =
-        JsEngine().runCode("this['temp'].comic?.matchBriefIdRegex");
-    var idMatcherStr = JsEngine().runCode("this['temp'].idMatcher") ??
-        JsEngine().runCode("this['temp'].comic?.idMatcher");
-    RegExp? idMatcher;
-    if (idMatcherStr is String && idMatcherStr.isNotEmpty) {
-      try {
-        idMatcher = RegExp(idMatcherStr);
-      } catch (_) {}
-    }
-    // Check for enableTagsTranslate at root level or in comic config (Venera compatibility)
-    var enableTagsTranslate = JsEngine().runCode("this['temp'].enableTagsTranslate") ??
-                              JsEngine().runCode("this['temp'].comic?.enableTagsTranslate") ??
-                              false;
-    if (minAppVersion != null) {
-      if (compareSemVer(minAppVersion, appVersion.split('-').first)) {
-        throw ComicSourceParseException("minAppVersion $minAppVersion is required");
+
+    // Pre-validate static key and minAppVersion on comment-stripped class text
+    // before executing untrusted JS body.
+    final strippedJs = _stripJsComments(js);
+    final classStart = strippedJs.indexOf(line1.trim());
+    final classSlice =
+        classStart >= 0 ? strippedJs.substring(classStart) : strippedJs;
+    final staticKeyMatch =
+        RegExp(r'''\bkey\s*=\s*["']([^"']+)["']''').firstMatch(classSlice);
+    final staticKey = staticKeyMatch?.group(1);
+    if (staticKey != null) {
+      if (!RegExp(r'^[a-zA-Z0-9_]+$').hasMatch(staticKey)) {
+        throw ComicSourceParseException("key $staticKey is invalid");
+      }
+      final existing = ComicSource.sources
+          .firstWhereOrNull((s) => s.key == staticKey);
+      if (existing != null &&
+          existing.filePath != filePath &&
+          existing.filePath != 'built-in') {
+        throw ComicSourceParseException(
+            "Duplicate comic source key: $staticKey");
       }
     }
-    _key = key;
-    _checkKeyValidation();
-    // Remove existing source with same key only after validation succeeds
-    ComicSource.sources.removeWhere((source) => source.key == key);
-
-    JsEngine().runCode("""
-      ComicSource.sources.$_key = this['temp'];
-    """);
-
-    final account = _loadAccountConfig();
-    final explorePageData = _loadExploreData();
-    final categoryPageData = _loadCategoryData();
-    final categoryComicsData =
-    _loadCategoryComicsData();
-    final searchData = _loadSearchData();
-    final loadComicFunc = _parseLoadComicFunc();
-    final loadComicPagesFunc = _parseLoadComicPagesFunc();
-    final getImageLoadingConfigFunc = _parseImageLoadingConfigFunc();
-    final getThumbnailLoadingConfigFunc = _parseThumbnailLoadingConfigFunc();
-    final favoriteData = _loadFavoriteData();
-    final commentsLoader = _parseCommentsLoader();
-    final sendCommentFunc = _parseSendCommentFunc();
-    final chapterCommentsLoader = _parseChapterCommentsLoader();
-    final sendChapterCommentFunc = _parseSendChapterCommentFunc();
-    final veneraSettings = _parseVeneraSettings();
-
-    var source = ComicSource.named(
-        name: _name!,
-        key: key,
-        account: account,
-        categoryData: categoryPageData,
-        categoryComicsData: categoryComicsData,
-        favoriteData: favoriteData,
-        explorePages: explorePageData,
-        searchPageData: searchData,
-        settings: [],
-        loadComicInfo: loadComicFunc,
-        loadComicPages: loadComicPagesFunc,
-        archiveDownloader: _parseArchiveDownloader(),
-        getImageLoadingConfig: getImageLoadingConfigFunc,
-        getThumbnailLoadingConfig: getThumbnailLoadingConfigFunc,
-        matchBriefIdReg: matchBriefIdRegex,
-        filePath: filePath,
-        url: url ?? "",
-        version: version ?? "1.0.0",
-        commentsLoader: commentsLoader,
-        sendCommentFunc: sendCommentFunc,
-        chapterCommentsLoader: chapterCommentsLoader,
-        sendChapterCommentFunc: sendChapterCommentFunc,
-        likeCommentFunc: _parseLikeCommentFunc(),
-        likeComicFunc: _parseLikeComicFunc(),
-        voteCommentFunc: _parseVoteCommentFunc(),
-        enableTagsTranslate: enableTagsTranslate,
-        veneraSettings: veneraSettings,
-        idMatcher: idMatcher);
-
-    await source.loadData();
-
-    // 当 JS 源覆盖同 key 的内置源时, 让内置源对象直接共享 JS 源的数据 map。
-    // 这样读取内置源数据的代码 (如 PicacgNetwork 读取 picacg.data)
-    // 与 JS 源的 saveData/loadData 操作的是同一份数据, 始终保持同步。
-    var builtInSource = ComicSource.builtIn.firstWhereOrNull((e) => e.key == key);
-    if (builtInSource != null && !identical(builtInSource, source)) {
-      builtInSource.data.forEach((k, v) {
-        source.data.putIfAbsent(k, () => v);
-      });
-      builtInSource.data = source.data;
+    final staticMinVerMatch =
+        RegExp(r'''\bminAppVersion\s*=\s*["']([^"']+)["']''')
+            .firstMatch(classSlice);
+    final staticMinVer = staticMinVerMatch?.group(1);
+    if (staticMinVer != null && staticMinVer.isNotEmpty) {
+      if (compareSemVer(staticMinVer, appVersion.split('-').first)) {
+        throw ComicSourceParseException(
+            "minAppVersion $staticMinVer is required");
+      }
     }
 
-    final initKey = _key!;
-    Future.delayed(const Duration(milliseconds: 50), () {
-      try {
-        if (initKey == 'jm') {
-          // Override JM domains and check-in so online JS source shares the
-          // unified Dart-side API domain list, Web domain selector, and dailyChk
-          // instead of hitting upstream BytePlus TOS or stale JS handlers.
-          JsEngine().runCode(r"""
-            (function() {
-              var temp = ComicSource.sources.jm;
-              if (!temp) return;
-              var domains = sendMessage({ method: 'jm_ui', key: 'jm', function: 'getDomains' });
-              if (!Array.isArray(domains) || domains.length === 0) {
-                domains = ['www.cdnhth.club', 'www.cdngwc.cc', 'www.cdngwc.net', 'www.cdngwc.club'];
-              }
-              if (typeof temp.constructor !== 'undefined') {
-                temp.constructor.fallbackServers = domains;
-                temp.constructor.apiDomains = domains;
-              }
-              Object.defineProperty(temp, 'baseUrl', {
-                configurable: true,
-                get: function() {
-                  var host = sendMessage({ method: 'jm_ui', key: 'jm', function: 'getCurrentDomain' });
-                  if (typeof host === 'string' && host.length > 0) {
-                    return 'https://' + host.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-                  }
-                  return 'https://www.cdnhth.club';
-                }
-              });
-              temp.refreshApiDomains = async function(showConfirmDialog) {
-                if (showConfirmDialog) {
-                  await sendMessage({ method: 'jm_ui', key: 'jm', function: 'openDomainSelector' });
-                }
-              };
-              temp.dailyCheckIn = async function(isTask) {
-                await sendMessage({ method: 'jm_ui', key: 'jm', function: 'dailyCheckIn', isTask: !!isTask });
-              };
-            })()
-          """);
-        }
-        JsEngine().runCode("if (ComicSource.sources.$initKey && typeof ComicSource.sources.$initKey.init === 'function') ComicSource.sources.$initKey.init()");
-      } catch (e, s) {
-        log("Failed to init JS source $initKey: $e\n$s", "ComicSource",
-            LogLevel.error);
-      }
+    // Always instantiate under '__parsing__' so untrusted parse-time code
+    // cannot read or mutate any existing source's data or cookies.
+    JsEngine().runWithSourceKey('__parsing__', () {
+      JsEngine().runCode("""
+        (() => {
+          $js
+          this['temp'] = new $className()
+        }).call()
+      """);
     });
+    late final String key;
+    try {
+      _name = JsEngine().runCode("this['temp'].name")
+          ?? (throw ComicSourceParseException('name is required'));
+      var rawKey = JsEngine().runCode("this['temp'].key");
+      if (rawKey is! String || rawKey.isEmpty) {
+        throw ComicSourceParseException('key is required');
+      }
+      key = rawKey;
+      var version = JsEngine().runCode("this['temp'].version")
+          ?? (throw ComicSourceParseException('version is required'));
+      var minAppVersion = JsEngine().runCode("this['temp'].minAppVersion");
+      var url = JsEngine().runCode("this['temp'].url");
+      var matchBriefIdRegex =
+          JsEngine().runCode("this['temp'].comic?.matchBriefIdRegex");
+      var idMatcherStr = JsEngine().runCode("this['temp'].idMatcher") ??
+          JsEngine().runCode("this['temp'].comic?.idMatcher");
+      RegExp? idMatcher;
+      if (idMatcherStr is String && idMatcherStr.isNotEmpty) {
+        try {
+          idMatcher = RegExp(idMatcherStr);
+        } catch (_) {}
+      }
+      // Check for enableTagsTranslate at root level or in comic config (Venera compatibility)
+      var enableTagsTranslate = JsEngine().runCode("this['temp'].enableTagsTranslate") ??
+                                JsEngine().runCode("this['temp'].comic?.enableTagsTranslate") ??
+                                false;
+      if (minAppVersion is String && minAppVersion.isNotEmpty) {
+        if (compareSemVer(minAppVersion, appVersion.split('-').first)) {
+          throw ComicSourceParseException("minAppVersion $minAppVersion is required");
+        }
+      }
+      _key = key;
+      _checkKeyValidation();
+      final duplicate = ComicSource.sources
+          .firstWhereOrNull((s) => s.key == key);
+      if (duplicate != null &&
+          duplicate.filePath != filePath &&
+          duplicate.filePath != 'built-in') {
+        throw ComicSourceParseException("Duplicate comic source key: $key");
+      }
 
-    return source;
+      JsEngine().runCode("""
+        this['__prev_${_key!}'] = ComicSource.sources.${_key!};
+        ComicSource.sources.$_key = this['temp'];
+      """);
+
+      late final ComicSource source;
+      try {
+        final account = _loadAccountConfig();
+        final explorePageData = _loadExploreData();
+        final categoryPageData = _loadCategoryData();
+        final categoryComicsData = _loadCategoryComicsData();
+        final searchData = _loadSearchData();
+        final loadComicFunc = _parseLoadComicFunc();
+        final loadComicPagesFunc = _parseLoadComicPagesFunc();
+        final getImageLoadingConfigFunc = _parseImageLoadingConfigFunc();
+        final getThumbnailLoadingConfigFunc = _parseThumbnailLoadingConfigFunc();
+        final favoriteData = _loadFavoriteData();
+        final commentsLoader = _parseCommentsLoader();
+        final sendCommentFunc = _parseSendCommentFunc();
+        final chapterCommentsLoader = _parseChapterCommentsLoader();
+        final sendChapterCommentFunc = _parseSendChapterCommentFunc();
+        final veneraSettings = _parseVeneraSettings();
+
+        source = ComicSource.named(
+            name: _name!,
+            key: key,
+            account: account,
+            categoryData: categoryPageData,
+            categoryComicsData: categoryComicsData,
+            favoriteData: favoriteData,
+            explorePages: explorePageData,
+            searchPageData: searchData,
+            settings: [],
+            loadComicInfo: loadComicFunc,
+            loadComicPages: loadComicPagesFunc,
+            archiveDownloader: _parseArchiveDownloader(),
+            getImageLoadingConfig: getImageLoadingConfigFunc,
+            getThumbnailLoadingConfig: getThumbnailLoadingConfigFunc,
+            matchBriefIdReg: matchBriefIdRegex,
+            filePath: filePath,
+            url: url ?? "",
+            version: version ?? "1.0.0",
+            commentsLoader: commentsLoader,
+            sendCommentFunc: sendCommentFunc,
+            chapterCommentsLoader: chapterCommentsLoader,
+            sendChapterCommentFunc: sendChapterCommentFunc,
+            likeCommentFunc: _parseLikeCommentFunc(),
+            likeComicFunc: _parseLikeComicFunc(),
+            voteCommentFunc: _parseVoteCommentFunc(),
+            enableTagsTranslate: enableTagsTranslate,
+            veneraSettings: veneraSettings,
+            idMatcher: idMatcher);
+      } catch (_) {
+        JsEngine().runCode("""
+          if (this['__prev_$key'] === undefined) {
+            delete ComicSource.sources.$key;
+          } else {
+            ComicSource.sources.$key = this['__prev_$key'];
+          }
+          delete this['__prev_$key'];
+          delete this['temp'];
+        """);
+        rethrow;
+      }
+      JsEngine().runCode("delete this['__prev_$key']; delete this['temp'];");
+
+      await source.loadData();
+
+      // Swap into ComicSource.sources only after full parse + loadData succeeds.
+      ComicSource.sources.removeWhere((s) => s.key == key);
+
+      // 当 JS 源覆盖同 key 的内置源时, 让内置源对象直接共享 JS 源的数据 map。
+      // 这样读取内置源数据的代码 (如 PicacgNetwork 读取 picacg.data)
+      // 与 JS 源的 saveData/loadData 操作的是同一份数据, 始终保持同步。
+      var builtInSource = ComicSource.builtIn.firstWhereOrNull((e) => e.key == key);
+      if (builtInSource != null && !identical(builtInSource, source)) {
+        builtInSource.data.forEach((k, v) {
+          source.data.putIfAbsent(k, () => v);
+        });
+        builtInSource.data = source.data;
+      }
+
+      final initKey = _key!;
+      Future.delayed(const Duration(milliseconds: 50), () {
+        try {
+          if (!identical(ComicSource.find(initKey), source)) {
+            return;
+          }
+          JsEngine().runWithSourceKey(initKey, () {
+            if (initKey == 'jm') {
+              // Override JM domains and check-in so online JS source shares the
+              // unified Dart-side API domain list, Web domain selector, and dailyChk
+              // instead of hitting upstream BytePlus TOS or stale JS handlers.
+              JsEngine().runCode(r"""
+                (function() {
+                  var temp = ComicSource.sources.jm;
+                  if (!temp) return;
+                  var domains = sendMessage({ method: 'jm_ui', key: 'jm', function: 'getDomains' });
+                  if (!Array.isArray(domains) || domains.length === 0) {
+                    domains = ['www.cdnhth.club', 'www.cdngwc.cc', 'www.cdngwc.net', 'www.cdngwc.club'];
+                  }
+                  if (typeof temp.constructor !== 'undefined') {
+                    temp.constructor.fallbackServers = domains;
+                    temp.constructor.apiDomains = domains;
+                  }
+                  Object.defineProperty(temp, 'baseUrl', {
+                    configurable: true,
+                    get: function() {
+                      var host = sendMessage({ method: 'jm_ui', key: 'jm', function: 'getCurrentDomain' });
+                      if (typeof host === 'string' && host.length > 0) {
+                        return 'https://' + host.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+                      }
+                      return 'https://www.cdnhth.club';
+                    }
+                  });
+                  temp.refreshApiDomains = async function(showConfirmDialog) {
+                    if (showConfirmDialog) {
+                      await sendMessage({ method: 'jm_ui', key: 'jm', function: 'openDomainSelector' });
+                    }
+                  };
+                  temp.dailyCheckIn = async function(isTask) {
+                    await sendMessage({ method: 'jm_ui', key: 'jm', function: 'dailyCheckIn', isTask: !!isTask });
+                  };
+                })()
+              """);
+            }
+            JsEngine().runCode("if (ComicSource.sources.$initKey && typeof ComicSource.sources.$initKey.init === 'function') ComicSource.sources.$initKey.init()");
+          });
+        } catch (e, s) {
+          log("Failed to init JS source $initKey: $e\n$s", "ComicSource",
+              LogLevel.error);
+        }
+      });
+
+      return source;
+    } catch (_) {
+      JsEngine().runCode("delete this['temp'];");
+      rethrow;
+    }
   }
 
   _checkKeyValidation() {
@@ -249,12 +362,12 @@ class ComicSourceParser {
   }
 
   bool _checkExists(String index){
-    return JsEngine().runCode("ComicSource.sources.$_key.$index !== null "
+    return _runJs(_key!, "ComicSource.sources.$_key.$index !== null "
         "&& ComicSource.sources.$_key.$index !== undefined");
   }
 
   dynamic _getValue(String index) {
-    return JsEngine().runCode("ComicSource.sources.$_key.$index");
+    return _runJs(_key!, "ComicSource.sources.$_key.$index");
   }
 
   AccountConfig? _loadAccountConfig() {
@@ -266,13 +379,15 @@ class ComicSourceParser {
       return AccountConfig.named(
         onLogin: (context) async {
           final success = await App.to<bool>(context, () => ScriptLoginPage(
-            call: (method, arguments) async => await JsEngine().runCode(
+            call: (method, arguments) async => await _runJs(
+              key,
               "ComicSource.sources[${jsonEncode(key)}].account[${jsonEncode(method)}]"
               "(${arguments.map(jsonEncode).join(',')})",
             ),
           ));
           if (success != true) return;
-          final source = ComicSource.find(key)!;
+          final source = ComicSource.find(key);
+          if (source == null) return;
           source.data["account"] = 'ok';
           await source.saveData();
           // Legacy native pages share the script source's login state.
@@ -286,7 +401,7 @@ class ComicSourceParser {
           }
         },
         logout: () {
-          JsEngine().runCode("ComicSource.sources[${jsonEncode(key)}].account.logout()");
+          _runJs(key, "ComicSource.sources[${jsonEncode(key)}].account.logout()");
           if (key == 'nhentai') NhentaiNetwork().logged = false;
         },
         allowReLogin: false,
@@ -306,7 +421,8 @@ class ComicSourceParser {
           final success = await App.to<bool>(context, () => EhScriptLoginPage(
             fields: List<String>.from(
                 _getValue("account.loginWithCookies.fields")),
-            validateCookies: (values) async => await JsEngine().runCode(
+            validateCookies: (values) async => await _runJs(
+              key,
               "ComicSource.sources.$key.account.loginWithCookies.validate"
               "(${jsonEncode(values)})",
             ) == true,
@@ -314,7 +430,8 @@ class ComicSourceParser {
                 ? _getValue("account.loginWithWebview.url") as String?
                 : null,
             checkStatus: hasWebview
-                ? (url, title) async => await JsEngine().runCode(
+                ? (url, title) async => await _runJs(
+                    key,
                     "ComicSource.sources.$key.account.loginWithWebview.checkStatus"
                     "(${jsonEncode(url)}, ${jsonEncode(title)})",
                   ) == true
@@ -322,18 +439,19 @@ class ComicSourceParser {
             onLoginSuccess: hasWebview &&
                     _checkExists("account.loginWithWebview.onLoginSuccess")
                 ? () async {
-                    await JsEngine().runCode(
+                    await _runJs(key,
                         "ComicSource.sources.$key.account.loginWithWebview.onLoginSuccess()");
                   }
                 : null,
           ));
           if (success != true) return;
-          final source = ComicSource.find(key)!;
+          final source = ComicSource.find(key);
+          if (source == null) return;
           source.data["account"] = 'ok';
           await source.saveData();
         },
         logout: () {
-          JsEngine().runCode("ComicSource.sources.$key.account.logout()");
+          _runJs(key, "ComicSource.sources.$key.account.logout()");
         },
         infoItems: _parseAccountInfoItems(),
         allowReLogin: false,
@@ -342,7 +460,7 @@ class ComicSourceParser {
 
     Future<Res<bool>> login(account, pwd) async {
       try {
-        await JsEngine().runCode("""
+        await _runJs(_key!, """
           ComicSource.sources.$_key.account.login(${jsonEncode(account)}, 
           ${jsonEncode(pwd)})
         """);
@@ -358,7 +476,7 @@ class ComicSourceParser {
     }
 
     void logout(){
-      JsEngine().runCode("ComicSource.sources.$_key.account.logout()");
+      _runJs(_key!, "ComicSource.sources.$_key.account.logout()");
     }
 
     var infoItems = _parseAccountInfoItems();
@@ -390,7 +508,7 @@ class ComicSourceParser {
             data: item["data"] != null
                 ? () {
                     try {
-                      var res = JsEngine().runCode(
+                      var res = _runJs(_key!,
                           "ComicSource.sources.$_key.account.infoItems[$i].data()");
                       return res?.toString() ?? "";
                     } catch (e) {
@@ -454,7 +572,7 @@ class ComicSourceParser {
     if (!_checkExists("explore")) {
       return const [];
     }
-    var length = JsEngine().runCode("ComicSource.sources.$_key.explore.length");
+    var length = _runJs(_key!, "ComicSource.sources.$_key.explore.length");
     var pages = <ExplorePageData>[];
     for (int i=0; i<length; i++) {
       final String title = _getValue("explore[$i].title");
@@ -468,7 +586,7 @@ class ComicSourceParser {
           overridePageBuilder: (context) => HitomiHomePage(
             loadPage: (page, sort, language) async {
               try {
-                final res = await JsEngine().runCode(
+                final res = await _runJs(sourceKey,
                     "ComicSource.sources.$sourceKey.explore[$exploreIndex].load("
                     "${jsonEncode(page)}, ${jsonEncode(sort)}, ${jsonEncode(language)})");
                 if (res is! Map || res["comics"] is! List) {
@@ -495,8 +613,8 @@ class ComicSourceParser {
       if (type == "singlePageWithMultiPart") {
         loadMultiPart = () async {
           try {
-            var res = await JsEngine()
-                .runCode("ComicSource.sources.$_key.explore[$i].load()");
+            var res = await _runJs(_key!,
+                "ComicSource.sources.$_key.explore[$i].load()");
             if (res == null || res is! Map) {
               return const Res.error("Invalid response from explore load");
             }
@@ -534,7 +652,7 @@ class ComicSourceParser {
             final tokens = nextTokens;
             while (loaded.length < page && loaded.length < tokens.length) {
               final token = tokens[loaded.length];
-              final res = await JsEngine().runCode(
+              final res = await _runJs(_key!,
                   "ComicSource.sources.$_key.explore[$i].loadNext(${jsonEncode(token)})");
               if (res is! Map || res["comics"] is! List) {
                 return const Res.error("Invalid response from explore loadNext");
@@ -543,8 +661,12 @@ class ComicSourceParser {
                   .map<BaseComic>((e) => CustomComic.fromJson(e, _key!))
                   .toList();
               final next = res["next"] as String?;
-              loaded.add(comics);
-              if (next != null && !tokens.contains(next)) tokens.add(next);
+              if (loaded.length < 100) {
+                loaded.add(comics);
+              }
+              if (next != null && !tokens.contains(next) && tokens.length < 100) {
+                tokens.add(next);
+              }
             }
             return Res<List<BaseComic>>(
               page <= loaded.length
@@ -560,8 +682,8 @@ class ComicSourceParser {
       } else if (type == "multiPageComicList") {
         loadPage = (int page) async {
           try {
-            var res = await JsEngine()
-                .runCode("ComicSource.sources.$_key.explore[$i].load(${jsonEncode(page)})");
+            var res = await _runJs(_key!,
+                "ComicSource.sources.$_key.explore[$i].load(${jsonEncode(page)})");
             return Res(
                 List.generate(res["comics"].length,
                         (index) => CustomComic.fromJson(res["comics"][index], _key!)),
@@ -574,8 +696,8 @@ class ComicSourceParser {
       } else if (type == "multiPartPage") {
         loadMultiPart = () async {
           try {
-            var res = await JsEngine()
-                .runCode("ComicSource.sources.$_key.explore[$i].load()");
+            var res = await _runJs(_key!,
+                "ComicSource.sources.$_key.explore[$i].load()");
             if (res == null || res is! List) {
               return const Res.error("Invalid response from explore load");
             }
@@ -598,8 +720,8 @@ class ComicSourceParser {
       } else if (type == "mixed") {
         loadMixed = (index) async {
           try {
-            var res = await JsEngine()
-                .runCode("ComicSource.sources.$_key.explore[$i].load(${jsonEncode(index)})");
+            var res = await _runJs(_key!,
+                "ComicSource.sources.$_key.explore[$i].load(${jsonEncode(index)})");
             if (res == null || res is! Map) {
               return const Res.error("Invalid response from explore load");
             }
@@ -765,7 +887,7 @@ class ComicSourceParser {
         _checkExists("categoryComics.optionLoader")) {
       optionsLoader = (category, param) async {
         try {
-          final res = await JsEngine().runCode("""
+          final res = await _runJs(_key!, """
             ComicSource.sources.$_key.categoryComics.optionLoader(
               ${jsonEncode(category)}, ${jsonEncode(param)})
           """);
@@ -814,7 +936,7 @@ class ComicSourceParser {
       }
       rankingData = RankingData(options, (option, page) async{
         try {
-          var res = await JsEngine().runCode("""
+          var res = await _runJs(_key!, """
             ComicSource.sources.$_key.categoryComics.ranking.load(
               ${jsonEncode(option)}, ${jsonEncode(page)})
           """);
@@ -830,7 +952,7 @@ class ComicSourceParser {
     }
     return CategoryComicsData(options, (category, param, options, page) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.categoryComics.load(
             ${jsonEncode(category)}, 
             ${jsonEncode(param)}, 
@@ -909,7 +1031,7 @@ class ComicSourceParser {
           final loaded = ehPages[query]!;
           final tokens = ehTokens[query]!;
           while (loaded.length < page && loaded.length < tokens.length) {
-            final result = await JsEngine().runCode(
+            final result = await _runJs(_key!,
                 "ComicSource.sources.$_key.search.loadNext("
                 "${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, "
                 "${jsonEncode(tokens[loaded.length])})");
@@ -920,8 +1042,12 @@ class ComicSourceParser {
                 .map<BaseComic>((e) => CustomComic.fromJson(e, _key!))
                 .toList();
             final next = result["next"] as String?;
-            loaded.add(comics);
-            if (next != null && !tokens.contains(next)) tokens.add(next);
+            if (loaded.length < 100) {
+              loaded.add(comics);
+            }
+            if (next != null && !tokens.contains(next) && tokens.length < 100) {
+              tokens.add(next);
+            }
           }
           return Res<List<BaseComic>>(
             page <= loaded.length
@@ -943,7 +1069,7 @@ class ComicSourceParser {
               ${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, ${jsonEncode(page == 1 ? null : page.toString())})
           """;
         }
-        var res = await JsEngine().runCode(jsCode);
+        var res = await _runJs(_key!, jsCode);
         return Res(
             List.generate(res["comics"].length,
                 (index) => CustomComic.fromJson(res["comics"][index], _key!)),
@@ -958,7 +1084,7 @@ class ComicSourceParser {
   LoadComicFunc? _parseLoadComicFunc() {
     return (id) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.loadInfo(${jsonEncode(id)})
         """);
         if (res == null || res is! Map) {
@@ -1000,7 +1126,7 @@ class ComicSourceParser {
           // If loadInfo didn't return thumbnails, call loadThumbnails to get initial thumbnails
           if (res["thumbnails"] == null || (res["thumbnails"] is List && (res["thumbnails"] as List).isEmpty)) {
             try {
-              var thumbnailResult = await JsEngine().runCode("""
+              var thumbnailResult = await _runJs(_key!, """
                 ComicSource.sources.$_key.comic.loadThumbnails(${jsonEncode(id)}, null)
               """);
               if (thumbnailResult is Map && thumbnailResult["thumbnails"] is List) {
@@ -1027,11 +1153,14 @@ class ComicSourceParser {
               final token = ehNextTokens[page];
               if (token == null) return const Res(<String>[]);
               try {
-                final result = await JsEngine().runCode("""
+                final result = await _runJs(_key!, """
                   ComicSource.sources.$_key.comic.loadThumbnails(${jsonEncode(comicId)}, ${jsonEncode(token)})
                 """);
                 if (result is! Map || result["thumbnails"] is! List) {
                   return const Res.error("No thumbnails");
+                }
+                if (ehNextTokens.length >= 50) {
+                  ehNextTokens.remove(ehNextTokens.keys.first);
                 }
                 ehNextTokens[page + 1] = result["next"]?.toString();
                 return Res(List<String>.from(result["thumbnails"]));
@@ -1045,13 +1174,17 @@ class ComicSourceParser {
             if (page >= 2) {
               nextToken = (page - 2).toString();
             }
-            var result = await JsEngine().runCode("""
-              ComicSource.sources.$_key.comic.loadThumbnails(${jsonEncode(comicId)}, ${jsonEncode(nextToken)})
-            """);
-            if (result is Map && result["thumbnails"] is List) {
-              return Res(List<String>.from(result["thumbnails"]));
+            try {
+              var result = await _runJs(_key!, """
+                ComicSource.sources.$_key.comic.loadThumbnails(${jsonEncode(comicId)}, ${jsonEncode(nextToken)})
+              """);
+              if (result is Map && result["thumbnails"] is List) {
+                return Res(List<String>.from(result["thumbnails"]));
+              }
+              return const Res.error("No thumbnails");
+            } catch (e) {
+              return Res.error(e.toString());
             }
-            return const Res.error("No thumbnails");
           };
         }
 
@@ -1104,7 +1237,7 @@ class ComicSourceParser {
   LoadComicPagesFunc? _parseLoadComicPagesFunc() {
     return (id, ep) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.loadEp(${jsonEncode(id)}, ${jsonEncode(ep)})
         """);
         if (res == null || res is! Map) {
@@ -1140,7 +1273,7 @@ class ComicSourceParser {
         return const Res.error("Not login");
       }
       var res = await func();
-      if (res.error && res.errorMessage!.contains("Login expired")) {
+      if (res.error && (res.errorMessage?.contains("Login expired") ?? false)) {
         if (!identical(ComicSource.find(_key!), source)) {
           return const Res.error("Comic Source Not Found");
         }
@@ -1161,7 +1294,7 @@ class ComicSourceParser {
     Future<Res<bool>> addOrDelFavFunc(comicId, folderId, isAdding) async {
       func() async {
         try {
-          await JsEngine().runCode("""
+          await _runJs(_key!, """
             ComicSource.sources.$_key.favorites.addOrDelFavorite(
               ${jsonEncode(comicId)}, ${jsonEncode(folderId)}, ${jsonEncode(isAdding)})
           """);
@@ -1194,7 +1327,7 @@ class ComicSourceParser {
             final loaded = favoritePages[query]!;
             final tokens = favoriteTokens[query]!;
             while (loaded.length < page && loaded.length < tokens.length) {
-              final result = await JsEngine().runCode("""
+              final result = await _runJs(_key!, """
                 ComicSource.sources.$_key.favorites.loadNext(
                   ${jsonEncode(tokens[loaded.length])}, ${jsonEncode(folder)})
               """);
@@ -1202,16 +1335,20 @@ class ComicSourceParser {
                 return const Res.error("Invalid response from favorites.loadNext");
               }
               final next = result["next"]?.toString();
-              loaded.add((result["comics"] as List)
-                  .map<BaseComic>((e) => CustomComic.fromJson(e, _key!)).toList());
-              if (next != null && !tokens.contains(next)) tokens.add(next);
+              if (loaded.length < 100) {
+                loaded.add((result["comics"] as List)
+                    .map<BaseComic>((e) => CustomComic.fromJson(e, _key!)).toList());
+              }
+              if (next != null && !tokens.contains(next) && tokens.length < 100) {
+                tokens.add(next);
+              }
             }
             return Res<List<BaseComic>>(
               page <= loaded.length ? List.of(loaded[page - 1]) : <BaseComic>[],
               subData: loaded.length == tokens.length ? loaded.length : null,
             );
           }
-          var res = await JsEngine().runCode("""
+          var res = await _runJs(_key!, """
             ComicSource.sources.$_key.favorites.loadComics(
               ${jsonEncode(page)}, ${jsonEncode(folder)})
           """);
@@ -1246,7 +1383,7 @@ class ComicSourceParser {
       loadFolders = ([String? comicId]) async {
         Future<Res<Map<String, String>>> func() async{
           try {
-            var res = await JsEngine().runCode("""
+            var res = await _runJs(_key!, """
             ComicSource.sources.$_key.favorites.loadFolders(${jsonEncode(comicId)})
           """);
             List<String>? subData;
@@ -1264,7 +1401,7 @@ class ComicSourceParser {
       };
       addFolder = (name) async {
         try {
-          await JsEngine().runCode("""
+          await _runJs(_key!, """
             ComicSource.sources.$_key.favorites.addFolder(${jsonEncode(name)})
           """);
           return const Res(true);
@@ -1275,7 +1412,7 @@ class ComicSourceParser {
       };
       deleteFolder = (key) async {
         try {
-          await JsEngine().runCode("""
+          await _runJs(_key!, """
             ComicSource.sources.$_key.favorites.deleteFolder(${jsonEncode(key)})
           """);
           return const Res(true);
@@ -1302,7 +1439,7 @@ class ComicSourceParser {
     if(!_checkExists("comic.loadComments")) return null;
     return (id, subId, page, replyTo) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.loadComments(
             ${jsonEncode(id)}, ${jsonEncode(subId)}, ${jsonEncode(page)}, ${jsonEncode(replyTo)})
         """);
@@ -1349,7 +1486,7 @@ class ComicSourceParser {
     return (id, subId, content, replyTo) async {
       Future<Res<bool>> func() async{
         try {
-          await JsEngine().runCode("""
+          await _runJs(_key!, """
             ComicSource.sources.$_key.comic.sendComment(
               ${jsonEncode(id)}, ${jsonEncode(subId)}, ${jsonEncode(content)}, ${jsonEncode(replyTo)})
           """);
@@ -1360,8 +1497,12 @@ class ComicSourceParser {
         }
       }
       var res = await func();
-      if(res.error && res.errorMessage!.contains("Login expired")){
-        var reLoginRes = await ComicSource.find(_key!)!.reLogin();
+      if(res.error && (res.errorMessage?.contains("Login expired") ?? false)){
+        final source = ComicSource.find(_key!);
+        if (source == null) {
+          return const Res.error("Comic Source Not Found");
+        }
+        var reLoginRes = await source.reLogin();
         if (!reLoginRes) {
           return Res.error(_key == 'copy_manga'
               ? copyMangaReLoginFailedMessage
@@ -1378,7 +1519,7 @@ class ComicSourceParser {
     if (!_checkExists("comic.voteComment")) return null;
     return (id, subId, commentId, isUp, isCancel) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.voteComment(${jsonEncode(id)}, ${jsonEncode(subId)}, ${jsonEncode(commentId)}, ${jsonEncode(isUp)}, ${jsonEncode(isCancel)})
         """);
         return Res(res is num ? res.toInt() : null);
@@ -1393,7 +1534,7 @@ class ComicSourceParser {
     if (!_checkExists("comic.likeComment")) return null;
     return (id, subId, commentId, isLiking) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.likeComment(${jsonEncode(id)}, ${jsonEncode(subId)}, ${jsonEncode(commentId)}, ${jsonEncode(isLiking)})
         """);
         return Res(res is num ? res.toInt() : null);
@@ -1408,7 +1549,7 @@ class ComicSourceParser {
     if (!_checkExists("comic.likeComic")) return null;
     return (id, isLiking) async {
       try {
-        await JsEngine().runCode("""
+        await _runJs(_key!, """
           ComicSource.sources.$_key.comic.likeComic(${jsonEncode(id)}, ${jsonEncode(isLiking)})
         """);
         return const Res(null);
@@ -1423,7 +1564,7 @@ class ComicSourceParser {
     if(!_checkExists("comic.loadChapterComments")) return null;
     return (comicId, epId, page, replyTo) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.loadChapterComments(
             ${jsonEncode(comicId)}, ${jsonEncode(epId)}, ${jsonEncode(page)}, ${jsonEncode(replyTo)})
         """);
@@ -1453,7 +1594,7 @@ class ComicSourceParser {
     if(!_checkExists("comic.sendChapterComment")) return null;
     return (comicId, epId, content, replyTo) async {
       try {
-        var res = await JsEngine().runCode("""
+        var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.sendChapterComment(
             ${jsonEncode(comicId)}, ${jsonEncode(epId)}, ${jsonEncode(content)}, ${jsonEncode(replyTo)})
         """);
@@ -1473,7 +1614,7 @@ class ComicSourceParser {
       return null;
     }
     return (imageKey, comicId, ep) async {
-      var res = await JsEngine().runCode("""
+      var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.onImageLoad(
             ${jsonEncode(imageKey)}, ${jsonEncode(comicId)}, ${jsonEncode(ep)})
         """);
@@ -1481,7 +1622,7 @@ class ComicSourceParser {
         Log.error("Network", "function onImageLoad return invalid data: ${res.runtimeType}");
         throw "function onImageLoad return invalid data";
       }
-      return res as Map<String, dynamic>;
+      return Map<String, dynamic>.from(res);
     };
   }
 
@@ -1490,14 +1631,14 @@ class ComicSourceParser {
       return null;
     }
     return (imageKey) async {
-      var res = await JsEngine().runCode("""
+      var res = await _runJs(_key!, """
           ComicSource.sources.$_key.comic.onThumbnailLoad(${jsonEncode(imageKey)})
         """);
       if(res is! Map) {
         Log.error("Network", "function onThumbnailLoad return invalid data");
         throw "function onThumbnailLoad return invalid data";
       }
-      return res as Map<String, dynamic>;
+      return Map<String, dynamic>.from(res);
     };
   }
 

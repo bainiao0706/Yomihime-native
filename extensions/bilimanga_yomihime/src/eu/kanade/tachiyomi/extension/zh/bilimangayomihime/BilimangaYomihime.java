@@ -138,12 +138,13 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
     );
 
     private static final Pattern PAGE_NUM_PATTERN = Pattern.compile("_(\\d+)_\\d+_\\d+_\\d+\\.html");
+    private static final Pattern PAGE_QUERY_PATTERN = Pattern.compile("[?&]page=(\\d+)");
     private static final Pattern TOP_PAGE_PATTERN = Pattern.compile("/(\\d+)\\.html");
     private static final Pattern CHAPTER_NUM_PATTERN = Pattern.compile("第\\s*([0-9０-９]+(?:\\.[0-9０-９]+)?)\\s*[話话章回]");
     private static final Pattern DETAIL_ID_PATTERN = Pattern.compile("/detail/(\\d+)\\.html");
 
     private final Object throttleLock = new Object();
-    private long lastRequestAtMs = 0L;
+    private long lastRequestAtNanos = 0L;
     private volatile OkHttpClient cachedClient;
 
     @Override
@@ -188,8 +189,11 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
         SharedPreferences prefs = safePrefs();
         if (prefs != null) {
             String custom = prefs.getString(PREF_CUSTOM_USER_AGENT, "");
-            if (custom != null && !custom.trim().isEmpty()) {
-                return custom.trim();
+            if (custom != null) {
+                String sanitized = custom.replace("\r", "").replace("\n", "").trim();
+                if (!sanitized.isEmpty()) {
+                    return sanitized;
+                }
             }
         }
         return DEFAULT_MOBILE_UA;
@@ -302,18 +306,26 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
         }
     }
 
-    private void applyGentleThrottle() {
+    private void applyGentleThrottle() throws IOException {
+        long waitNanos;
         synchronized (throttleLock) {
-            long now = System.currentTimeMillis();
-            long elapsed = now - lastRequestAtMs;
-            if (elapsed < CONSERVATIVE_MIN_INTERVAL_MS && lastRequestAtMs > 0L) {
-                try {
-                    Thread.sleep(CONSERVATIVE_MIN_INTERVAL_MS - elapsed);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
+            long now = System.nanoTime();
+            long intervalNanos = TimeUnit.MILLISECONDS.toNanos(CONSERVATIVE_MIN_INTERVAL_MS);
+            long scheduled = (lastRequestAtNanos != 0L && (lastRequestAtNanos + intervalNanos - now) > 0L)
+                ? lastRequestAtNanos + intervalNanos
+                : now;
+            lastRequestAtNanos = scheduled;
+            waitNanos = scheduled - now;
+        }
+        if (waitNanos > 0L) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(waitNanos);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                java.io.InterruptedIOException ioe = new java.io.InterruptedIOException("Interrupted while throttling request");
+                ioe.initCause(ie);
+                throw ioe;
             }
-            lastRequestAtMs = System.currentTimeMillis();
         }
     }
 
@@ -534,11 +546,8 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
             Integer parsed = tryParseInt(strong.text().trim());
             if (parsed != null && parsed > 0) currentPage = parsed;
         } else {
-            Matcher m = (isTopPage ? TOP_PAGE_PATTERN : PAGE_NUM_PATTERN).matcher(currentUrl);
-            if (m.find()) {
-                Integer parsed = tryParseInt(m.group(1));
-                if (parsed != null && parsed > 0) currentPage = parsed;
-            }
+            Integer parsed = matchPageNumber(currentUrl, isTopPage);
+            if (parsed != null && parsed > 0) currentPage = parsed;
         }
 
         int maxPage = currentPage;
@@ -547,17 +556,28 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
             if (num != null && num > maxPage) {
                 maxPage = num;
             }
-            String href = a.attr("href");
-            Matcher m = (isTopPage ? TOP_PAGE_PATTERN : PAGE_NUM_PATTERN).matcher(href);
-            if (m.find()) {
-                Integer hrefNum = tryParseInt(m.group(1));
-                if (hrefNum != null && hrefNum > maxPage) {
-                    maxPage = hrefNum;
-                }
+            Integer hrefNum = matchPageNumber(a.attr("href"), isTopPage);
+            if (hrefNum != null && hrefNum > maxPage) {
+                maxPage = hrefNum;
             }
         }
         if (maxPage > currentPage) return true;
         return pageLink.selectFirst("a.next") != null;
+    }
+
+    private static Integer matchPageNumber(String url, boolean isTopPage) {
+        if (url == null || url.isEmpty()) return null;
+        Matcher m = (isTopPage ? TOP_PAGE_PATTERN : PAGE_NUM_PATTERN).matcher(url);
+        if (m.find()) {
+            return tryParseInt(m.group(1));
+        }
+        if (!isTopPage) {
+            Matcher qm = PAGE_QUERY_PATTERN.matcher(url);
+            if (qm.find()) {
+                return tryParseInt(qm.group(1));
+            }
+        }
+        return null;
     }
 
     // -------------------------------------------------------------------------
@@ -757,7 +777,14 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
     ) {
         for (Element link : links) {
             String href = link.attr("href").trim();
-            if (href.isEmpty() || href.contains("/catalog") || href.startsWith("javascript:")) continue;
+            String lowerHref = href.toLowerCase(Locale.ROOT);
+            if (href.isEmpty() || lowerHref.contains("/catalog") || lowerHref.startsWith("javascript:")
+                || lowerHref.startsWith("data:") || lowerHref.startsWith("vbscript:")) continue;
+            if (lowerHref.startsWith("http://") || lowerHref.startsWith("https://")) {
+                if (!isAllowedBilimangaUrl(href)) continue;
+            } else if (lowerHref.matches("^[a-z][a-z0-9+.-]*:.*")) {
+                continue;
+            }
             String relUrl = normalizePath(href);
             if (!seenUrls.add(relUrl)) continue;
 
@@ -804,6 +831,9 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
 
     private List<Page> extractPagesViaWebView(SChapter chapter) {
         final String chapterUrl = absoluteUrl(chapter.getUrl());
+        if (!isAllowedBilimangaUrl(chapterUrl)) {
+            throw new IllegalArgumentException("不允許的章節連結: " + chapterUrl);
+        }
         final String mobileUa = getEffectiveUserAgent();
 
         final Application app;
@@ -821,11 +851,15 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
         final AtomicBoolean pageFinishedOnce = new AtomicBoolean(false);
         final AtomicInteger polls = new AtomicInteger(0);
         final AtomicReference<WebView> webViewRef = new AtomicReference<>(null);
+        final AtomicReference<Runnable> initRunnableRef = new AtomicReference<>(null);
+        final AtomicReference<Runnable> pollRunnableRef = new AtomicReference<>(null);
+        final AtomicReference<Runnable> fallbackRunnableRef = new AtomicReference<>(null);
         final long startMs = System.currentTimeMillis();
 
         final String extractJs = buildExtractImagesJs();
 
-        mainHandler.post(() -> {
+        final Runnable initRunnable = () -> {
+            if (finished.get()) return;
             final WebView webView;
             try {
                 webView = new WebView(app);
@@ -834,6 +868,16 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
                 errorRef.set("初始化內置 WebView 失敗: " + t.getMessage());
                 finished.set(true);
                 latch.countDown();
+                return;
+            }
+            if (finished.get()) {
+                if (webViewRef.compareAndSet(webView, null)) {
+                    try {
+                        webView.stopLoading();
+                        webView.destroy();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 return;
             }
 
@@ -880,6 +924,7 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
                     }
                 });
             };
+            pollRunnableRef.set(pollHolder[0]);
 
             webView.setWebViewClient(new WebViewClient() {
                 @Override
@@ -900,12 +945,16 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
             });
 
             webView.loadUrl(chapterUrl);
-            mainHandler.postDelayed(() -> {
+            final Runnable fallbackRunnable = () -> {
                 if (!pageFinishedOnce.get() && !finished.get()) {
                     pollHolder[0].run();
                 }
-            }, 1500L);
-        });
+            };
+            fallbackRunnableRef.set(fallbackRunnable);
+            mainHandler.postDelayed(fallbackRunnable, 1500L);
+        };
+        initRunnableRef.set(initRunnable);
+        mainHandler.post(initRunnable);
 
         try {
             boolean done = latch.await(WEBVIEW_TIMEOUT_MS + 5_000L, TimeUnit.MILLISECONDS);
@@ -917,15 +966,42 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
             throw new IllegalStateException("載入章節頁面已中斷");
         } finally {
             finished.set(true);
+            final Runnable pendingInit = initRunnableRef.getAndSet(null);
+            if (pendingInit != null) {
+                mainHandler.removeCallbacks(pendingInit);
+            }
+            final Runnable pendingPoll = pollRunnableRef.getAndSet(null);
+            if (pendingPoll != null) {
+                mainHandler.removeCallbacks(pendingPoll);
+            }
+            final Runnable pendingFallback = fallbackRunnableRef.getAndSet(null);
+            if (pendingFallback != null) {
+                mainHandler.removeCallbacks(pendingFallback);
+            }
             final WebView toDestroy = webViewRef.getAndSet(null);
             if (toDestroy != null) {
-                mainHandler.post(() -> {
+                final CountDownLatch cleanupLatch = new CountDownLatch(1);
+                boolean posted = mainHandler.post(() -> {
                     try {
                         toDestroy.stopLoading();
                         toDestroy.destroy();
                     } catch (Throwable ignored) {
+                    } finally {
+                        cleanupLatch.countDown();
                     }
                 });
+                if (posted) {
+                    boolean wasInterrupted = Thread.interrupted();
+                    try {
+                        cleanupLatch.await(2_000L, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ie) {
+                        wasInterrupted = true;
+                    } finally {
+                        if (wasInterrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
             }
         }
 
@@ -1387,11 +1463,35 @@ public final class BilimangaYomihime extends HttpSource implements ConfigurableS
         return u;
     }
 
+    private static boolean isAllowedBilimangaUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) return false;
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return false;
+            String lowerHost = host.toLowerCase(Locale.ROOT);
+            return lowerHost.equals("bilimanga.net") || lowerHost.endsWith(".bilimanga.net");
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
     private static String absoluteUrl(String pathOrUrl) {
         if (pathOrUrl == null || pathOrUrl.trim().isEmpty()) return BASE_URL + "/";
         String u = pathOrUrl.trim();
-        if (u.startsWith("http://") || u.startsWith("https://")) return u;
+        String lower = u.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
+            return BASE_URL + "/";
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return u;
         if (u.startsWith("//")) return "https:" + u;
+        if (lower.matches("^[a-z][a-z0-9+.-]*:.*")) {
+            return BASE_URL + "/";
+        }
         if (!u.startsWith("/")) u = "/" + u;
         return BASE_URL + u;
     }

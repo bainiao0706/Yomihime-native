@@ -180,6 +180,7 @@ class _StreamingMockHost extends ExtensionHost {
   final int pagesPerChapter;
   final Duration stepDelay;
   bool loseTask = false;
+  void Function(String outputDir)? beforeStreaming;
   final List<JsonMap> limitsCalls = <JsonMap>[];
   final List<JsonMap> enqueueCalls = <JsonMap>[];
   final List<String> cancelledTasks = <String>[];
@@ -234,7 +235,12 @@ class _StreamingMockHost extends ExtensionHost {
     required List<JsonMap> pages,
     required int maxChapters,
     required int maxGlobalImages,
+    String? jar,
+    String? runtime,
+    String profileId = 'default',
+    JsonMap? Function()? session,
   }) async {
+    beforeStreaming?.call(outputDir);
     enqueueCalls.add({
       'source': source,
       'taskId': taskId,
@@ -716,6 +722,65 @@ void main() {
       }
     });
 
+    for (final streaming in [false, true]) {
+      test('102 chapters at 12/32 with streaming=$streaming', () async {
+        const count = 102;
+        const pages = 16;
+        final server = await _LoopbackImageServer.start();
+        addTearDown(server.close);
+        final host = streaming
+            ? _StreamingMockHost(root,
+                pagesPerChapter: pages, stepDelay: Duration.zero)
+            : _LoopbackHttpHost(root,
+                serverPort: server.port, pagesPerChapter: pages);
+        final lib = Library(root, host: host);
+        addTearDown(lib.dispose);
+        await LabsConfig.instance.unlock();
+        lib.setLabsDownloadEnabled(true);
+        lib.setLabsDownloadChapters(12);
+        lib.setLabsDownloadImages(32);
+        _registerSource(lib, '10', 'Batch');
+        final bookId = _insertBook(lib);
+        final ids = _insertChapters(lib, bookId, count);
+        var updates = 0;
+        var notifications = 0;
+        lib.downloadProgress.addListener(() => updates++);
+        lib.addListener(() => notifications++);
+        final watch = Stopwatch()..start();
+        var lastTick = 0;
+        var maxGap = 0;
+        final timer = Timer.periodic(const Duration(milliseconds: 10), (_) {
+          final now = watch.elapsedMilliseconds;
+          if (now - lastTick > maxGap) maxGap = now - lastTick;
+          lastTick = now;
+        });
+        addTearDown(timer.cancel);
+        expect(lib.enqueueChapters(lib.book(bookId), lib.chapters(bookId)), count);
+        expect(notifications, lessThan(count));
+        await _waitUntil(() => lib.downloadQueue.isEmpty,
+            timeout: const Duration(seconds: 90));
+        timer.cancel();
+        final metrics = lib.downloadMetrics;
+        printOnFailure('102 chapters streaming=$streaming: $metrics, '
+            'progress updates=$updates, max tick gap=${maxGap}ms');
+        expect(metrics['peakChapters'], 12);
+        expect(metrics['completedPages'], count * pages);
+        expect(updates, inInclusiveRange(1, watch.elapsedMilliseconds ~/ 150 + 1));
+        expect(maxGap, lessThan(2000));
+        if (host is _StreamingMockHost) {
+          expect(host.enqueueCalls, hasLength(count));
+          expect(host.enqueueCalls.every((c) => c['maxGlobalImages'] == 32), isTrue);
+        } else {
+          expect(server.totalRequests, count * pages);
+          expect(metrics['peakImageRequests'], 32);
+          expect(server.peakInFlight, lessThanOrEqualTo(32));
+        }
+        for (final id in ids) {
+          expect(lib.offlineDirectory(id), isNotNull);
+        }
+      }, timeout: const Timeout(Duration(minutes: 2)));
+    }
+
     test('12/128 mode runs 12 chapters x 16 pages = 192 pages with shared global semaphore & UI responsiveness',
         () async {
       final server = await _LoopbackImageServer.start(
@@ -857,6 +922,14 @@ void main() {
       lib.enqueueBookDownloads(bookId);
       await _waitUntil(() => firstStarted);
 
+      final stage = Directory(
+          lib.rows('SELECT path FROM pending_downloads').single['path'] as String);
+      for (var i = 0; i < 2; i++) {
+        expect(await File(p.join(stage.path, '$i.img')).length(), 0);
+      }
+      expect(lib.downloads[chIds.first], 0);
+      expect(lib.offlineDirectory(chIds.first), isNull);
+
       // Pause queue: queued tasks become paused.
       lib.pauseDownloads();
       expect(lib.downloadsPaused, isTrue);
@@ -877,6 +950,8 @@ void main() {
       );
       expect(lib.offlineDirectory(chIds[0]), isNull);
       expect(lib.offlineDirectory(chIds[1]), isNull);
+
+      await _waitUntil(() => !stage.existsSync());
 
       // Resume downloads: chIds[2] should complete cleanly.
       lib.resumeDownloads();
@@ -989,10 +1064,17 @@ void main() {
       final bookId = _insertBook(lib);
       final chIds = _insertChapters(lib, bookId, 1);
 
+      final initialLengths = <int>[];
+      host.beforeStreaming = (path) {
+        for (var i = 0; i < 3; i++) {
+          initialLengths.add(File(p.join(path, '$i.img')).lengthSync());
+        }
+      };
       lib.enqueueBookDownloads(bookId);
       await _waitUntil(() => lib.downloadQueue.isEmpty);
 
       expect(host.limitsCalls, isNotEmpty);
+      expect(initialLengths, [0, 0, 0]);
       expect(host.limitsCalls.last['maxChapters'], 6);
       expect(host.limitsCalls.last['maxGlobalImages'], 32);
       expect(host.enqueueCalls.length, 1);

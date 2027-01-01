@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,18 @@ import 'package:pica_comic/embedded/classic_detail_page.dart';
 import 'package:pica_comic/embedded/classic_more_pages.dart';
 import 'package:pica_comic/embedded/extension_host.dart' show JsonMap;
 import 'package:pica_comic/embedded/library.dart';
+
+class _BusyDownloadLibrary extends Library {
+  _BusyDownloadLibrary(super.home);
+
+  final gate = Completer<void>();
+
+  @override
+  int get chapterWorkerLimit => 12;
+
+  @override
+  Future<void> download(JsonMap book, JsonMap ch) => gate.future;
+}
 
 class _FakeRecLibrary extends Library {
   _FakeRecLibrary(
@@ -91,6 +104,79 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
     }
   }
+
+  testWidgets('batch download leaves detail and queue controls interactive',
+      (tester) async {
+    final busy = _BusyDownloadLibrary(dir.createTempSync('busy'));
+    addTearDown(busy.dispose);
+    busy.merge({
+      'format': 'yomihime/1',
+      'books': [
+        {
+          'source': '42',
+          'title': 'Batch',
+          'url': '/batch',
+          'cover': '',
+          'labels': <String>[],
+          'chapters': List.generate(102, (i) => {
+                'name': 'Chapter $i',
+                'url': '/batch/$i',
+                'ordinal': i,
+                'added': i + 1,
+                'page': 1,
+                'total': 1,
+                'visited': 0,
+                'finished': 0,
+                'bookmark': 0,
+                'marked': 0,
+              }),
+        }
+      ],
+    });
+    final id = busy.books.first['id'] as int;
+    await pumpAtSize(tester, const Size(1280, 900), EmbeddedMangaDetailPage(
+      library: busy,
+      bookId: id,
+      onReadChapter: (_, __) async {},
+      onNotice: (_) {},
+    ));
+    await tester.tap(find.byTooltip('批量下载章节'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下载全部未下载 (102)'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(busy.downloadQueue, hasLength(102));
+    expect(find.byType(ListTile, skipOffstage: false).evaluate().length,
+        lessThan(30));
+    await tester.tap(find.byTooltip('下载队列 · 下载中 12 · 等待 90 · 失败 0'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.byTooltip('暂停全部下载'));
+    await tester.pump();
+    expect(busy.downloadsPaused, isTrue);
+    expect(busy.downloadQueue.where((t) => t.status == 'paused'), hasLength(90));
+    busy.gate.complete();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('large download queue builds visible tasks on demand', (tester) async {
+    lib.pauseDownloads();
+    final book = <String, dynamic>{'source': '10', 'id': 1, 'title': 'Batch'};
+    final chapters = List.generate(102, (i) => <String, dynamic>{
+      'id': i + 1,
+      'name': 'Chapter ${i + 1}',
+    });
+    expect(lib.enqueueChapters(book, chapters), 102);
+    await pumpAtSize(tester, const Size(1000, 720),
+        EmbeddedDownloadQueuePage(library: lib));
+    expect(find.byType(ListTile, skipOffstage: false).evaluate().length,
+        inInclusiveRange(1, 20));
+    await tester.enterText(find.byType(TextField), 'Chapter 102');
+    await tester.pumpAndSettle();
+    expect(find.byType(ListTile), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   void seedCalendarBooks(Library target) {
     final now = DateTime.now();
@@ -297,7 +383,9 @@ void main() {
         onOpenBook: (_) async {},
       ),
     );
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await tester.pumpAndSettle();
     expect(find.text('无可用图源'), findsOneWidget);
 
@@ -334,7 +422,9 @@ void main() {
         onOpenBook: (_) async {},
       ),
     );
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await tester.pumpAndSettle();
     expect(find.textContaining('部分图源查询失败（1/2）'), findsOneWidget);
     expect(find.text('重试失败图源'), findsOneWidget);
@@ -372,7 +462,9 @@ void main() {
         onOpenBook: (_) async {},
       ),
     );
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await tester.pumpAndSettle();
     expect(find.textContaining('部分图源查询失败（1/2）'), findsOneWidget);
     expect(find.text('重试失败图源'), findsOneWidget);
@@ -403,7 +495,9 @@ void main() {
         onOpenBook: (_) async {},
       ),
     );
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await tester.pumpAndSettle();
     expect(find.text('全部图源查询失败'), findsOneWidget);
     expect(find.text('重试全部'), findsOneWidget);
@@ -434,7 +528,9 @@ void main() {
         onOpenBook: (_) async {},
       ),
     );
-    await tester.tap(find.text('跨源推荐'));
+    await tester.tap(find.byTooltip('推荐来源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跨源搜索'));
     await tester.pumpAndSettle();
     expect(find.text('暂无推荐结果'), findsOneWidget);
   });

@@ -24,42 +24,46 @@ data class InstalledPackage(
     val info: PackageInfo
         get() =
             ApkParsers.getMetaInfo(apk).toPackageInfo(apk).also {
-                val parsed = ApkFile(apk)
-                val dbFactory = DocumentBuilderFactory.newInstance()
-                val dBuilder = dbFactory.newDocumentBuilder()
-                val doc =
-                    parsed.manifestXml.byteInputStream().use {
-                        dBuilder.parse(it)
-                    }
+                ApkFile(apk).use { parsed ->
+                    val dbFactory =
+                        DocumentBuilderFactory.newInstance().apply {
+                            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                        }
+                    val dBuilder = dbFactory.newDocumentBuilder()
+                    val doc =
+                        parsed.manifestXml.byteInputStream().use { stream ->
+                            dBuilder.parse(stream)
+                        }
 
-                it.applicationInfo.metaData =
-                    Bundle().apply {
-                        val appTag = doc.getElementsByTagName("application").item(0)
+                    it.applicationInfo.metaData =
+                        Bundle().apply {
+                            val appTag = doc.getElementsByTagName("application").item(0)
 
-                        appTag
-                            ?.childNodes
-                            ?.toList()
-                            ?.filter {
-                                it.nodeType == Node.ELEMENT_NODE
-                            }?.map {
-                                it as Element
-                            }?.filter {
-                                it.tagName == "meta-data"
-                            }?.map {
-                                putString(
-                                    it.attributes.getNamedItem("android:name").nodeValue,
-                                    it.attributes.getNamedItem("android:value").nodeValue,
-                                )
-                            }
-                    }
+                            appTag
+                                ?.childNodes
+                                ?.toList()
+                                ?.filter { node ->
+                                    node.nodeType == Node.ELEMENT_NODE
+                                }?.map { node ->
+                                    node as Element
+                                }?.filter { el ->
+                                    el.tagName == "meta-data"
+                                }?.map { el ->
+                                    putString(
+                                        el.attributes.getNamedItem("android:name").nodeValue,
+                                        el.attributes.getNamedItem("android:value").nodeValue,
+                                    )
+                                }
+                        }
 
-                it.signatures =
-                    (
-                        parsed.apkSingers.flatMap { it.certificateMetas }
-                        // + parsed.apkV2Singers.flatMap { it.certificateMetas }
-                    ) // Blocked by: https://github.com/hsiafan/apk-parser/issues/72
-                        .map { Signature(it.data) }
-                        .toTypedArray()
+                    it.signatures =
+                        (
+                            parsed.apkSingers.flatMap { signer -> signer.certificateMetas }
+                            // + parsed.apkV2Singers.flatMap { it.certificateMetas }
+                        ) // Blocked by: https://github.com/hsiafan/apk-parser/issues/72
+                            .map { cert -> Signature(cert.data) }
+                            .toTypedArray()
+                }
             }
 
     fun verify(): Boolean {
@@ -74,17 +78,17 @@ data class InstalledPackage(
 
     fun writeIcon() {
         try {
-            val icons = ApkFile(apk).allIcons
-
             val read =
-                icons
-                    .filter { it.isFile }
-                    .map {
-                        it.data.inputStream().use {
-                            ImageIO.read(it)
-                        }
-                    }.sortedByDescending { it.width * it.height }
-                    .firstOrNull() ?: return
+                ApkFile(apk).use { parsed ->
+                    parsed.allIcons
+                        .filter { it.isFile }
+                        .mapNotNull { face ->
+                            face.data.inputStream().use { stream ->
+                                ImageIO.read(stream)
+                            }
+                        }.sortedByDescending { it.width * it.height }
+                        .firstOrNull()
+                } ?: return
 
             ImageIO.write(read, "png", icon)
         } catch (e: Exception) {

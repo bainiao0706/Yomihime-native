@@ -147,8 +147,10 @@ class EhDownloadingItem extends DownloadingItem{
     }
     if (result == null) throw StateError('Cover download did not complete');
     final bytes = result.data ?? await result.getFile().readAsBytes();
-    await file.create(recursive: true);
-    await file.writeAsBytes(bytes);
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(file.path);
   }
 
   int? _currentBytes;
@@ -176,6 +178,7 @@ class EhDownloadingItem extends DownloadingItem{
   _IsolateDownloader? _downloader;
 
   bool _stop = false;
+  bool _finished = false;
   int _generation = 0;
 
   String? _downloadLink;
@@ -194,6 +197,7 @@ class EhDownloadingItem extends DownloadingItem{
     } else {
       final generation = ++_generation;
       _stop = false;
+      _finished = false;
       await Future<void>.value();
       if (_stop || generation != _generation) return;
       try{
@@ -237,7 +241,9 @@ class EhDownloadingItem extends DownloadingItem{
               _currentSpeed = speed;
               updateInfo?.call();
               if(current == total){
-                if (DownloadManager().downloading.firstOrNull != this) return;
+                if (!identical(DownloadManager().downloading.firstOrNull, this)) {
+                  return;
+                }
                 finish();
               }
             },
@@ -255,7 +261,9 @@ class EhDownloadingItem extends DownloadingItem{
     }
   }
 
-  void finish() async{
+  void finish() async {
+    if (_finished || _stop) return;
+    _finished = true;
     onFinish?.call();
   }
 
@@ -278,10 +286,20 @@ class EhDownloadingItem extends DownloadingItem{
     } else {
       _stop = true;
       _generation++;
-      _downloader?.stop();
-      var directory = Directory(path);
-      if(await directory.exists()) {
-        await directory.delete(recursive: true);
+      final downloader = _downloader;
+      _downloader = null;
+      await downloader?.stop();
+      if (downloadManager.isExists(id)) {
+        final tempZip = File("$path/temp.zip");
+        if (await tempZip.exists()) {
+          await tempZip.delete();
+        }
+        return;
+      }
+      if (directory == null || directory!.isEmpty) return;
+      var dir = Directory(path);
+      if(await dir.exists()) {
+        await dir.delete(recursive: true);
       }
     }
   }
@@ -310,10 +328,11 @@ class _IsolateDownloader{
 
   final String savePath;
 
-  late ReceivePort port;
+  ReceivePort? port;
 
   SendPort? sendPort;
   bool _stopped = false;
+  Completer<void>? _stoppedCompleter;
 
   final void Function(int current, int total, int speed) updateInfo;
 
@@ -324,46 +343,132 @@ class _IsolateDownloader{
 
   Isolate? isolate;
 
-  void stop(){
-    _stopped = true;
-    if (sendPort != null) {
-      sendPort!.send("stop");
-      isolate = null;
-      port.close();
+  void _closePort() {
+    port?.close();
+    port = null;
+  }
+
+  void _completeStopped() {
+    final c = _stoppedCompleter;
+    if (c != null && !c.isCompleted) {
+      c.complete();
     }
   }
 
-  void pause(){
-    stop();
+  Future<void> stop() async {
+    if (_stopped) {
+      await _stoppedCompleter?.future;
+      return;
+    }
+    _stopped = true;
+    final completer = Completer<void>();
+    _stoppedCompleter = completer;
+    if (sendPort != null) {
+      try {
+        sendPort!.send("stop");
+      } catch (_) {
+        isolate?.kill(priority: Isolate.immediate);
+        isolate = null;
+        _closePort();
+        _completeStopped();
+        return;
+      }
+      await completer.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          isolate?.kill(priority: Isolate.immediate);
+          isolate = null;
+          _closePort();
+          _completeStopped();
+        },
+      );
+    } else if (isolate == null) {
+      _closePort();
+      _completeStopped();
+    } else {
+      await completer.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          isolate?.kill(priority: Isolate.immediate);
+          isolate = null;
+          _closePort();
+          _completeStopped();
+        },
+      );
+    }
   }
 
-  void start() async{
-    port = ReceivePort();
-    isolate = await Isolate.spawn<_DownloadData>(run, _DownloadData(
-        port.sendPort, url, savePath, await getProxy()));
+  void pause() {
+    unawaited(stop());
+  }
+
+  void start() async {
+    final receivePort = ReceivePort();
+    port = receivePort;
+    try {
+      final proxy = await getProxy();
+      if (_stopped) {
+        _closePort();
+        _completeStopped();
+        return;
+      }
+      isolate = await Isolate.spawn<_DownloadData>(
+        run,
+        _DownloadData(receivePort.sendPort, url, savePath, proxy),
+      );
+    } catch (e, s) {
+      _closePort();
+      _completeStopped();
+      LogManager.addLog(LogLevel.error, "Download", "$e\n$s");
+      if (!_stopped) onError();
+      return;
+    }
     var total = 0;
-    port.listen((message) {
-      if(message is SendPort){
+    receivePort.listen((message) {
+      if (message is SendPort) {
         sendPort = message;
-        if (_stopped) stop();
-      } else if(message is DownloadingStatus){
+        if (_stopped) {
+          try {
+            sendPort!.send("stop");
+          } catch (_) {
+            isolate?.kill(priority: Isolate.immediate);
+            isolate = null;
+            _closePort();
+            _completeStopped();
+          }
+        }
+      } else if (message is DownloadingStatus) {
         if (_stopped) return;
-        updateInfo(message.downloadedBytes, message.totalBytes+1, message.bytesPerSecond);
+        updateInfo(message.downloadedBytes, message.totalBytes + 1,
+            message.bytesPerSecond);
         total = message.totalBytes;
-      } else if(message == "finish"){
+      } else if (message == "stopped") {
         isolate?.kill(priority: Isolate.immediate);
         isolate = null;
-        updateInfo(total+1, total+1, 0);
-      } else if(message is _DownloadException){
+        _closePort();
+        _completeStopped();
+      } else if (message == "finish") {
         isolate?.kill(priority: Isolate.immediate);
         isolate = null;
-        LogManager.addLog(LogLevel.error, "Download", message.message);
-        onError();
+        _closePort();
+        _completeStopped();
+        if (!_stopped) {
+          updateInfo(total + 1, total + 1, 0);
+        }
+      } else if (message is _DownloadException) {
+        isolate?.kill(priority: Isolate.immediate);
+        isolate = null;
+        _closePort();
+        _completeStopped();
+        if (!_stopped) {
+          LogManager.addLog(LogLevel.error, "Download", message.message);
+          onError();
+        }
       }
     });
   }
 
-  static void run(_DownloadData data) async{
+  static void run(_DownloadData data) async {
     var receivePort = ReceivePort();
 
     final sendPort = data.port;
@@ -375,41 +480,68 @@ class _IsolateDownloader{
     final savePath = data.savePath;
 
     FileDownloader? task;
+    var stopping = false;
 
-    receivePort.listen((message) {
-      if(message == "stop"){
-        task?.stop().then((value) => Isolate.current.kill());
+    receivePort.listen((message) async {
+      if (message == "stop" && !stopping) {
+        stopping = true;
+        try {
+          await task?.stop();
+        } catch (_) {}
+        try {
+          sendPort.send("stopped");
+        } catch (_) {}
+        receivePort.close();
+        Isolate.current.kill();
       }
     });
 
-    Future.sync(() async{
+    Future.sync(() async {
       task = FileDownloader(url, "$savePath/temp.zip", data.proxy);
 
       try {
         await for (var status in task!.start()) {
+          if (stopping) return;
           sendPort.send(status);
         }
+        if (stopping) return;
         await extractZipFile("$savePath/temp.zip", savePath);
+        if (stopping) return;
         var files = Directory(savePath).listSync();
         files.sort((a, b) => a.path.compareTo(b.path));
+        final staged = <(File, String)>[];
         int index = 0;
-        for(var entry in Directory(savePath).listSync()){
-          if(entry is File){
+        for (var entry in files) {
+          if (entry is File) {
             var name = entry.path.split(pathSep).last;
-            if(name.endsWith(".zip")){
+            final lowerName = name.toLowerCase();
+            if (lowerName.endsWith(".zip")) {
               entry.deleteSync();
-            } else if(!name.contains("cover")){
-              var baseName = index.toString();
+            } else if (lowerName.endsWith(".tmp")) {
+              continue;
+            } else if (!RegExp(r'^cover\.(jpg|jpeg|png|webp|gif|bmp|avif)$')
+                .hasMatch(lowerName)) {
+              final dotIdx = name.lastIndexOf('.');
+              final ext = dotIdx >= 0 ? name.substring(dotIdx) : '';
+              final tempTarget = File("$savePath/__eh_tmp_$index$ext");
+              entry.renameSync(tempTarget.path);
+              staged.add((tempTarget, "$savePath/$index$ext"));
               index++;
-              var ext = name.split(".").last;
-              entry.renameSync("$savePath/$baseName.$ext");
             }
           }
         }
-        sendPort.send("finish");
-      }
-      catch(e, s){
-        sendPort.send(_DownloadException("$e\n$s"));
+        for (final (tempFile, finalPath) in staged) {
+          tempFile.renameSync(finalPath);
+        }
+        if (!stopping) {
+          receivePort.close();
+          sendPort.send("finish");
+        }
+      } catch (e, s) {
+        if (!stopping) {
+          receivePort.close();
+          sendPort.send(_DownloadException("$e\n$s"));
+        }
       }
     });
   }

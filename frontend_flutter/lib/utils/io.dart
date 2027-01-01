@@ -14,6 +14,10 @@ import 'package:pica_comic/foundation/platform_utils.dart';
 import 'package:pica_comic/utils/app_share.dart';
 
 import '../foundation/app.dart';
+import 'io_extensions.dart' as names show sanitizeFileName, findValidDirectoryName;
+import 'backup_files.dart' show copyDirectory;
+
+export 'backup_files.dart' show copyDirectory;
 
 export 'dart:io';
 export 'dart:typed_data';
@@ -91,10 +95,19 @@ extension DirectoryExtension on Directory {
   Future<int> get size async {
     if (!existsSync()) return 0;
     int total = 0;
-    for (var f in listSync(recursive: true)) {
-      if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.file) {
-        total += await File(f.path).length();
+    try {
+      for (var f in listSync(recursive: true, followLinks: false)) {
+        try {
+          if (FileSystemEntity.typeSync(f.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            total += await File(f.path).length();
+          }
+        } catch (_) {
+          // Skip unreadable or concurrently deleted entries.
+        }
       }
+    } catch (_) {
+      // Return partial/zero size if directory cannot be listed.
     }
     return total;
   }
@@ -137,48 +150,9 @@ extension DirectoryExtension on Directory {
 
 /// Sanitize the file name. Remove invalid characters and trim the file name.
 String sanitizeFileName(String fileName, {String? dir, int? maxLength}) {
-  while (fileName.endsWith('.')) {
-    fileName = fileName.substring(0, fileName.length - 1);
-  }
-  var length = maxLength ?? 255;
-  if (dir != null) {
-    if (!dir.endsWith('/') && !dir.endsWith('\\')) {
-      dir = "$dir/";
-    }
-    length -= dir.length;
-  }
-  final invalidChars = RegExp(r'[<>:"/\\|?*]');
-  final sanitizedFileName = fileName.replaceAll(invalidChars, ' ');
-  var trimmedFileName = sanitizedFileName.trim();
-  if (trimmedFileName.isEmpty) {
-    throw Exception('Invalid File Name: Empty length.');
-  }
-  if (length <= 0) {
-    throw Exception('Invalid File Name: Max length is less than 0.');
-  }
-  if (trimmedFileName.length > length) {
-    trimmedFileName = trimmedFileName.substring(0, length);
-  }
-  return trimmedFileName;
-}
-
-/// Copy the **contents** of the source directory to the destination directory.
-Future<void> copyDirectory(Directory source, Directory destination) async {
-  List<FileSystemEntity> contents = source.listSync();
-  for (FileSystemEntity content in contents) {
-    String newPath = FilePath.join(destination.path, content.name);
-
-    if (content is File) {
-      var resultFile = File(newPath);
-      resultFile.createSync();
-      var data = content.readAsBytesSync();
-      resultFile.writeAsBytesSync(data);
-    } else if (content is Directory) {
-      Directory newDirectory = Directory(newPath);
-      newDirectory.createSync();
-      copyDirectory(content.absolute, newDirectory.absolute);
-    }
-  }
+  final prefix = dir == null ? 0 : dir.length +
+      (dir.endsWith('/') || dir.endsWith('\\') ? 0 : 1);
+  return names.sanitizeFileName(fileName, maxLength: (maxLength ?? 255) - prefix);
 }
 
 /// Copy the **contents** of the source directory to the destination directory.
@@ -188,17 +162,8 @@ Future<void> copyDirectoryIsolate(
   await Isolate.run(() => overrideIO(() => copyDirectory(source, destination)));
 }
 
-String findValidDirectoryName(String path, String directory) {
-  var name = sanitizeFileName(directory);
-  var dir = Directory("$path/$name");
-  var i = 1;
-  while (dir.existsSync() && dir.listSync().isNotEmpty) {
-    name = sanitizeFileName("$directory($i)");
-    dir = Directory("$path/$name");
-    i++;
-  }
-  return name;
-}
+String findValidDirectoryName(String path, String directory) =>
+    names.findValidDirectoryName(path, directory, reuseEmpty: true);
 
 class DirectoryPicker {
   /// Pick a directory.
@@ -207,8 +172,8 @@ class DirectoryPicker {
   DirectoryPicker();
 
   static final _finalizer = Finalizer<String>((path) {
-    if (path.startsWith(App.cachePath)) {
-      Directory(path).deleteIgnoreError();
+    if (p.isWithin(App.cachePath, path)) {
+      Directory(path).deleteIgnoreError(recursive: true);
     }
     if (App.isIOS || App.isMacOS) {
       _methodChannel.invokeMethod("stopAccessingSecurityScopedResource");
@@ -227,13 +192,10 @@ class DirectoryPicker {
         directory = (await AndroidDirectory.pickDirectory())?.path;
         if (directory != null && directAccess) {
           // Native library does not have access to the directory. Copy it to cache.
-          var cache = FilePath.join(App.cachePath, "selected_directory");
-          if (Directory(cache).existsSync()) {
-            Directory(cache).deleteSync(recursive: true);
-          }
-          Directory(cache).createSync();
-          await copyDirectoryIsolate(Directory(directory), Directory(cache));
-          directory = cache;
+          final cacheDir = await Directory(App.cachePath)
+              .createTemp('selected_directory_');
+          await copyDirectoryIsolate(Directory(directory), cacheDir);
+          directory = cacheDir.path;
         }
       } else {
         // ios, macos
@@ -282,7 +244,9 @@ Future<FileSelectResult?> selectFile({required List<String> ext}) async {
         allowMultiple: false,
       );
       if (result == null || result.files.isEmpty) return null;
-      file = FileSelectResult(result.files.first.path!);
+      final pickedPath = result.files.first.path;
+      if (pickedPath == null || pickedPath.isEmpty) return null;
+      file = FileSelectResult(pickedPath);
     } else if (App.isAndroid) {
       const selectFileChannel = MethodChannel("venera/select_file");
       String mimeType = "*/*";
@@ -310,7 +274,9 @@ Future<FileSelectResult?> selectFile({required List<String> ext}) async {
       if (xFile == null) return null;
       file = FileSelectResult(xFile.path);
     }
-    if (!ext.contains(file.path.split(".").last)) {
+    final pickedExt = file.path.split(".").last.toLowerCase();
+    final allowedExts = ext.map((e) => e.toLowerCase()).toList();
+    if (!allowedExts.contains(pickedExt)) {
       App.globalContext?.showMessage(
         message: "Invalid file type: ${file.path.split(".").last}",
       );
@@ -351,15 +317,18 @@ Future<void> saveFile(
   if (data == null && file == null) {
     throw Exception("data and file cannot be null at the same time");
   }
+  filename = sanitizeFileName(p.basename(filename));
   IO._isSelectingFiles = true;
+  File? tempCacheFile;
   try {
     if (data != null) {
       var cache = FilePath.join(App.cachePath, filename);
       if (File(cache).existsSync()) {
         File(cache).deleteSync();
       }
-      await File(cache).writeAsBytes(data);
-      file = File(cache);
+      tempCacheFile = File(cache);
+      await tempCacheFile.writeAsBytes(data);
+      file = tempCacheFile;
     }
     if (PlatformUtils.isOhos) {
       await fp.FilePicker.platform.saveFile(
@@ -380,6 +349,9 @@ Future<void> saveFile(
       }
     }
   } finally {
+    if (tempCacheFile != null) {
+      await tempCacheFile.deleteIgnoreError();
+    }
     Future.delayed(const Duration(milliseconds: 100), () {
       IO._isSelectingFiles = false;
     });
@@ -454,7 +426,7 @@ class FileSelectResult {
   final String path;
 
   static final _finalizer = Finalizer<String>((path) {
-    if (path.startsWith(App.cachePath)) {
+    if (p.isWithin(App.cachePath, path)) {
       File(path).deleteIgnoreError();
     }
   });

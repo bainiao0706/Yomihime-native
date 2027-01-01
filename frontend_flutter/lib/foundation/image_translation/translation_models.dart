@@ -46,8 +46,7 @@ class ModelComponent {
 
   static const markerName = 'verified';
 
-  String get directory =>
-      FilePath.join(App.dataPath, 'translation_models', id);
+  String get directory => FilePath.join(App.dataPath, 'translation_models', id);
 
   bool get isInstalled {
     for (var file in files) {
@@ -75,6 +74,7 @@ abstract class TranslationModels {
     files: [
       ModelFile('det.onnx', [
         '{hf}/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx',
+        'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_infer.onnx',
       ]),
     ],
   );
@@ -104,6 +104,7 @@ abstract class TranslationModels {
     files: [
       ModelFile('rec.onnx', [
         '{hf}/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx',
+        'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_infer.onnx',
       ]),
       ModelFile('dict.txt', [
         'https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@v2.7.0/ppocr/utils/ppocr_keys_v1.txt',
@@ -119,6 +120,7 @@ abstract class TranslationModels {
     files: [
       ModelFile('rec.onnx', [
         '{hf}/SWHL/RapidOCR/resolve/main/PP-OCRv3/en_PP-OCRv3_rec_infer.onnx',
+        'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv3/rec/en_PP-OCRv3_rec_infer.onnx',
       ]),
       ModelFile('dict.txt', [
         'https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@v2.7.0/ppocr/utils/en_dict.txt',
@@ -230,12 +232,45 @@ abstract class TranslationModels {
     return [
       activeDetector,
       if (custom != null) custom.component,
-      if (sourceLang == 'ja') ocrJa,
+      if (sourceLang == 'ja')
+        ocrZhV5.isInstalled || !ocrJa.isInstalled ? ocrZhV5 : ocrJa,
       if (sourceLang == 'zh-TW') ocrZhV5,
       if (sourceLang == 'zh') ocrZh.isInstalled ? ocrZh : ocrZhV5,
       if (sourceLang == 'en') ocrEn,
       if (sourceLang == 'ko') ocrKo,
     ];
+  }
+
+  /// Missing OCR components required before local recognition can run for [sourceLang].
+  static List<ModelComponent> missingFor(String sourceLang) {
+    final missing = <ModelComponent>[
+      if (!activeDetector.isInstalled) activeDetector,
+    ];
+    switch (sourceLang) {
+      case 'auto':
+        final hasAnyRec = ocrJa.isInstalled ||
+            _builtInRec.values.any((e) => e.$1.isInstalled);
+        if (!hasAnyRec) {
+          missing.add(ocrZhV5);
+          missing.add(ocrEn);
+        }
+      case 'ja':
+        if (!ocrJa.isInstalled && !ocrZhV5.isInstalled) missing.add(ocrZhV5);
+      case 'zh-TW':
+        if (!ocrZhV5.isInstalled) missing.add(ocrZhV5);
+      case 'zh':
+        if (!ocrZhV5.isInstalled && !ocrZh.isInstalled) missing.add(ocrZhV5);
+      case 'en':
+        if (!ocrEn.isInstalled) missing.add(ocrEn);
+      case 'ko':
+        if (!ocrKo.isInstalled) missing.add(ocrKo);
+      default:
+        final custom = TranslationSources.find(sourceLang)?.component;
+        if (custom != null && !custom.isInstalled) {
+          missing.add(custom);
+        }
+    }
+    return missing;
   }
 
   /// Whether detection + OCR can run for [sourceLang]. Translation-engine
@@ -251,9 +286,8 @@ abstract class TranslationModels {
     if (!activeDetector.isInstalled) return false;
     return switch (sourceLang) {
       'auto' =>
-        ocrJa.isInstalled ||
-            _builtInRec.values.any((e) => e.$1.isInstalled),
-      'ja' => ocrJa.isInstalled,
+        ocrJa.isInstalled || _builtInRec.values.any((e) => e.$1.isInstalled),
+      'ja' => ocrZhV5.isInstalled || ocrJa.isInstalled,
       // v4 misreads Traditional text, so an explicit choice needs v5.
       'zh-TW' => ocrZhV5.isInstalled,
       'zh' => ocrZhV5.isInstalled || ocrZh.isInstalled,
@@ -284,7 +318,7 @@ List<String> resolveOcrEngines(
 }) {
   var order = switch (sourceLang) {
     'auto' => const ['zh5', 'zh', 'en', 'ko'],
-    'ja' => const ['ja'],
+    'ja' => const ['zh5', 'ja'],
     // A comic auto-locked to Traditional still reads with v4 if that is all
     // that is installed.
     'zh' || 'zh-TW' => const ['zh5', 'zh'],
@@ -300,8 +334,7 @@ List<String> resolveOcrEngines(
 /// User-facing reason a downloaded model was rejected.
 String describeModelCheck(ModelCheckException e) {
   return switch (e.failure) {
-    ModelCheckFailure.cannotRun =>
-      '模型运行失败：${e.detail ?? "请检查 ONNX 文件和输入高度"}',
+    ModelCheckFailure.cannotRun => '模型运行失败：${e.detail ?? "请检查 ONNX 文件和输入高度"}',
     ModelCheckFailure.notRecognizer =>
       "This is not a text recognition model (PP-OCR rec).".tl,
     ModelCheckFailure.notDetector =>
@@ -309,9 +342,9 @@ String describeModelCheck(ModelCheckException e) {
     ModelCheckFailure.dictionaryMismatch =>
       "The dictionary does not match the model: the model has @classes classes, the dictionary @entries lines."
           .tlParams({
-            'classes': e.classes.toString(),
-            'entries': e.entries.toString(),
-          }),
+        'classes': e.classes.toString(),
+        'entries': e.entries.toString(),
+      }),
   };
 }
 
@@ -376,10 +409,12 @@ class TranslationModelStore with ChangeNotifier {
   }
 
   static bool hasCustomUrl(ModelComponent component) {
-    return component.files.any((f) => customUrlOf(component.id, f.name) != null);
+    return component.files
+        .any((f) => customUrlOf(component.id, f.name) != null);
   }
 
-  static void setCustomUrl(String componentId, String fileName, String? rawUrl) {
+  static void setCustomUrl(
+      String componentId, String fileName, String? rawUrl) {
     final trimmed = rawUrl?.trim() ?? '';
     final existing = appdata.translationSettings[customUrlsSettingKey];
     final root = existing is Map
@@ -409,16 +444,27 @@ class TranslationModelStore with ChangeNotifier {
     instance.notifyListeners();
   }
 
-  static List<String> resolvedUrlsFor(ModelComponent component, ModelFile file) {
+  static List<String> resolvedUrlsFor(
+      ModelComponent component, ModelFile file) {
     final custom = customUrlOf(component.id, file.name);
     final result = <String>[];
+    final currentHf = hfEndpoint;
+    final altHf = currentHf == 'https://huggingface.co'
+        ? 'https://hf-mirror.com'
+        : currentHf == 'https://hf-mirror.com'
+            ? 'https://huggingface.co'
+            : null;
+    void addUnique(String url) {
+      if (!result.contains(url)) result.add(url);
+    }
+
     if (custom != null && custom.isNotEmpty) {
-      result.add(custom.replaceFirst('{hf}', hfEndpoint));
+      addUnique(custom.replaceFirst('{hf}', currentHf));
     }
     for (final u in file.urls) {
-      final expanded = u.replaceFirst('{hf}', hfEndpoint);
-      if (!result.contains(expanded)) {
-        result.add(expanded);
+      addUnique(u.replaceFirst('{hf}', currentHf));
+      if (altHf != null && u.contains('{hf}')) {
+        addUnique(u.replaceFirst('{hf}', altHf));
       }
     }
     return result;
@@ -537,9 +583,13 @@ class TranslationModelStore with ChangeNotifier {
               },
             );
             final mime = response.headers.value('content-type') ?? '';
-            if (temp.lengthSync() == 0 || mime.contains('text/html') ||
+            if (temp.lengthSync() == 0 ||
+                mime.contains('text/html') ||
                 mime.contains('application/json')) {
               throw FormatException('下载内容无效：${file.name}');
+            }
+            if (target.existsSync() && target.lengthSync() == 0) {
+              target.deleteSync();
             }
             temp.renameSync(target.path);
             ok = true;
@@ -567,19 +617,20 @@ class TranslationModelStore with ChangeNotifier {
         } catch (_) {
           // Gone so a retry downloads fresh files instead of re-checking bad
           // ones.
-          await Directory(component.directory).deleteIgnoreError(recursive: true);
+          await Directory(component.directory)
+              .deleteIgnoreError(recursive: true);
           rethrow;
         }
       }
       if (component.marker) {
-        File(component.filePath(ModelComponent.markerName)).writeAsStringSync('');
+        File(component.filePath(ModelComponent.markerName))
+            .writeAsStringSync('');
       }
       state.progress = 1;
     } catch (e) {
       if (!cancelToken.isCancelled) {
-        state.error = e is ModelCheckException
-            ? describeModelCheck(e)
-            : e.toString();
+        state.error =
+            e is ModelCheckException ? describeModelCheck(e) : e.toString();
         Log.error(
           'Translation Models',
           'Failed to download ${component.id}: $e',
@@ -591,6 +642,16 @@ class TranslationModelStore with ChangeNotifier {
       state.downloading = false;
       TranslationModels.invalidateReadyCache();
       notifyListeners();
+    }
+  }
+
+  /// Downloads every missing OCR component required for [sourceLang] sequentially.
+  Future<void> downloadMissingFor(String sourceLang) async {
+    final targets = TranslationModels.missingFor(sourceLang);
+    for (final component in targets) {
+      if (!component.isInstalled && !stateOf(component).downloading) {
+        await download(component);
+      }
     }
   }
 

@@ -24,11 +24,16 @@ import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 import xyz.nulldev.androidcompat.util.SafePath
 import xyz.nulldev.ts.config.ApplicationRootDir
+import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.Properties
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.io.path.Path
@@ -37,7 +42,6 @@ import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
 import kotlin.io.path.inputStream
 import kotlin.io.path.name
-import kotlin.io.path.outputStream
 
 @OptIn(ExperimentalSerializationApi::class, ExperimentalSettingsApi::class)
 class JavaSharedPreferences(
@@ -78,103 +82,146 @@ class JavaSharedPreferences(
         }
     private val preferences = PropertiesSettings(properties)
 
-    private val listeners = ConcurrentHashMap<SharedPreferences.OnSharedPreferenceChangeListener, (String) -> Unit>()
+    private val listeners = CopyOnWriteArrayList<WeakReference<SharedPreferences.OnSharedPreferenceChangeListener>>()
 
     // TODO: 2021-05-29 Need to find a way to get this working with all pref types
-    override fun getAll(): MutableMap<String, *> = preferences.keys.associateWith { preferences.getStringOrNull(it) }.toMutableMap()
+    override fun getAll(): MutableMap<String, *> =
+        synchronized(properties) {
+            preferences.keys.associateWith { preferences.getStringOrNull(it) }.toMutableMap()
+        }
 
     override fun getString(
         key: String,
         defValue: String?,
     ): String? =
-        if (defValue != null) {
-            preferences.getString(key, defValue)
-        } else {
-            preferences.getStringOrNull(key)
+        synchronized(properties) {
+            if (defValue != null) {
+                preferences.getString(key, defValue)
+            } else {
+                preferences.getStringOrNull(key)
+            }
         }
 
     override fun getStringSet(
         key: String,
         defValues: Set<String>?,
-    ): Set<String>? {
-        try {
-            return if (defValues != null) {
-                preferences.decodeValue(SetSerializer(String.serializer()), key, defValues)
-            } else {
-                preferences.decodeValueOrNull(SetSerializer(String.serializer()), key)
+    ): Set<String>? =
+        synchronized(properties) {
+            try {
+                if (defValues != null) {
+                    preferences.decodeValue(SetSerializer(String.serializer()), key, defValues)
+                } else {
+                    preferences.decodeValueOrNull(SetSerializer(String.serializer()), key)
+                }
+            } catch (_: SerializationException) {
+                throw ClassCastException("$key was not a StringSet")
             }
-        } catch (_: SerializationException) {
-            throw ClassCastException("$key was not a StringSet")
         }
-    }
 
     override fun getInt(
         key: String,
         defValue: Int,
-    ): Int = preferences.getInt(key, defValue)
+    ): Int = synchronized(properties) { preferences.getInt(key, defValue) }
 
     override fun getLong(
         key: String,
         defValue: Long,
-    ): Long = preferences.getLong(key, defValue)
+    ): Long = synchronized(properties) { preferences.getLong(key, defValue) }
 
     override fun getFloat(
         key: String,
         defValue: Float,
-    ): Float = preferences.getFloat(key, defValue)
+    ): Float = synchronized(properties) { preferences.getFloat(key, defValue) }
 
     override fun getBoolean(
         key: String,
         defValue: Boolean,
-    ): Boolean = preferences.getBoolean(key, defValue)
+    ): Boolean = synchronized(properties) { preferences.getBoolean(key, defValue) }
 
-    override fun contains(key: String): Boolean = key in preferences.keys
+    override fun contains(key: String): Boolean =
+        synchronized(properties) {
+            key in preferences.keys || "$key.size" in preferences.keys
+        }
 
     private fun notify(key: String) {
-        listeners.forEach { (_, listener) ->
-            listener(key)
+        val stale = mutableListOf<WeakReference<SharedPreferences.OnSharedPreferenceChangeListener>>()
+        for (ref in listeners) {
+            val listener = ref.get()
+            if (listener == null) {
+                stale.add(ref)
+            } else {
+                listener.onSharedPreferenceChanged(this, key)
+            }
+        }
+        if (stale.isNotEmpty()) {
+            listeners.removeAll(stale.toSet())
+        }
+    }
+
+    private fun isStringSetSubKey(
+        baseKey: String,
+        candidateKey: String,
+    ): Boolean {
+        val prefix = "$baseKey."
+        if (!candidateKey.startsWith(prefix)) return false
+        val suffix = candidateKey.substring(prefix.length)
+        return suffix == "size" || (suffix.isNotEmpty() && suffix.all { it in '0'..'9' })
+    }
+
+    private fun removeStringSetSubKeys(baseKey: String) {
+        preferences.keys.toList().forEach { key ->
+            if (isStringSetSubKey(baseKey, key)) {
+                preferences.remove(key)
+            }
         }
     }
 
     private fun saveAction(
         action: Action,
+        notifiedKeys: MutableList<String>,
         shouldNotify: Boolean = true,
     ) {
         when (action) {
             is Action.Add -> {
                 when (val value = action.value) {
                     is Set<*> -> {
-                        saveAction(Action.Remove(action.key), shouldNotify = false)
+                        saveAction(Action.Remove(action.key), notifiedKeys, shouldNotify = false)
                         @Suppress("UNCHECKED_CAST")
                         preferences.encodeValue(SetSerializer(String.serializer()), action.key, value as Set<String>)
                     }
 
                     is String -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putString(action.key, value)
                     }
 
                     is Int -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putInt(action.key, value)
                     }
 
                     is Long -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putLong(action.key, value)
                     }
 
                     is Float -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putFloat(action.key, value)
                     }
 
                     is Double -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putDouble(action.key, value)
                     }
 
                     is Boolean -> {
+                        removeStringSetSubKeys(action.key)
                         preferences.putBoolean(action.key, value)
                     }
                 }
 
-                if (shouldNotify) notify(action.key)
+                if (shouldNotify) notifiedKeys.add(action.key)
             }
 
             is Action.Remove -> {
@@ -185,36 +232,39 @@ class JavaSharedPreferences(
                  key.1 = value2
                  key.size = 2
                  */
-                preferences.keys.forEach { key ->
-                    if (key.startsWith(action.key + ".")) {
+                preferences.keys.toList().forEach { key ->
+                    if (isStringSetSubKey(action.key, key)) {
                         preferences.remove(key)
                     }
                 }
 
-                if (shouldNotify) notify(action.key)
+                if (shouldNotify) notifiedKeys.add(action.key)
             }
 
             Action.Clear -> {
-                val keys = preferences.keys
+                val keys = preferences.keys.toList()
 
                 preferences.clear()
 
                 keys.forEach { key ->
-                    notify(key)
+                    notifiedKeys.add(key)
 
                     val isSetKey = key.endsWith(".size")
                     if (isSetKey) {
-                        notify(key.removeSuffix(".size"))
+                        notifiedKeys.add(key.removeSuffix(".size"))
                     }
                 }
             }
         }
     }
 
-    private fun saveActions(actions: List<Action>) =
+    private fun saveActions(actions: List<Action>) {
+        val notifiedKeys = mutableListOf<String>()
         synchronized(properties) {
-            actions.forEach(::saveAction)
+            actions.forEach { saveAction(it, notifiedKeys) }
         }
+        notifiedKeys.forEach(::notify)
+    }
 
     private fun getSnapshot(): Properties =
         synchronized(properties) {
@@ -227,18 +277,33 @@ class JavaSharedPreferences(
     @OptIn(ExperimentalAtomicApi::class)
     private var pendingAsyncSave = AtomicBoolean(false)
 
-    private fun save(properties: Properties): Boolean =
+    private fun saveCurrentSnapshot(): Boolean =
         synchronized(file) {
+            var tempFile: java.nio.file.Path? = null
             try {
-                if (properties.isEmpty) {
+                val snapshot = getSnapshot()
+                if (snapshot.isEmpty) {
                     file.deleteIfExists()
                 } else {
                     file.createParentDirectories()
 
-                    val tempFile = file.resolveSibling("${file.name}.tmp")
+                    val xmlBytes =
+                        ByteArrayOutputStream().use { out ->
+                            snapshot.storeToXML(out, null)
+                            out.toByteArray()
+                        }
 
-                    tempFile.outputStream().use {
-                        properties.storeToXML(it, null)
+                    tempFile = Files.createTempFile(file.parent, "${file.name}.", ".tmp")
+                    FileChannel.open(
+                        tempFile,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                    ).use { channel ->
+                        val buf = ByteBuffer.wrap(xmlBytes)
+                        while (buf.hasRemaining()) {
+                            channel.write(buf)
+                        }
+                        channel.force(true)
                     }
 
                     try {
@@ -255,26 +320,26 @@ class JavaSharedPreferences(
                             StandardCopyOption.REPLACE_EXISTING,
                         )
                     }
+                    tempFile = null
                 }
 
                 return true
             } catch (e: Exception) {
                 logger.error(e) { "Error saving settings $key" }
                 return false
+            } finally {
+                if (tempFile != null) {
+                    runCatching { Files.deleteIfExists(tempFile) }
+                }
             }
         }
 
     private fun save(actions: List<Action>): Boolean {
-        val snapshot =
-            synchronized(properties) {
-                saveActions(actions)
-                getSnapshot()
-            }
-
-        return save(snapshot)
+        saveActions(actions)
+        return saveCurrentSnapshot()
     }
 
-    private fun save(): Boolean = save(getSnapshot())
+    private fun save(): Boolean = saveCurrentSnapshot()
 
     @OptIn(DelicateCoroutinesApi::class, ExperimentalAtomicApi::class)
     private fun startAsyncSaver() {
@@ -286,7 +351,7 @@ class JavaSharedPreferences(
             while (true) {
                 dirty.store(false)
 
-                save(getSnapshot())
+                saveCurrentSnapshot()
 
                 if (!dirty.load()) {
                     pendingAsyncSave.store(false)
@@ -321,87 +386,100 @@ class JavaSharedPreferences(
         override fun putString(
             key: String,
             value: String?,
-        ): SharedPreferences.Editor {
-            actions +=
-                if (value != null) {
-                    Action.Add(key, value)
-                } else {
-                    Action.Remove(key)
-                }
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions +=
+                    if (value != null) {
+                        Action.Add(key, value)
+                    } else {
+                        Action.Remove(key)
+                    }
+                this
+            }
 
         override fun putStringSet(
             key: String,
             values: MutableSet<String>?,
-        ): SharedPreferences.Editor {
-            actions +=
-                if (values != null) {
-                    Action.Add(key, values)
-                } else {
-                    Action.Remove(key)
-                }
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions +=
+                    if (values != null) {
+                        Action.Add(key, values.toSet())
+                    } else {
+                        Action.Remove(key)
+                    }
+                this
+            }
 
         override fun putInt(
             key: String,
             value: Int,
-        ): SharedPreferences.Editor {
-            actions += Action.Add(key, value)
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions += Action.Add(key, value)
+                this
+            }
 
         override fun putLong(
             key: String,
             value: Long,
-        ): SharedPreferences.Editor {
-            actions += Action.Add(key, value)
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions += Action.Add(key, value)
+                this
+            }
 
         override fun putFloat(
             key: String,
             value: Float,
-        ): SharedPreferences.Editor {
-            actions += Action.Add(key, value)
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions += Action.Add(key, value)
+                this
+            }
 
         override fun putBoolean(
             key: String,
             value: Boolean,
-        ): SharedPreferences.Editor {
-            actions += Action.Add(key, value)
-            return this
-        }
+        ): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions += Action.Add(key, value)
+                this
+            }
 
-        override fun remove(key: String): SharedPreferences.Editor {
-            actions += Action.Remove(key)
-            return this
-        }
+        override fun remove(key: String): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions += Action.Remove(key)
+                this
+            }
 
-        override fun clear(): SharedPreferences.Editor {
-            actions.add(Action.Clear)
-            return this
-        }
+        override fun clear(): SharedPreferences.Editor =
+            synchronized(actions) {
+                actions.add(Action.Clear)
+                this
+            }
 
-        override fun commit(): Boolean = save(actions)
+        private fun drainActions(): List<Action> =
+            synchronized(actions) {
+                val snapshot = actions.toList()
+                actions.clear()
+                snapshot
+            }
+
+        override fun commit(): Boolean = save(drainActions())
 
         override fun apply() {
-            saveAsync(actions)
+            saveAsync(drainActions())
         }
     }
 
     override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
-        val javaListener: (String) -> Unit = {
-            listener.onSharedPreferenceChanged(this, it)
-        }
-        listeners[listener] = javaListener
+        listeners.removeIf { it.get() == null || it.get() === listener }
+        listeners.add(WeakReference(listener))
     }
 
     override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
-        listeners.remove(listener)
+        listeners.removeIf { it.get() == null || it.get() === listener }
     }
 
     fun deleteAll(): Boolean {

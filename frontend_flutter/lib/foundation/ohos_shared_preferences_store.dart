@@ -11,22 +11,32 @@ class OhosSharedPreferencesStore extends SharedPreferencesStorePlatform {
   final String filePath;
   final Map<String, Object> _cache = <String, Object>{};
   bool _loaded = false;
-  bool _loading = false;
+  Future<void>? _loadFuture;
 
   File get _file => File(filePath);
 
   Future<void> _ensureLoaded() async {
-    if (_loaded || _loading) {
-      while (_loading) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      return;
+    if (_loaded) return;
+    final inFlight = _loadFuture;
+    if (inFlight != null) {
+      return inFlight;
     }
-    _loading = true;
+    final future = _doLoad();
+    _loadFuture = future;
     try {
-      if (await _file.exists()) {
-        final raw = await _file.readAsString();
-        if (raw.isNotEmpty) {
+      await future;
+    } finally {
+      if (identical(_loadFuture, future)) {
+        _loadFuture = null;
+      }
+    }
+  }
+
+  Future<void> _doLoad() async {
+    if (await _file.exists()) {
+      final raw = await _file.readAsString();
+      if (raw.isNotEmpty) {
+        try {
           final decoded = jsonDecode(raw);
           if (decoded is Map<String, dynamic>) {
             decoded.forEach((key, value) {
@@ -36,14 +46,14 @@ class OhosSharedPreferencesStore extends SharedPreferencesStorePlatform {
               }
             });
           }
+        } on FormatException {
+          // Corrupted preferences file: start from empty cache so app stays usable.
         }
-      } else {
-        await _file.create(recursive: true);
       }
-      _loaded = true;
-    } finally {
-      _loading = false;
+    } else {
+      await _file.create(recursive: true);
     }
+    _loaded = true;
   }
 
   Object? _normalizeValue(Object? value) {
@@ -59,8 +69,19 @@ class OhosSharedPreferencesStore extends SharedPreferencesStorePlatform {
     return null;
   }
 
-  Future<void> _persist() async {
-    await _file.writeAsString(jsonEncode(_cache));
+  Future<void> _persistChain = Future<void>.value();
+
+  Future<void> _persist() {
+    final snapshot = jsonEncode(_cache);
+    final next = _persistChain.then((_) async {
+      final target = _file;
+      await target.parent.create(recursive: true);
+      final tmp = File('${target.path}.tmp');
+      await tmp.writeAsString(snapshot, flush: true);
+      await tmp.rename(target.path);
+    });
+    _persistChain = next.catchError((_) {});
+    return next;
   }
 
   Map<String, Object> _filter(PreferencesFilter filter) {

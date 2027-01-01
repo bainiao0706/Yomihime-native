@@ -677,7 +677,11 @@ class _EhentaiGalleriesLoader {
   }
 
   Future<Res<void>> loadNext() async {
-    var res = await EhNetwork().getGalleries(nextPage!);
+    final next = nextPage;
+    if (next == null) {
+      return const Res.error("No next page");
+    }
+    var res = await EhNetwork().getGalleries(next);
     if (res.error) {
       return Res.fromErrorRes(res);
     }

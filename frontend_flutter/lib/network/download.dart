@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/components/components.dart' show showToast;
@@ -140,20 +141,50 @@ class DownloadManager with _DownloadDb implements Listenable {
 
   ///更换下载目录
   Future<String> updatePath(String newPath, {bool transform = true}) async {
-    if (transform) {
-      var source = Directory(path!);
-      final defaultPath = PlatformUtils.isOhos
-          ? (await OhosDownloadBridge.ensureDownloadDir() ??
-              OhosPathProvider.sharedDownloadRoot)
-          : "${App.dataPath}${pathSep}download";
-      var destination = Directory(newPath.isEmpty ? defaultPath : newPath);
+    final defaultPath = PlatformUtils.isOhos
+        ? (await OhosDownloadBridge.ensureDownloadDir() ??
+            OhosPathProvider.sharedDownloadRoot)
+        : "${App.dataPath}${pathSep}download";
+    final destPathRaw = newPath.isEmpty ? defaultPath : newPath;
+    final sourcePathRaw = path ?? defaultPath;
+    String canonicalize(String raw) {
       try {
-        await copyDirectory(source, destination);
-        for (var i in source.listSync()) {
-          await i.delete(recursive: true);
+        final entity = Directory(raw);
+        if (entity.existsSync()) {
+          return p.canonicalize(entity.resolveSymbolicLinksSync());
         }
-      } catch (e) {
-        return e.toString();
+      } catch (_) {}
+      return p.canonicalize(p.normalize(p.absolute(raw)));
+    }
+
+    final sourceCanonical = canonicalize(sourcePathRaw);
+    final destCanonical = canonicalize(destPathRaw);
+    if (p.equals(sourceCanonical, destCanonical)) {
+      return "ok";
+    }
+    if (p.isWithin(sourceCanonical, destCanonical) ||
+        p.isWithin(destCanonical, sourceCanonical)) {
+      return "Cannot move download directory into a nested directory";
+    }
+
+    pause();
+    await _flushSaveInfo();
+
+    if (transform && path != null) {
+      var source = Directory(path!);
+      var destination = Directory(destPathRaw);
+      if (await source.exists()) {
+        try {
+          if (!await destination.exists()) {
+            await destination.create(recursive: true);
+          }
+          await copyDirectory(source, destination);
+          for (var i in source.listSync()) {
+            await i.delete(recursive: true);
+          }
+        } catch (e) {
+          return e.toString();
+        }
       }
     }
 
@@ -198,7 +229,6 @@ class DownloadManager with _DownloadDb implements Listenable {
             var time = infoFile.lastModifiedSync();
             var comic = _getComicFromJson(id, json, time);
             if (comic != null) {
-              infoFile.delete();
               var directory = comic.name;
               int i = -1;
               while (entry is Directory) {
@@ -239,6 +269,10 @@ class DownloadManager with _DownloadDb implements Listenable {
       _downloadDbAvailable = true;
       for (var entry in oldData.entries) {
         await _addToDb(entry.value, entry.key);
+        final legacyInfo = File("$path/${entry.key}/info.json");
+        if (await legacyInfo.exists()) {
+          await legacyInfo.delete();
+        }
       }
       await _reloadDownloadCache();
     } catch (e, s) {
@@ -250,14 +284,16 @@ class DownloadManager with _DownloadDb implements Listenable {
 
   void dispose() {
     _runInit = false;
+    isDownloading = false;
     _saveTimer?.cancel();
     _saveTimer = null;
     _notifyTimer?.cancel();
     _notifyTimer = null;
     for (final item in downloading) {
-      item.stop();
+      item.pause();
     }
     downloading.clear();
+    _pendingCancels.clear();
     _resetDownloadDb();
   }
 
@@ -265,9 +301,15 @@ class DownloadManager with _DownloadDb implements Listenable {
   Future<void> init() async {
     if (_runInit) return;
     _runInit = true;
-    await _getPath();
-    await _getInfo();
-    await _initDb();
+    _downloadedFileName.clear();
+    try {
+      await _getPath();
+      await _getInfo();
+      await _initDb();
+    } catch (_) {
+      _runInit = false;
+      rethrow;
+    }
   }
 
   Future<void> _saveQueue = Future.value();
@@ -276,6 +318,7 @@ class DownloadManager with _DownloadDb implements Listenable {
   bool _saveDirty = false;
   bool _notifyDirty = false;
   bool _finishing = false;
+  final List<String> _pendingCancels = [];
 
   void _scheduleNotify() {
     _notifyDirty = true;
@@ -316,10 +359,14 @@ class DownloadManager with _DownloadDb implements Listenable {
           await targetFile.parent.create(recursive: true);
         }
         await tempFile.writeAsString(encoded, flush: true);
-        if (await targetFile.exists()) {
-          await targetFile.delete();
+        try {
+          await tempFile.rename(targetFile.path);
+        } on FileSystemException {
+          if (await targetFile.exists()) {
+            await targetFile.delete();
+          }
+          await tempFile.rename(targetFile.path);
         }
-        await tempFile.rename(targetFile.path);
       } catch (e, s) {
         LogManager.addLog(LogLevel.error, "IO",
             "Failed to save download queue: $e\n$s");
@@ -365,7 +412,11 @@ class DownloadManager with _DownloadDb implements Listenable {
   String generateId(String source, String id) {
     var comicSource = ComicSource.find(source);
     if (comicSource?.matchBriefIdReg != null) {
-      id = RegExp(comicSource!.matchBriefIdReg!).firstMatch(id)!.group(1)!;
+      final matched = RegExp(comicSource!.matchBriefIdReg!).firstMatch(id);
+      final group = matched?.group(1);
+      if (group != null && group.isNotEmpty) {
+        id = group;
+      }
     }
     return switch (source) {
       'picacg' => id,
@@ -389,9 +440,14 @@ class DownloadManager with _DownloadDb implements Listenable {
     }
     _finishing = true;
     try {
-      var task = downloading.removeFirst();
-      var downloadedItem = await task.toDownloadedItem();
-      await _addToDb(downloadedItem, task.directory!);
+      final task = downloading.first;
+      final directory = task.directory;
+      if (directory == null || directory.isEmpty) {
+        throw StateError('Download task directory is null for ${task.id}');
+      }
+      final downloadedItem = await task.toDownloadedItem();
+      await _addToDb(downloadedItem, directory);
+      downloading.removeWhere((item) => identical(item, task));
       await _saveInfo(immediate: true);
       unawaited(task.saveChapterComments().catchError((e, s) {
         LogManager.addLog(
@@ -417,6 +473,13 @@ class DownloadManager with _DownloadDb implements Listenable {
       notifyListeners();
     } finally {
       _finishing = false;
+      if (_pendingCancels.isNotEmpty) {
+        final pending = List<String>.of(_pendingCancels);
+        _pendingCancels.clear();
+        for (final pendingId in pending) {
+          cancel(pendingId);
+        }
+      }
     }
   }
 
@@ -454,16 +517,24 @@ class DownloadManager with _DownloadDb implements Listenable {
 
   ///取消指定的下载
   void cancel(String id) {
+    if (_finishing) {
+      if (!_pendingCancels.contains(id)) {
+        _pendingCancels.add(id);
+      }
+      return;
+    }
     final wasDownloading = isDownloading;
-    final targetIndex = downloading.toList().indexWhere((e) => e.id == id);
+    final items = downloading.toList();
+    final targetIndex = items.indexWhere((e) => e.id == id);
     if (targetIndex < 0) return;
+    final target = items[targetIndex];
 
     if (targetIndex == 0) {
       _error = false;
-      downloading.first.stop();
-      downloading.removeFirst();
+      target.stop();
+      downloading.removeWhere((element) => identical(element, target));
     } else {
-      downloading.removeWhere((element) => element.id == id);
+      downloading.removeWhere((element) => identical(element, target));
     }
 
     if (downloading.isEmpty) {
@@ -485,14 +556,18 @@ class DownloadManager with _DownloadDb implements Listenable {
   /// 更新已下载漫画的章节列表
   void updateComic(DownloadedItem item) {
     unawaited(
-        _addToDb(item, item.directory ?? getDirectory(item.id), item.time));
+        _addToDb(item, item.directory ?? getDirectory(item.id), item.time)
+            .catchError((e, s) {
+      LogManager.addLog(
+          LogLevel.error, "DownloadDb", "Failed to update comic: $e\n$s");
+    }));
   }
 
   ///删除已下载的漫画
   Future<void> delete(List<String> ids) async {
     for (var id in ids) {
       final directory = getDirectory(id);
-      await _deleteFromDb(id);
+      _invalidateImageCache(id);
       var comic = Directory("$path/$directory");
       try {
         await comic.delete(recursive: true);
@@ -503,6 +578,7 @@ class DownloadManager with _DownloadDb implements Listenable {
           rethrow;
         }
       }
+      await _deleteFromDb(id);
     }
     notifyListeners();
     StateController.findOrNull(tag: "me_page_downloads")?.update();
@@ -518,6 +594,7 @@ class DownloadManager with _DownloadDb implements Listenable {
         Directory("$path/${getDirectory(comic.id)}/${ep + 1}")
             .deleteSync(recursive: true);
       }
+      _invalidateImageCache(comic.id, ep: ep + 1);
       var size = Directory("$path/${getDirectory(comic.id)}").getMBSizeSync();
       comic.downloadedEps.remove(ep);
       comic.comicSize = size;
@@ -553,12 +630,19 @@ class DownloadManager with _DownloadDb implements Listenable {
       downloadPath = "$path/${getDirectory(id)}/$ep/";
     }
     for (var file in Directory(downloadPath).listSync()) {
-      if (file.uri.pathSegments.last.replaceFirst(RegExp(r"\..+"), "") ==
-          index.toString()) {
-        return file as File;
+      if (file is! File) continue;
+      final name = file.uri.pathSegments.last;
+      if (name.endsWith('.tmp')) continue;
+      if (name.replaceFirst(RegExp(r"\..+"), "") == index.toString()) {
+        return file;
       }
     }
     throw Exception("File not found");
+  }
+
+  static void _invalidateImageCache(String id, {int? ep}) {
+    final prefix = ep == null ? "$id|" : "$id|$ep|";
+    _downloadedFileName.removeWhere((key, _) => key.startsWith(prefix));
   }
 
   Future<File> getImageAsync(String id, int ep, int index) async {
@@ -568,23 +652,27 @@ class DownloadManager with _DownloadDb implements Listenable {
     } else {
       downloadPath = "$path/${getDirectory(id)}/$ep/";
     }
-    var fileName = _downloadedFileName["$id$ep$index"];
+    final targetKey = "$id|$ep|$index";
+    var fileName = _downloadedFileName[targetKey];
     if (fileName != null) {
       return File(downloadPath + fileName);
     }
     await for (var file in Directory(downloadPath).list()) {
-      var i = file.uri.pathSegments.last.replaceFirst(RegExp(r"\..+"), "");
+      if (file is! File) continue;
+      final name = file.uri.pathSegments.last;
+      if (name.endsWith('.tmp')) continue;
+      var i = name.replaceFirst(RegExp(r"\..+"), "");
       if (i.isNum) {
         if (_downloadedFileName.length > 2000) {
           _downloadedFileName.remove(_downloadedFileName.keys.first);
         }
-        _downloadedFileName["$id$ep$i"] = file.name;
+        _downloadedFileName["$id|$ep|$i"] = file.name;
       }
     }
-    if (_downloadedFileName["$id$ep$index"] == null) {
+    if (_downloadedFileName[targetKey] == null) {
       throw Exception("File not found");
     }
-    return File(downloadPath + _downloadedFileName["$id$ep$index"]!);
+    return File(downloadPath + _downloadedFileName[targetKey]!);
   }
 
   static final _downloadedFileName = <String, String>{};
@@ -803,8 +891,10 @@ class _LegacyScriptDownloading extends DownloadingItem {
       throw StateError('Cover download did not complete');
     }
     final bytes = result.data ?? await result.getFile().readAsBytes();
-    await file.create(recursive: true);
-    await file.writeAsBytes(bytes);
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(file.path);
   }
 
   @override
@@ -902,7 +992,7 @@ extension AddDownloadExt on DownloadManager {
       final uri = Uri.tryParse(archiveUrl);
       if (uri == null ||
           uri.host.isEmpty ||
-          !const ['http', 'https'].contains(uri.scheme)) {
+          !const ['http', 'https'].contains(uri.scheme.toLowerCase())) {
         throw ArgumentError('Invalid archive URL');
       }
       if (isExists(id) || downloading.any((item) => item.id == id)) return;
@@ -1023,7 +1113,7 @@ abstract mixin class _DownloadDb {
   Future<void> _addToDb(DownloadedItem item, String directory,
       [DateTime? time]) async {
     if (!_ensureDownloadDb()) {
-      return;
+      throw StateError("Download database is unavailable");
     }
     final record = <String, Object?>{
       'id': item.id,
@@ -1134,6 +1224,6 @@ abstract mixin class _DownloadDb {
   }
 
   String _findAccurateDirectory(String directory) {
-    return sanitizeFileName(directory);
+    return validateChildName(directory);
   }
 }

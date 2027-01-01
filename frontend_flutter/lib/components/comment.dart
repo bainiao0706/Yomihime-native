@@ -96,14 +96,18 @@ class CommentTile extends StatelessWidget {
                                   crossAxisAlignment: CrossAxisAlignment.center,
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
-                                    liked!?Icon(
-                                      Icons.favorite,
-                                      size: 15,
-                                      color: Theme.of(context).colorScheme.primary,
-                                    ):const Icon(
-                                      Icons.favorite_outline,
-                                      size: 15,
-                                    ),
+                                    (liked == true)
+                                        ? Icon(
+                                            Icons.favorite,
+                                            size: 15,
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .primary,
+                                          )
+                                        : const Icon(
+                                            Icons.favorite_outline,
+                                            size: 15,
+                                          ),
                                     const SizedBox(width: 5,),
                                     Text(likes.toString())
                                   ],

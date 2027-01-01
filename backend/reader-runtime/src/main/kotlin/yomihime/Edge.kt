@@ -26,12 +26,19 @@ import java.nio.charset.Charset
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /** The worker owns Android callbacks. The Flutter process owns native WebView2 windows. */
-class Edge(private val input: BufferedReader, private val output: PrintStream) {
+class Edge(
+    private val input: BufferedReader,
+    private val output: PrintStream,
+    private val webAckTimeoutMs: Long = DEFAULT_WEB_ACK_TIMEOUT_MS,
+) {
     private data class WebAck(
         val result: String,
         val status: Int? = null,
@@ -45,7 +52,9 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         val methodNames: List<String> = methods.mapTo(LinkedHashSet()) { it.name }.toList()
     }
 
-    private class WebViewState {
+    private class WebViewState(
+        @Volatile var rpcGeneration: Long = 0L,
+    ) {
         @Volatile var client: WebViewClient = WebViewClient()
         @Volatile var chromeClient: WebChromeClient = WebChromeClient()
         @Volatile var current: String = ""
@@ -70,13 +79,100 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
 
     private val sequence = AtomicInteger()
     private val views = ConcurrentHashMap<Int, RegisteredView>()
+    private val outputLock = Any()
+    private val rpcGeneration = AtomicLong(0L)
+    private val requestQueue = LinkedBlockingQueue<String>()
+    private val webQueue = LinkedBlockingQueue<String>()
+    private val readerStarted = AtomicBoolean(false)
+    @Volatile private var inputEof = false
     @Volatile private var active: String? = null
 
-    @Synchronized fun begin(source: String?) { active = source }
-    @Synchronized fun answer(result: JsonObject) {
-        active = null
-        output.println(result)
-        output.flush()
+    private fun writeFrame(frame: JsonObject) {
+        synchronized(outputLock) {
+            output.println(frame)
+            output.flush()
+        }
+    }
+
+    /**
+     * Starts a single dedicated daemon stdin reader thread that reads each line once and
+     * routes top-level RPC requests vs. Edge web acks/callbacks into separate queues.
+     */
+    fun startReader() {
+        if (!readerStarted.compareAndSet(false, true)) return
+        thread(isDaemon = true, name = "yomihime-stdin-reader") {
+            try {
+                while (true) {
+                    val rawLine = input.readLine() ?: break
+                    val line = rawLine.removePrefix("\uFEFF")
+                    if (line.isBlank()) continue
+                    val parsed = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull()
+                    if (parsed == null || parsed.containsKey("op")) {
+                        requestQueue.put(line)
+                    } else {
+                        webQueue.put(line)
+                    }
+                }
+            } catch (_: Throwable) {
+                // Treat stream read failure as EOF so waiting callers wake up cleanly.
+            } finally {
+                inputEof = true
+                requestQueue.offer(EOF_SENTINEL)
+                webQueue.offer(EOF_SENTINEL)
+            }
+        }
+    }
+
+    /** Returns the next top-level RPC request line, or null on EOF. */
+    fun nextRequest(): String? {
+        if (readerStarted.get()) {
+            val line = requestQueue.take()
+            return if (line === EOF_SENTINEL) null else line
+        }
+        val raw = input.readLine() ?: return null
+        return raw.removePrefix("\uFEFF")
+    }
+
+    private fun bindOrCheckGeneration(state: WebViewState): Boolean {
+        val currentGen = rpcGeneration.get()
+        if (active == null) return false
+        if (state.rpcGeneration == 0L) {
+            state.rpcGeneration = currentGen
+            return true
+        }
+        return state.rpcGeneration == currentGen
+    }
+
+    private fun isViewGenerationActive(state: WebViewState): Boolean {
+        if (active == null) return false
+        val gen = state.rpcGeneration
+        return gen == 0L || gen == rpcGeneration.get()
+    }
+
+    fun begin(source: String?) {
+        synchronized(outputLock) {
+            rpcGeneration.incrementAndGet()
+            webQueue.clear()
+            webQueue.offer(GEN_CHANGE_SENTINEL)
+            if (inputEof) {
+                webQueue.offer(EOF_SENTINEL)
+            }
+            active = source
+        }
+    }
+
+    fun answer(result: JsonObject) {
+        synchronized(outputLock) {
+            active = null
+            rpcGeneration.incrementAndGet()
+            webQueue.clear()
+            webQueue.offer(GEN_CHANGE_SENTINEL)
+            if (inputEof) {
+                webQueue.offer(EOF_SENTINEL)
+            }
+            output.println(result)
+            output.flush()
+        }
     }
 
     private fun putCorrelation(
@@ -283,32 +379,74 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
         headers: Map<*, *>? = null,
         navigationId: Int? = null,
     ): WebAck {
-        val source = requireNotNull(active) { "No active page request" }
-        val effectiveNavId = navigationId ?: views[id]?.state?.navigationId ?: 0
-        output.println(buildJsonObject {
-            put("web", action); put("source", source); put("id", id)
-            put("navigationId", effectiveNavId)
-            put("value", value); put("ua", ua)
-            putJsonObject("headers") { headers?.forEach { (k, v) -> put(k.toString(), v.toString()) } }
-        })
-        output.flush()
+        val threadName = Thread.currentThread().name
+        check(!threadName.startsWith("yomihime-dl-")) {
+            "WebView bridge cannot be invoked from background DownloadScheduler thread ($threadName)"
+        }
+        val registered = views[id]
+        val state = registered?.state
+        val expectedGen: Long
+        val source: String
+        val effectiveNavId = navigationId ?: state?.navigationId ?: 0
+        synchronized(outputLock) {
+            expectedGen = rpcGeneration.get()
+            if (state != null) {
+                check(bindOrCheckGeneration(state)) { "WebView belongs to expired RPC generation" }
+            }
+            source = requireNotNull(active) { "No active page request" }
+            if (readerStarted.get() && inputEof && webQueue.isEmpty()) {
+                error("Reader closed")
+            }
+            output.println(buildJsonObject {
+                put("web", action); put("source", source); put("id", id)
+                put("navigationId", effectiveNavId)
+                put("value", value); put("ua", ua)
+                putJsonObject("headers") { headers?.forEach { (k, v) -> put(k.toString(), v.toString()) } }
+            })
+            output.flush()
+        }
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(webAckTimeoutMs)
         while (true) {
-            val line = input.readLine() ?: error("Reader closed")
+            val line = if (readerStarted.get()) {
+                if (rpcGeneration.get() != expectedGen) {
+                    error("RPC generation changed while awaiting WebView response ($action)")
+                }
+                val remainingNanos = deadlineNanos - System.nanoTime()
+                if (remainingNanos <= 0L) {
+                    error("Timed out waiting for WebView response ($action)")
+                }
+                val polled = webQueue.poll(remainingNanos, TimeUnit.NANOSECONDS)
+                    ?: error("Timed out waiting for WebView response ($action)")
+                if (polled === GEN_CHANGE_SENTINEL) {
+                    if (rpcGeneration.get() != expectedGen) {
+                        error("RPC generation changed while awaiting WebView response ($action)")
+                    }
+                    continue
+                }
+                if (polled === EOF_SENTINEL) {
+                    webQueue.offer(EOF_SENTINEL)
+                    error("Reader closed")
+                }
+                polled
+            } else {
+                input.readLine() ?: error("Reader closed")
+            }
+            if (rpcGeneration.get() != expectedGen) {
+                error("RPC generation changed while awaiting WebView response ($action)")
+            }
             val ack = Json.parseToJsonElement(line).jsonObject
             if (ack["jsCall"]?.jsonPrimitive?.booleanOrNull == true) {
                 val callId = ack["viewId"]?.jsonPrimitive?.intOrNull
                     ?: ack["id"]?.jsonPrimitive?.intOrNull
                     ?: id
-                output.println(handleJsCall(callId, ack))
-                output.flush()
+                writeFrame(handleJsCall(callId, ack))
                 continue
             }
             if (ack["intercept"]?.jsonPrimitive?.booleanOrNull == true) {
                 val callId = ack["viewId"]?.jsonPrimitive?.intOrNull
                     ?: ack["id"]?.jsonPrimitive?.intOrNull
                     ?: id
-                output.println(handleInterceptRequest(callId, ack))
-                output.flush()
+                writeFrame(handleInterceptRequest(callId, ack))
                 continue
             }
             ack["error"]?.let { error(it.jsonPrimitive.content) }
@@ -333,19 +471,25 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
 
     @Suppress("DEPRECATION", "UNCHECKED_CAST")
     fun start() {
-        val ready = CountDownLatch(1)
-        thread(isDaemon = true, name = "Android-UI") {
-            Looper.prepareMainLooper()
-            ready.countDown()
-            Looper.loop()
+        if (Looper.getMainLooper() == null) {
+            val ready = CountDownLatch(1)
+            thread(isDaemon = true, name = "Android-UI") {
+                if (Looper.getMainLooper() == null) {
+                    Looper.prepareMainLooper()
+                }
+                ready.countDown()
+                Looper.loop()
+            }
+            check(ready.await(4, TimeUnit.SECONDS)) { "Android Looper failed" }
         }
-        check(ready.await(4, TimeUnit.SECONDS)) { "Android Looper failed" }
         val handler = Handler(Looper.getMainLooper())
         SupportLibWebViewChromiumFactory.setUseWebView2(true)
         WebView.setProviderFactory { view ->
             val id = sequence.incrementAndGet()
             val settings = KcefWebSettings()
-            val state = WebViewState()
+            val state = WebViewState(
+                rpcGeneration = if (active != null) rpcGeneration.get() else 0L,
+            )
             views[id] = RegisteredView(view, state)
 
             fun isMobileUa(ua: String?) = !ua.isNullOrEmpty() && MOBILE_UA_REGEX.containsMatchIn(ua)
@@ -624,6 +768,7 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                         null
                     }
                     "destroy" -> {
+                        val canEmit = isViewGenerationActive(state)
                         val toCleanup = synchronized(state.lock) {
                             state.closed = true
                             state.navigationId += 1
@@ -633,19 +778,17 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
                             names
                         }
                         state.pendingUrl = ""
-                        views.remove(id)
-                        if (active != null && toCleanup.isNotEmpty()) {
+                        if (canEmit && toCleanup.isNotEmpty() && state.current.isNotEmpty()) {
                             for (name in toCleanup) {
                                 val cleanup = buildInterfaceCleanupScript(name)
-                                if (state.current.isNotEmpty()) {
-                                    runCatching { invoke(id, "eval", cleanup, "") }
-                                }
+                                runCatching { invoke(id, "eval", cleanup, "") }
                             }
                         }
+                        views.remove(id)
                         null
                     }
                     "stopLoading" -> {
-                        if (state.closed) return@newProxyInstance null
+                        if (state.closed || !isViewGenerationActive(state)) return@newProxyInstance null
                         runCatching { invoke(id, "stop", "", "") }
                         null
                     }
@@ -782,6 +925,9 @@ class Edge(private val input: BufferedReader, private val output: PrintStream) {
     }
 
     internal companion object {
+        private val EOF_SENTINEL = String(charArrayOf('\u0000'))
+        private val GEN_CHANGE_SENTINEL = String(charArrayOf('\u0001'))
+        const val DEFAULT_WEB_ACK_TIMEOUT_MS = 60_000L
         val MOBILE_UA_REGEX = Regex("Mobile|Android|iPhone", RegexOption.IGNORE_CASE)
         val SAFE_JS_IDENTIFIER = Regex("^[A-Za-z_$][A-Za-z0-9_$]*$")
         val EXCLUDED_OBJECT_METHODS = setOf(

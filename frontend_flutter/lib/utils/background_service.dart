@@ -19,7 +19,7 @@ void onStart() {
     await appdata.readData();
     var notifications = Notifications();
     await notifications.init();
-    if (picacg.data['token'] != "") {
+    if ((picacg.data['token'] as String?)?.isNotEmpty == true) {
       var userInfo = await network.getProfile(false);
       if (userInfo.error) {
         return true;

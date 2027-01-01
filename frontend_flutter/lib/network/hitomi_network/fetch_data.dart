@@ -31,31 +31,40 @@ Future<Res<List<int>>> fetchComicData(String url, int start, {int? maxLength, in
       receiveTimeout: const Duration(seconds: 5),
       sendTimeout: const Duration(seconds: 5),
     ));
-    dio.options.responseType = ResponseType.bytes;
-    dio.options.headers = {
-      "User-Agent": webUA,
-      "Range": "bytes=$start-$end",
-      if(ref != null)
-        "Referer": ref
-    };
-    var res = await dio.get(url);
-    var bytes = Uint8List.fromList(res.data);
-    var comicIds = <int>[];
-    for (int i = 0; i < bytes.length; i += 4) {
-      Int8List list = Int8List(4);
-      list[0] = bytes[i];
-      list[1] = bytes[i + 1];
-      list[2] = bytes[i + 2];
-      list[3] = bytes[i + 3];
-      int number = list.buffer.asByteData().getInt32(0);
-      comicIds.add(number);
+    try {
+      dio.options.responseType = ResponseType.bytes;
+      dio.options.headers = {
+        "User-Agent": webUA,
+        "Range": "bytes=$start-$end",
+        if (ref != null) "Referer": ref
+      };
+      var res = await dio.get(url);
+      final data = res.data;
+      if (data is! List<int>) {
+        throw Exception("Invalid response data");
+      }
+      var bytes = Uint8List.fromList(data);
+      var comicIds = <int>[];
+      for (int i = 0; i + 3 < bytes.length; i += 4) {
+        Int8List list = Int8List(4);
+        list[0] = bytes[i];
+        list[1] = bytes[i + 1];
+        list[2] = bytes[i + 2];
+        list[3] = bytes[i + 3];
+        int number = list.buffer.asByteData().getInt32(0);
+        comicIds.add(number);
+      }
+      final rangeHeaders =
+          res.headers["content-range"] ?? res.headers["Content-Range"];
+      final range = rangeHeaders?.isNotEmpty == true ? rangeHeaders!.first : null;
+      if (range == null || !range.contains('/')) {
+        throw Exception("Missing or invalid Content-Range header");
+      }
+      final slashIndex = range.indexOf('/');
+      return Res(comicIds, subData: range.substring(slashIndex + 1));
+    } finally {
+      dio.close();
     }
-    var range = (res.headers["content-range"]?? res.headers["Content-Range"])![0];
-    int i = 0;
-    for(;i<range.length;i++){
-      if(range[i] == '/') break;
-    }
-    return Res(comicIds, subData: range.substring(i+1));
   }
   catch(e, s){
     LogManager.addLog(LogLevel.error, "Network", "$e\n$s");

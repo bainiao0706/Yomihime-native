@@ -108,9 +108,9 @@ class OhosWidgetService {
     if (payload == _lastThemePayload) {
       return;
     }
-    _lastThemePayload = payload;
     try {
       await _channel.invokeMethod<void>('updateWidgetTheme', colors);
+      _lastThemePayload = payload;
     } catch (error, stack) {
       LogManager.addLog(
         LogLevel.error,

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as image;
@@ -82,14 +81,8 @@ Future<Uint8List> _segmentationPicture(_RecombinationTask data) async {
   return image.encodeJpg(desImg);
 }
 
-Future<Uint8List> _recombineImageAndWriteFile(_RecombinationTask data) async {
-  var bytes = await _segmentationPicture(data);
-  var file = File(data.savePath!);
-  if (file.existsSync()) {
-    file.deleteSync();
-  }
-  file.writeAsBytesSync(bytes);
-  return bytes;
+Future<Uint8List> _recombineImage(_RecombinationTask data) async {
+  return _segmentationPicture(data);
 }
 
 
@@ -128,9 +121,28 @@ class JmRecombine{
     _RecombinationTask task =
       _RecombinationTask(imgData, epsId, scrambleId, bookId, completer, savePath);
     _tasks.add(task);
-    if(_isolate == null && _receivePort == null){
+    if (_isolate == null && _receivePort == null) {
       _receivePort = ReceivePort();
-      await _start();
+      try {
+        await _start();
+      } catch (e) {
+        _receivePort?.close();
+        _errorPort?.close();
+        _receivePort = null;
+        _errorPort = null;
+        _isolate = null;
+        _sendPort = null;
+        final pending = List<_RecombinationTask>.of(_tasks);
+        _tasks.clear();
+        for (final t in pending) {
+          if (!identical(t, task) &&
+              t.completer != null &&
+              !t.completer!.isCompleted) {
+            t.completer!.completeError(e);
+          }
+        }
+        rethrow;
+      }
     }
     _pushTask();
     return completer.future;
@@ -196,7 +208,27 @@ class JmRecombine{
     await Future.delayed(const Duration(milliseconds: 50));
     if (_tasks.isNotEmpty && _isolate == null && _receivePort == null) {
       _receivePort = ReceivePort();
-      await _start();
+      try {
+        await _start();
+      } catch (e) {
+        _receivePort?.close();
+        _errorPort?.close();
+        _receivePort = null;
+        _errorPort = null;
+        _isolate = null;
+        _sendPort = null;
+        final pending = List<_RecombinationTask>.of(_tasks);
+        _tasks.clear();
+        for (final t in pending) {
+          if (t.completer != null && !t.completer!.isCompleted) {
+            t.completer!.completeError(
+              Exception("Failed to restart JmRecombine isolate: $e"),
+            );
+          }
+        }
+        log("Failed to restart Isolate#JmRecombine:\n$e", "Image",
+            LogLevel.error);
+      }
     } else {
       _pushTask();
     }
@@ -208,7 +240,7 @@ class JmRecombine{
       if (message is _RecombinationTask){
         _RecombinationTask task = message;
         try {
-          Uint8List bytes = await _recombineImageAndWriteFile(task);
+          Uint8List bytes = await _recombineImage(task);
           port.send(bytes);
         }
         catch(e){

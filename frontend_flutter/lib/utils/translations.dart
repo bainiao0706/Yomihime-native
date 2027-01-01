@@ -236,15 +236,24 @@ extension AppTranslation on String {
     }
 
     // 3. Built-in _translations[localeKey].
+    final scriptKey = [
+      locale.languageCode.toLowerCase(),
+      if (locale.scriptCode != null && locale.scriptCode!.isNotEmpty)
+        _capitalizeScript(locale.scriptCode!),
+      if (locale.countryCode != null && locale.countryCode!.isNotEmpty)
+        locale.countryCode!.toUpperCase(),
+    ].join('_');
     var key = [
       locale.languageCode.toLowerCase(),
-      if (locale.countryCode != null) locale.countryCode!.toUpperCase()
+      if (locale.countryCode != null && locale.countryCode!.isNotEmpty)
+        locale.countryCode!.toUpperCase()
     ].join('_');
     if (locale.languageCode.toLowerCase() == 'en') {
       key = 'en_US';
     }
     final mapped = AppLanguages.choices[locale.languageCode]?.$2;
-    final builtInHit = _translations[key]?[this] ??
+    final builtInHit = _translations[scriptKey]?[this] ??
+        _translations[key]?[this] ??
         (mapped == null ? null : _translations[_localeToKey(mapped)]?[this]);
     if (builtInHit != null) return builtInHit;
 
@@ -298,10 +307,18 @@ extension AppTranslation on String {
 
   String tlParams(Map<String, String> values) {
     var res = _translate();
-    for (var entry in values.entries) {
-      res = res.replaceFirst("@${entry.key}", entry.value);
-    }
-    return res;
+    if (values.isEmpty) return res;
+    final keys = values.keys.toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    final pattern = RegExp('@(${keys.map(RegExp.escape).join('|')})');
+    final used = <String>{};
+    return res.replaceAllMapped(pattern, (match) {
+      final key = match.group(1)!;
+      if (used.add(key)) {
+        return values[key]!;
+      }
+      return match.group(0)!;
+    });
   }
 
   static bool _initialized = false;
@@ -324,7 +341,9 @@ extension AppTranslation on String {
       return;
     }
     var data = await rootBundle.load("assets/translation.json");
-    var json = jsonDecode(utf8.decode(data.buffer.asUint8List()));
+    var json = jsonDecode(utf8.decode(
+      data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    ));
     final extra = jsonDecode(
             await rootBundle.loadString('assets/interface_languages.json'))
         as Map<String, dynamic>;

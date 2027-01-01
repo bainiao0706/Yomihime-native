@@ -91,7 +91,8 @@ String _customTimestampString({
       .replaceAll('hh', hh)
       .replaceAll('mm', minute)
       .replaceAll('ss', ss);
-  if (int.parse(yy) == DateTime.now().year &&
+  if (formatType != 'detail' &&
+      int.parse(yy) == DateTime.now().year &&
       int.parse(mm) == DateTime.now().month &&
       int.parse(dd) == DateTime.now().day) {
     return '今天';

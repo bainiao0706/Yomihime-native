@@ -76,7 +76,7 @@ flutter pub get
 flutter build windows --release --no-pub -t lib/main.dart
 Pop-Location
 
-.\tools\bundle-extensions.ps1
+# Windows 构建会自动打包并启动检查当前配置的 plugins-jvm。
 
 $dir = (Resolve-Path frontend_flutter/build/windows/x64/runner/Release).Path
 Copy-Item LICENSE,NOTICE,CHANGES.md,EMBEDDED.md,THIRD_PARTY_LICENSES $dir -Recurse -Force

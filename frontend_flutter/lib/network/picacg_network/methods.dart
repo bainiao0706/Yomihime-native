@@ -78,9 +78,9 @@ class PicacgNetwork {
       if (e.type == DioExceptionType.connectionTimeout) {
         message = "连接超时";
       } else if (e.type != DioExceptionType.unknown) {
-        message = e.message!;
+        message = e.message ?? e.toString();
       } else {
-        message = e.toString().split("\n")[1];
+        message = e.toString().split("\n").elementAtOrNull(1) ?? e.toString();
       }
       return Res(null, errorMessage: message);
     } catch (e, stack) {
@@ -140,14 +140,16 @@ class PicacgNetwork {
       if (e.type == DioExceptionType.connectionTimeout) {
         message = "连接超时";
       } else if (e.type != DioExceptionType.unknown) {
-        message = e.message!;
+        message = e.message ?? e.toString();
       } else {
-        message = e.toString().split("\n")[1];
+        message = e.toString().split("\n").elementAtOrNull(1) ?? e.toString();
       }
       return Res(null, errorMessage: message);
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Network", "$e\n$s");
       return Res(null, errorMessage: e.toString());
+    } finally {
+      dio.close();
     }
   }
 
@@ -272,16 +274,7 @@ class PicacgNetwork {
   ///
   /// 由于存在安全问题, 因此放弃
   Future<String?> init() async {
-    try {
-      var dio = Dio();
-      var res = await dio.get("http://68.183.234.72/init");
-      var jsonResponse =
-          convert.jsonDecode(res.toString()) as Map<String, dynamic>;
-      return jsonResponse["addresses"][0];
-    } catch (e, s) {
-      LogManager.addLog(LogLevel.error, "Network", "$e\n$s");
-      return null;
-    }
+    return null;
   }
 
   ///搜索
@@ -710,6 +703,8 @@ class PicacgNetwork {
       return res.statusCode == 200;
     } catch (e) {
       return false;
+    } finally {
+      dio.close();
     }
   }
 
@@ -726,6 +721,8 @@ class PicacgNetwork {
       }
     } catch (e) {
       return false;
+    } finally {
+      dio.close();
     }
   }
 
@@ -959,6 +956,8 @@ class PicacgNetwork {
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Network", "$e\n$s");
       return Res(null, errorMessage: e.toString());
+    } finally {
+      dio.close();
     }
   }
 

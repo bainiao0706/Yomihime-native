@@ -55,19 +55,21 @@ class NhentaiNetwork {
 
   void logout() async {
     logged = false;
-    await cookieJar!.delete(Uri.parse(baseUrl), "access_token");
-    await cookieJar!.delete(Uri.parse(baseUrl), "refresh_token");
+    final uri = Uri.parse(baseUrl);
+    await cookieJar?.delete(uri, "access_token", path: '/');
+    await cookieJar?.delete(uri, "refresh_token", path: '/');
   }
 
   Future<void> refreshLoginState() async {
+    logged = false;
     if (cookieJar == null) {
-      logged = false;
       return;
     }
     final cookies = await cookieJar!.loadForRequest(Uri.parse(baseUrl));
     for (var cookie in cookies) {
-      if (cookie.name == 'access_token') {
+      if (cookie.name == 'access_token' && cookie.value.isNotEmpty) {
         logged = true;
+        break;
       }
     }
   }
@@ -108,10 +110,14 @@ class NhentaiNetwork {
     await cookieJar?.saveFromResponse(Uri.parse(baseUrl), [
       Cookie('access_token', accessToken)
         ..domain = '.nhentai.net'
-        ..path = '/',
+        ..path = '/'
+        ..secure = true
+        ..httpOnly = true,
       Cookie('refresh_token', refreshToken)
         ..domain = '.nhentai.net'
-        ..path = '/',
+        ..path = '/'
+        ..secure = true
+        ..httpOnly = true,
     ]);
     await refreshLoginState();
   }
@@ -207,7 +213,10 @@ class NhentaiNetwork {
       final headers = withAuth ? await _buildAuthHeaders() : null;
       var res = await dio.post<dynamic>(url,
           data: data, options: Options(headers: headers));
-      if (res.statusCode == 401 || res.statusCode == 403) {
+      final isCfChallenge =
+          res.headers.value('cf-mitigated') == 'challenge';
+      if (res.statusCode == 401 ||
+          (res.statusCode == 403 && !isCfChallenge)) {
         if (withAuth && !retried) {
           final refreshed = await _refreshAccessToken();
           if (refreshed) {
@@ -311,7 +320,10 @@ class NhentaiNetwork {
       final headers = withAuth ? await _buildAuthHeaders() : null;
       var res =
           await dio.delete<dynamic>(url, options: Options(headers: headers));
-      if (res.statusCode == 401 || res.statusCode == 403) {
+      final isCfChallenge =
+          res.headers.value('cf-mitigated') == 'challenge';
+      if (res.statusCode == 401 ||
+          (res.statusCode == 403 && !isCfChallenge)) {
         if (withAuth && !retried) {
           final refreshed = await _refreshAccessToken();
           if (refreshed) {

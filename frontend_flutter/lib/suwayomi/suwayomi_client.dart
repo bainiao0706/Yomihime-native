@@ -11,6 +11,7 @@ import 'package:pica_comic/foundation/image_loader/base_image_provider.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
+import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 
 class LocalImageCacheClearResult {
   const LocalImageCacheClearResult({
@@ -41,6 +42,7 @@ class SuwayomiClient {
     this.accessToken,
     this.refreshToken,
     this.customUserAgent,
+    this.isEmbeddedMode,
   }) : baseUrl = _normalizeBaseUrl(baseUrl) {
     _dio = Dio(
       BaseOptions(
@@ -58,9 +60,24 @@ class SuwayomiClient {
   final String password;
   String? accessToken;
   String? refreshToken;
+  String? _userId;
   String? customUserAgent;
+  bool Function()? isEmbeddedMode;
   String? _sessionCookie;
+  bool _closed = false;
   Future<void>? _refreshingFuture;
+
+  void _ensureNotEmbeddedMode() {
+    if (isEmbeddedMode?.call() ?? false) {
+      throw StateError(SuwayomiService.embeddedModeDisabledMessage);
+    }
+  }
+
+  void close({bool force = false}) {
+    if (_closed) return;
+    _closed = true;
+    _dio.close(force: force);
+  }
   static int _tmpFileSeq = 0;
   static int _imageCacheGeneration = 0;
   static int get imageCacheGeneration => _imageCacheGeneration;
@@ -85,22 +102,26 @@ class SuwayomiClient {
 
   String get accountScope {
     final normalizedUser = username.trim().toLowerCase();
+    final normalizedId = (_userId ?? '').trim();
+    final identity = normalizedId.isNotEmpty
+        ? '$normalizedUser#$normalizedId'
+        : normalizedUser;
+    final token = accessToken;
+    final cookie = _sessionCookie;
     final secret = switch (authMode) {
       SuwayomiAuthMode.none => '',
       SuwayomiAuthMode.basicAuth => password,
       SuwayomiAuthMode.uiLogin =>
-        (accessToken != null && accessToken!.isNotEmpty)
-            ? accessToken!
-            : password,
+        (token != null && token.isNotEmpty) ? token : password,
       SuwayomiAuthMode.simpleLogin =>
-        (_sessionCookie != null && _sessionCookie!.isNotEmpty)
-            ? _sessionCookie!
-            : password,
+        (cookie != null && cookie.isNotEmpty) ? cookie : password,
     };
-    final secretHash = secret.isEmpty
-        ? ''
-        : sha256.convert(utf8.encode(secret)).toString().substring(0, 16);
-    return '${authMode.name}:$normalizedUser:$secretHash';
+    if (secret.isEmpty) {
+      return '${authMode.name}:$normalizedOrigin:$identity';
+    }
+    final secretHash =
+        sha256.convert(utf8.encode(secret)).toString().substring(0, 16);
+    return '${authMode.name}:$normalizedOrigin:$identity:$secretHash';
   }
 
   String buildDefaultImageCacheKey(
@@ -206,25 +227,71 @@ class SuwayomiClient {
     return headers;
   }
 
+  static const int _maxRedirects = 5;
+
+  String _resolveRedirectUrl(String currentUrl, String? location) {
+    if (location == null || location.isEmpty) {
+      throw Exception('重定向响应缺少 Location 头: $currentUrl');
+    }
+    final Uri resolved;
+    try {
+      resolved = Uri.parse(currentUrl).resolve(location);
+    } on FormatException {
+      throw Exception('重定向响应 Location 头无效: $location');
+    }
+    final scheme = resolved.scheme.toLowerCase();
+    if ((scheme != 'http' && scheme != 'https') || resolved.host.isEmpty) {
+      throw Exception('拒绝重定向到不支持的协议: $resolved');
+    }
+    return resolved.toString();
+  }
+
   Future<Map<String, dynamic>> execute(
     String query, {
     Map<String, dynamic>? variables,
     bool allowRefresh = true,
   }) async {
-    final response = await _dio.post<dynamic>(
-      '$baseUrl/api/graphql',
-      data: {
-        'query': query,
-        if (variables != null) 'variables': variables,
-      },
-      options: Options(
+    _ensureNotEmbeddedMode();
+    final payload = {
+      'query': query,
+      if (variables != null) 'variables': variables,
+    };
+    var currentUrl = '$baseUrl/api/graphql';
+    var method = 'POST';
+    Response<dynamic>? response;
+    for (var redirects = 0; redirects < _maxRedirects; redirects++) {
+      final options = Options(
+        method: method,
+        followRedirects: false,
+        validateStatus: (status) => status != null && status < 500,
         headers: {
-          'Content-Type': 'application/json',
+          if (method == 'POST') 'Content-Type': 'application/json',
           ..._userAgentHeader(),
-          ...authHeaders(),
+          ...authHeadersForUrl(currentUrl),
         },
-      ),
-    );
+      );
+      response = await _dio.request<dynamic>(
+        currentUrl,
+        data: method == 'POST' ? payload : null,
+        options: options,
+      );
+      final hopStatus = response.statusCode ?? 0;
+      if (hopStatus >= 300 && hopStatus < 400) {
+        currentUrl = _resolveRedirectUrl(
+          currentUrl,
+          response.headers.value('location'),
+        );
+        if (hopStatus == 301 || hopStatus == 302 || hopStatus == 303) {
+          method = 'GET';
+        }
+        response = null;
+        continue;
+      }
+      break;
+    }
+    if (response == null) {
+      throw Exception('重定向次数过多: $currentUrl');
+    }
     if (response.statusCode == 401 &&
         allowRefresh &&
         authMode == SuwayomiAuthMode.uiLogin &&
@@ -271,6 +338,7 @@ class SuwayomiClient {
       cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
 
   Future<void> login() async {
+    _ensureNotEmbeddedMode();
     if (authMode == SuwayomiAuthMode.uiLogin) {
       final data = await execute(
         r'''
@@ -393,6 +461,10 @@ class SuwayomiClient {
     ''');
     final info = data['aboutServer'] as Map<String, dynamic>? ?? const {};
     final user = data['user'] as Map<String, dynamic>? ?? const {};
+    final uid = user['id']?.toString();
+    if (uid != null && uid.isNotEmpty) {
+      _userId = uid;
+    }
     return SuwayomiServerInfo(
       name: info['name'] as String? ?? 'Suwayomi-Server',
       version: info['version'] as String? ?? '',
@@ -888,8 +960,9 @@ class SuwayomiClient {
       },
     );
     final payload = data['migrateManga'] as Map<String, dynamic>;
+    final rawUnmatched = payload['unmatchedChapterNames'] as List? ?? const [];
     onUnmatchedChapters?.call(
-      List<String>.from(payload['unmatchedChapterNames'] as List),
+      rawUnmatched.map((e) => e.toString()).toList(),
     );
     final target = SuwayomiManga.fromJson(
       payload['targetManga'] as Map<String, dynamic>,
@@ -1351,7 +1424,20 @@ class SuwayomiClient {
       return raw
           .map((e) => SuwayomiSourceCookie.fromJson(e as Map<String, dynamic>))
           .toList();
-    } catch (_) {
+    } catch (e) {
+      LogManager.addLog(
+        LogLevel.warning,
+        'Suwayomi',
+        '获取图源 Cookie 失败 ($sourceId): $e',
+      );
+      final msg = e.toString();
+      if (e is StateError ||
+          msg.contains('HTTP 401') ||
+          msg.contains('HTTP 403') ||
+          msg.contains('Unauthorized') ||
+          msg.contains('Forbidden')) {
+        rethrow;
+      }
       return const [];
     }
   }
@@ -1958,33 +2044,66 @@ class SuwayomiClient {
     WebSocket? ws;
     HttpClient? customClient;
     var cancelled = false;
+    var refreshedOnce = false;
     final items = <int, SuwayomiDownloadItem>{};
+
+    bool isAuthError(Object error) {
+      final msg = error.toString().toLowerCase();
+      return msg.contains('401') ||
+          msg.contains('unauthorized') ||
+          msg.contains('jwt') ||
+          msg.contains('token expired') ||
+          msg.contains('invalid token');
+    }
 
     Future<void> connect() async {
       HttpClient? localClient;
       try {
         if (cancelled) return;
-        final wsUrl = baseUrl
-            .replaceFirst('https://', 'wss://')
-            .replaceFirst('http://', 'ws://');
+        if (isEmbeddedMode?.call() ?? false) {
+          if (!controller.isClosed) {
+            controller.addError(
+              StateError(SuwayomiService.embeddedModeDisabledMessage),
+            );
+            await controller.close();
+          }
+          return;
+        }
+        final parsed = Uri.parse(baseUrl);
+        final wsScheme = parsed.scheme.toLowerCase() == 'https' ? 'wss' : 'ws';
+        final wsUrl = parsed
+            .replace(
+              scheme: wsScheme,
+              pathSegments: [
+                ...parsed.pathSegments.where((s) => s.isNotEmpty),
+                'api',
+                'graphql',
+              ],
+            )
+            .toString();
         if (_isLoopbackBaseUrl()) {
-          localClient = HttpClient()..findProxy = (_) => 'DIRECT';
+          localClient = HttpClient()
+            ..connectionTimeout = const Duration(seconds: 15)
+            ..findProxy = (_) => 'DIRECT';
           customClient = localClient;
         }
         final connectedWs = await WebSocket.connect(
-          '$wsUrl/api/graphql',
+          wsUrl,
           protocols: ['graphql-transport-ws'],
           headers: {
             ..._userAgentHeader(),
             ...authHeaders(),
           },
           customClient: localClient,
-        );
+        ).timeout(const Duration(seconds: 15));
         if (cancelled) {
           try {
             await connectedWs.close();
           } catch (_) {}
           localClient?.close(force: true);
+          if (identical(customClient, localClient)) {
+            customClient = null;
+          }
           return;
         }
         ws = connectedWs;
@@ -1998,7 +2117,7 @@ class SuwayomiClient {
             .add(jsonEncode({'type': 'connection_init', 'payload': initPayload}));
         connectedWs.listen(
           (raw) {
-            if (cancelled) return;
+            if (cancelled || !identical(ws, connectedWs)) return;
             final Map<String, dynamic> msg;
             try {
               final decoded = jsonDecode(raw as String);
@@ -2089,6 +2208,41 @@ class SuwayomiClient {
                 }
                 break;
               case 'error':
+                final payloadText = msg['payload']?.toString() ?? '';
+                if (!refreshedOnce &&
+                    authMode == SuwayomiAuthMode.uiLogin &&
+                    refreshToken != null &&
+                    refreshToken!.isNotEmpty &&
+                    isAuthError(payloadText)) {
+                  refreshedOnce = true;
+                  if (identical(ws, connectedWs)) ws = null;
+                  unawaited(() async {
+                    try {
+                      await _refreshAccessToken();
+                      if (cancelled) return;
+                      try {
+                        await connectedWs.close();
+                      } catch (_) {}
+                      localClient?.close(force: true);
+                      if (identical(customClient, localClient)) {
+                        customClient = null;
+                      }
+                      await connect();
+                    } catch (e, s) {
+                      try {
+                        await connectedWs.close();
+                      } catch (_) {}
+                      localClient?.close(force: true);
+                      if (identical(customClient, localClient)) {
+                        customClient = null;
+                      }
+                      if (!cancelled && !controller.isClosed) {
+                        controller.addError(e, s);
+                      }
+                    }
+                  }());
+                  return;
+                }
                 if (!controller.isClosed) {
                   controller.addError(Exception('WS error: ${msg['payload']}'));
                 }
@@ -2096,13 +2250,49 @@ class SuwayomiClient {
             }
           },
           onError: (Object e, StackTrace s) {
-            if (!controller.isClosed) controller.addError(e, s);
+            localClient?.close(force: true);
+            if (identical(customClient, localClient)) {
+              customClient = null;
+            }
+            if (!identical(ws, connectedWs)) return;
+            ws = null;
+            if (!cancelled && !controller.isClosed) controller.addError(e, s);
           },
           onDone: () {
-            if (!controller.isClosed) controller.close();
+            localClient?.close(force: true);
+            if (identical(customClient, localClient)) {
+              customClient = null;
+            }
+            if (!identical(ws, connectedWs)) return;
+            ws = null;
+            if (!cancelled && !controller.isClosed) controller.close();
           },
         );
       } catch (e, s) {
+        localClient?.close(force: true);
+        if (identical(customClient, localClient)) {
+          customClient = null;
+        }
+        if (!cancelled &&
+            !refreshedOnce &&
+            authMode == SuwayomiAuthMode.uiLogin &&
+            refreshToken != null &&
+            refreshToken!.isNotEmpty &&
+            isAuthError(e)) {
+          refreshedOnce = true;
+          try {
+            await _refreshAccessToken();
+            if (!cancelled) {
+              await connect();
+              return;
+            }
+          } catch (refreshErr, refreshStack) {
+            if (!cancelled && !controller.isClosed) {
+              controller.addError(refreshErr, refreshStack);
+            }
+            return;
+          }
+        }
         if (!cancelled && !controller.isClosed) controller.addError(e, s);
       }
     }
@@ -2218,6 +2408,7 @@ class SuwayomiClient {
     String? cacheKey,
     Directory? cacheDirOverride,
   }) async* {
+    _ensureNotEmbeddedMode();
     final resolved = resolveUrl(url);
     final effectiveKey = (cacheKey != null && cacheKey.isNotEmpty)
         ? 'origin=$normalizedOrigin|acct=$accountScope|key=$cacheKey'
@@ -2232,16 +2423,35 @@ class SuwayomiClient {
       return;
     }
     final startGen = imageCacheGeneration;
-    final res = await _dio.get<List<int>>(
-      resolved,
-      options: Options(
-        responseType: ResponseType.bytes,
-        headers: {
-          ..._userAgentHeader(),
-          ...authHeadersForUrl(resolved),
-        },
-      ),
-    );
+    var currentUrl = resolved;
+    Response<List<int>>? res;
+    for (var redirects = 0; redirects < _maxRedirects; redirects++) {
+      res = await _dio.get<List<int>>(
+        currentUrl,
+        options: Options(
+          responseType: ResponseType.bytes,
+          followRedirects: false,
+          validateStatus: (status) => status != null && status < 500,
+          headers: {
+            ..._userAgentHeader(),
+            ...authHeadersForUrl(currentUrl),
+          },
+        ),
+      );
+      final hopStatus = res.statusCode ?? 0;
+      if (hopStatus >= 300 && hopStatus < 400) {
+        currentUrl = _resolveRedirectUrl(
+          currentUrl,
+          res.headers.value('location'),
+        );
+        res = null;
+        continue;
+      }
+      break;
+    }
+    if (res == null) {
+      throw Exception('图片重定向次数过多: $currentUrl');
+    }
     final raw = res.data;
     if (res.statusCode != 200 || raw == null || raw.isEmpty) {
       final hint = res.statusCode == 424
@@ -2301,28 +2511,53 @@ class SuwayomiClient {
     required String fileName,
     bool allowRefresh = true,
   }) async {
-    final formData = FormData.fromMap({
-      'operations': jsonEncode({
-        'query': query,
-        'variables': {'file': null},
-      }),
-      'map': jsonEncode({
-        '0': ['variables.file'],
-      }),
-      '0': await MultipartFile.fromFile(filePath, filename: fileName),
-    });
-    final response = await _dio.post<dynamic>(
-      '$baseUrl/api/graphql',
-      data: formData,
-      options: Options(
-        headers: {
-          ..._userAgentHeader(),
-          ...authHeaders(),
-        },
-        receiveTimeout: const Duration(minutes: 3),
-        sendTimeout: const Duration(minutes: 3),
-      ),
-    );
+    _ensureNotEmbeddedMode();
+    Future<FormData> buildFormData() async => FormData.fromMap({
+          'operations': jsonEncode({
+            'query': query,
+            'variables': {'file': null},
+          }),
+          'map': jsonEncode({
+            '0': ['variables.file'],
+          }),
+          '0': await MultipartFile.fromFile(filePath, filename: fileName),
+        });
+    var currentUrl = '$baseUrl/api/graphql';
+    var method = 'POST';
+    Response<dynamic>? response;
+    for (var redirects = 0; redirects < _maxRedirects; redirects++) {
+      response = await _dio.request<dynamic>(
+        currentUrl,
+        data: method == 'POST' ? await buildFormData() : null,
+        options: Options(
+          method: method,
+          followRedirects: false,
+          validateStatus: (status) => status != null && status < 500,
+          headers: {
+            ..._userAgentHeader(),
+            ...authHeadersForUrl(currentUrl),
+          },
+          receiveTimeout: const Duration(minutes: 3),
+          sendTimeout: const Duration(minutes: 3),
+        ),
+      );
+      final hopStatus = response.statusCode ?? 0;
+      if (hopStatus >= 300 && hopStatus < 400) {
+        currentUrl = _resolveRedirectUrl(
+          currentUrl,
+          response.headers.value('location'),
+        );
+        if (hopStatus == 301 || hopStatus == 302 || hopStatus == 303) {
+          method = 'GET';
+        }
+        response = null;
+        continue;
+      }
+      break;
+    }
+    if (response == null) {
+      throw Exception('上传重定向次数过多: $currentUrl');
+    }
     if (response.statusCode == 401 &&
         allowRefresh &&
         authMode == SuwayomiAuthMode.uiLogin &&
@@ -2444,6 +2679,7 @@ class SuwayomiClient {
   }
 
   Future<void> downloadBackupFile(String backupUrl, String savePath) async {
+    _ensureNotEmbeddedMode();
     await downloadExtensionJar(backupUrl, savePath);
   }
 
@@ -2475,8 +2711,15 @@ class SuwayomiClient {
         restoreId.isNotEmpty &&
         state != 'SUCCESS' &&
         state != 'FAILURE') {
+      var consecutiveErrors = 0;
       for (var i = 0; i < 120; i++) {
+        if (_closed) {
+          throw StateError('客户端已关闭，取消等待备份恢复');
+        }
         await Future.delayed(const Duration(milliseconds: 500));
+        if (_closed) {
+          throw StateError('客户端已关闭，取消等待备份恢复');
+        }
         try {
           final statusData = await execute(
             r'''
@@ -2486,13 +2729,32 @@ class SuwayomiClient {
             ''',
             variables: {'id': restoreId},
           );
+          consecutiveErrors = 0;
           st = statusData['restoreStatus'] as Map<String, dynamic>?;
           if (st == null) continue;
           state = st['state'] as String? ?? state;
           final nextTotal = (st['totalManga'] as num?)?.toInt() ?? 0;
           if (nextTotal > total) total = nextTotal;
           if (state == 'SUCCESS' || state == 'FAILURE') break;
-        } catch (_) {}
+        } catch (e) {
+          if (_closed) rethrow;
+          consecutiveErrors++;
+          LogManager.addLog(
+            LogLevel.warning,
+            'Suwayomi',
+            '轮询恢复备份状态失败 ($consecutiveErrors): $e',
+          );
+          final msg = e.toString();
+          if (e is StateError ||
+              msg.contains('HTTP 401') ||
+              msg.contains('HTTP 403') ||
+              msg.contains('HTTP 404') ||
+              msg.contains('Unauthorized') ||
+              msg.contains('Forbidden') ||
+              consecutiveErrors >= 5) {
+            rethrow;
+          }
+        }
       }
     }
     if (state == 'FAILURE') {
@@ -2508,6 +2770,7 @@ class SuwayomiClient {
   }
 
   Future<void> downloadExtensionJar(String downloadUrl, String savePath) async {
+    _ensureNotEmbeddedMode();
     final resolved = resolveUrl(downloadUrl);
     final outFile = File(savePath);
     if (!await outFile.parent.exists()) {
@@ -2516,20 +2779,39 @@ class SuwayomiClient {
     final tmpPath = '$savePath.tmp.$pid.${_tmpFileSeq++}';
     final tmpFile = File(tmpPath);
     try {
-      final res = await _dio.download(
-        resolved,
-        tmpPath,
-        options: Options(
-          headers: {
-            ..._userAgentHeader(),
-            ...authHeadersForUrl(resolved),
-          },
-          receiveTimeout: const Duration(minutes: 5),
-        ),
-      );
+      var currentUrl = resolved;
+      Response<dynamic>? res;
+      for (var redirects = 0; redirects < _maxRedirects; redirects++) {
+        res = await _dio.download(
+          currentUrl,
+          tmpPath,
+          options: Options(
+            followRedirects: false,
+            validateStatus: (status) => status != null && status < 400,
+            headers: {
+              ..._userAgentHeader(),
+              ...authHeadersForUrl(currentUrl),
+            },
+            receiveTimeout: const Duration(minutes: 5),
+          ),
+        );
+        final hopStatus = res.statusCode ?? 0;
+        if (hopStatus >= 300 && hopStatus < 400) {
+          currentUrl = _resolveRedirectUrl(
+            currentUrl,
+            res.headers.value('location'),
+          );
+          res = null;
+          continue;
+        }
+        break;
+      }
+      if (res == null) {
+        throw Exception('下载重定向次数过多: $currentUrl');
+      }
       final status = res.statusCode ?? 0;
       if (status != 200) {
-        throw Exception('下载失败 (HTTP $status): $resolved');
+        throw Exception('下载失败 (HTTP $status): $currentUrl');
       }
       if (!await tmpFile.exists() || await tmpFile.length() == 0) {
         throw Exception('下载文件为空: $resolved');

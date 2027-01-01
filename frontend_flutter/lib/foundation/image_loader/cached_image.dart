@@ -42,7 +42,11 @@ class CachedImageProvider
       );
     }
 
-    if(finishProgress!.data != null){
+    if (finishProgress == null) {
+      throw StateError('Image stream ended without final data');
+    }
+
+    if (finishProgress.data != null) {
       return finishProgress.data!;
     }
 
@@ -56,5 +60,16 @@ class CachedImageProvider
   }
 
   @override
-  String get key => url;
+  String get cacheKey => sourceKey == null ? url : '$sourceKey$url';
+
+  @override
+  String get key {
+    if (sourceKey == null && (headers == null || headers!.isEmpty)) {
+      return url;
+    }
+    final headerSuffix = headers == null || headers!.isEmpty
+        ? ''
+        : '#h:${Object.hashAllUnordered(headers!.entries.map((e) => '${e.key}=${e.value}'))}';
+    return '${sourceKey ?? ''}$url$headerSuffix';
+  }
 }

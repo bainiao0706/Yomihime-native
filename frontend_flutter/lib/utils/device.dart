@@ -11,11 +11,12 @@ Future<bool> isLowResolution() async {
 }
 
 Future<Map<String, double>> getScreenInfo() async {
-  final mediaQuery = MediaQueryData.fromView(
-    WidgetsBinding.instance.platformDispatcher.views.first,
-  );
-  final screenSize =
-      WidgetsBinding.instance.platformDispatcher.displays.first.size;
+  final dispatcher = WidgetsBinding.instance.platformDispatcher;
+  if (dispatcher.views.isEmpty || dispatcher.displays.isEmpty) {
+    return {'width': 0, 'height': 0, 'ratio': 1};
+  }
+  final mediaQuery = MediaQueryData.fromView(dispatcher.views.first);
+  final screenSize = dispatcher.displays.first.size;
   return {
     'width': screenSize.width,
     'height': screenSize.height,
@@ -28,9 +29,9 @@ bool isDesktop() {
 }
 
 bool isWideScreen() {
-  final mediaQuery = MediaQueryData.fromView(
-    WidgetsBinding.instance.platformDispatcher.views.first,
-  );
+  final views = WidgetsBinding.instance.platformDispatcher.views;
+  if (views.isEmpty) return false;
+  final mediaQuery = MediaQueryData.fromView(views.first);
   return mediaQuery.size.shortestSide >= 600 &&
       mediaQuery.size.shortestSide / mediaQuery.size.longestSide >= 9 / 16;
 }

@@ -11,13 +11,16 @@ Map<String, dynamic>? buildReaderContinuationPayload(
     return null;
   }
 
+  final safePage = logic.urls.isEmpty
+      ? logic.index
+      : logic.index.clamp(1, logic.urls.length);
   final payload = <String, dynamic>{
     'kind': _readerContinuationKind,
     'sourceKey': sourceKey,
     'comicId': readingData.id,
     'title': readingData.title,
     'order': logic.order,
-    'page': logic.index,
+    'page': safePage,
     'historySubTitle': readingData.historySubTitle,
     'historyCover': readingData.historyCover,
   };

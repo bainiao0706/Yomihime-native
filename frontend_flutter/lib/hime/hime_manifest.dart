@@ -17,10 +17,18 @@ class HimeManifestException implements Exception {
 }
 
 final RegExp _idPattern = RegExp(r'^[a-z0-9]+(\.[a-z0-9_-]+)+$');
+
+/// Returns `true` if [id] matches the strict reverse-domain `.hime` plugin ID pattern.
+bool isValidHimePluginId(String id) => _idPattern.hasMatch(id);
 final RegExp _semverPattern =
     RegExp(r'^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$');
 final RegExp _driveLetterPattern = RegExp(r'^[A-Za-z]:');
 final RegExp _controlCharPattern = RegExp(r'[\x00-\x1F\x7F]');
+final RegExp _trailingDotOrSpacePattern = RegExp(r'[\.\s]$');
+final RegExp _windowsReservedDevicePattern = RegExp(
+  r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
+  caseSensitive: false,
+);
 
 /// Validates that [rawPath] is a safe POSIX-style relative path within a
 /// `.hime` archive or plugin root.
@@ -62,6 +70,20 @@ String validateRelativePath(String rawPath, {String? fieldName}) {
     }
     if (segment.contains(':')) {
       throw HimeManifestException('路径分段包含非法冒号: "$rawPath"', field: field);
+    }
+    if (_trailingDotOrSpacePattern.hasMatch(segment)) {
+      throw HimeManifestException(
+        '路径分段不能以点号或空白字符结尾: "$rawPath"',
+        field: field,
+      );
+    }
+    final dotIdx = segment.indexOf('.');
+    final baseName = dotIdx >= 0 ? segment.substring(0, dotIdx) : segment;
+    if (_windowsReservedDevicePattern.hasMatch(baseName)) {
+      throw HimeManifestException(
+        '路径分段使用了 Windows 保留设备名: "$rawPath"',
+        field: field,
+      );
     }
   }
   return rawPath;

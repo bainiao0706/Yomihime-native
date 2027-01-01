@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/appdata.dart';
 import 'package:pica_comic/foundation/comic_source/comic_source.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
 import 'package:pica_comic/foundation/image_translation/ordered_group_committer.dart';
 import 'package:pica_comic/foundation/image_translation/rate_limiter.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
@@ -14,6 +15,7 @@ import 'package:pica_comic/foundation/image_translation/translation_performance_
 import 'package:pica_comic/foundation/image_translation/translation_service.dart';
 import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/foundation/image_translation/translation_types.dart';
+import 'package:pica_comic/foundation/image_translation/translation_worker.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/custom_download_model.dart';
@@ -80,9 +82,9 @@ class PreTranslationChapter {
     return PreTranslationChapter(
       eid: json['eid']?.toString() ?? '0',
       title: json['title']?.toString() ?? '',
-      total: json['total'] ?? 0,
-      done: json['done'] ?? 0,
-      failed: json['failed'] ?? 0,
+      total: (json['total'] as num?)?.toInt() ?? 0,
+      done: (json['done'] as num?)?.toInt() ?? 0,
+      failed: (json['failed'] as num?)?.toInt() ?? 0,
       canceled: json['canceled'] == true,
       paused: json['paused'] == true,
       failedPages: (json['failedPages'] as List? ?? [])
@@ -175,11 +177,16 @@ class PreTranslationTask {
       };
 
   factory PreTranslationTask.fromJson(Map<String, dynamic> json) {
+    final rawType = json['comicType'];
+    final typeIndex = rawType is int ? rawType : int.tryParse('$rawType') ?? 0;
+    final comicType = typeIndex >= 0 && typeIndex < ComicType.values.length
+        ? ComicType.values[typeIndex]
+        : ComicType.values.first;
     return PreTranslationTask(
       id: json['id']?.toString() ?? '',
       cid: json['cid']?.toString() ?? '',
       sourceKey: json['sourceKey']?.toString() ?? '',
-      comicType: ComicType.values[json['comicType'] ?? 0],
+      comicType: comicType,
       title: json['title']?.toString() ?? '',
       cover: json['cover']?.toString() ?? '',
       createdAt: DateTime.tryParse(json['createdAt'] ?? '') ?? DateTime.now(),
@@ -557,6 +564,11 @@ class PreTranslationTaskManager with ChangeNotifier {
     _moveToHistory(task);
     if (!_runningIds.contains(id)) {
       _canceledIds.remove(id);
+    } else {
+      TranslationWorker.instance.abortAll();
+      if (McpTranslation.enabled) {
+        McpTranslation.abortActive();
+      }
     }
     notifyListeners();
   }
@@ -831,7 +843,11 @@ class PreTranslationTaskManager with ChangeNotifier {
     var active = <Future<void>>{};
     var interrupted = false;
 
+    final runEpoch = _statusResetEpoch;
     void commit(int groupIndex, GroupResult result) {
+      if (_statusResetEpoch != runEpoch || _chapterStopped(task, chapter)) {
+        return;
+      }
       applyGroupResult(committer, chapter, activity, groupIndex, result);
       _saveActiveThrottled();
       notifyListeners();
@@ -1055,6 +1071,7 @@ class PreTranslationTaskManager with ChangeNotifier {
     List<int> indices,
     PreTranslationGroupActivity activity,
   ) async {
+    final runEpoch = _statusResetEpoch;
     var service = ImageTranslationService.instance;
     var settledBeforeBatch = 0;
     var pending = <({
@@ -1089,13 +1106,18 @@ class PreTranslationTaskManager with ChangeNotifier {
       );
       try {
         if (await service.hasRenderedPage(cacheKey, task.config.mode)) {
+          if (_statusResetEpoch != runEpoch || _chapterStopped(task, chapter)) {
+            return false;
+          }
           _markRetrySuccess(chapter, i);
           settledBeforeBatch++;
           reportFetchPhase();
           continue;
         }
         await _waitWhilePaused(task, chapter);
-        if (_chapterStopped(task, chapter)) return false;
+        if (_statusResetEpoch != runEpoch || _chapterStopped(task, chapter)) {
+          return false;
+        }
         var bytes = await _fetchPageBytes(task, chapter.eid, imageKey);
         pending.add((
           index: i,
@@ -1143,6 +1165,9 @@ class PreTranslationTaskManager with ChangeNotifier {
           _notifyActivity();
         },
       );
+      if (_statusResetEpoch != runEpoch || _chapterStopped(task, chapter)) {
+        return false;
+      }
       for (var j = 0; j < pending.length; j++) {
         if (results[j]) {
           _markRetrySuccess(chapter, pending[j].index);
@@ -1170,6 +1195,7 @@ class PreTranslationTaskManager with ChangeNotifier {
   /// cuts request count. Clamped to a sane range so a bad stored value can't
   /// break the loop or overflow the model's context.
   int get _batchPages {
+    if (McpTranslation.enabled) return 1;
     return TranslationPerformanceConfig.effective.batchPages.clamp(1, 20);
   }
 
@@ -1537,12 +1563,18 @@ class PreTranslationTaskManager with ChangeNotifier {
     notifyListeners();
   }
 
+  int _statusResetEpoch = 0;
+
   /// Resets the pre-translation status the chapter picker reads from, so that
   /// after the user clears all translation results the "translated" ticks and
   /// progress markers go away too. Finished/canceled/failed jobs (history) are
-  /// dropped entirely; a still-running job keeps running but its counters are
-  /// zeroed so its chapters re-count from scratch against the now-empty cache.
+  /// dropped entirely; any active running jobs are canceled first so their
+  /// in-flight workers cannot mutate zeroed counters mid-run.
   void clearAllChapterStatus() {
+    _statusResetEpoch++;
+    for (final task in currentTasks.toList()) {
+      cancel(task.id);
+    }
     historyTasks.clear();
     for (var task in currentTasks) {
       for (var c in task.chapters) {
@@ -1559,14 +1591,20 @@ class PreTranslationTaskManager with ChangeNotifier {
   }
 
   /// Resets the recorded pre-translation status of specific chapters of a comic
-  /// (used by the picker's selection-based re-translate). Zeroes their counters
-  /// in both history and any running job so the picker stops showing them as
-  /// "translated" and a fresh run re-counts them from scratch against the now
-  /// cleared cache.
+  /// (used by the picker's selection-based re-translate). Cancels matching
+  /// active chapters first so in-flight groups cannot overwrite the reset
+  /// counters, then zeroes their counters in both history and active tasks.
   void resetChapterStatus(String cid, String sourceKey, Set<String> eids) {
     if (eids.isEmpty) return;
+    _statusResetEpoch++;
     var comicKey = '$cid@$sourceKey';
-    for (var task in [...historyTasks, ...currentTasks]) {
+    for (final task in currentTasks.toList()) {
+      if (task.comicKey != comicKey) continue;
+      for (final eid in eids) {
+        cancelChapter(task.id, eid);
+      }
+    }
+    for (var task in historyTasks) {
       if (task.comicKey != comicKey) continue;
       for (var c in task.chapters) {
         if (eids.contains(c.eid)) {
@@ -1578,17 +1616,36 @@ class PreTranslationTaskManager with ChangeNotifier {
         }
       }
     }
+    for (var task in currentTasks) {
+      if (task.comicKey != comicKey) continue;
+      for (var c in task.chapters) {
+        if (eids.contains(c.eid)) {
+          c.done = 0;
+          c.failed = 0;
+          c.total = 0;
+          // Keep c.canceled = true for active tasks so the running worker does
+          // not resume or overwrite counters for a chapter that was just reset.
+          c.failedPages.clear();
+        }
+      }
+    }
     _saveActive();
     _saveHistory();
     notifyListeners();
   }
 
   /// Resets the recorded pre-translation status of every chapter of one comic
-  /// (used by the detail page's whole-comic re-translate). Drops that comic's
-  /// finished history entries and zeroes any running job's counters so the
-  /// picker's "translated" ticks for it clear, leaving other comics untouched.
+  /// (used by the detail page's whole-comic re-translate). Cancels matching
+  /// running jobs first so in-flight workers cannot mutate zeroed counters,
+  /// then drops that comic's finished history entries.
   void resetComicStatus(String cid, String sourceKey) {
+    _statusResetEpoch++;
     var comicKey = '$cid@$sourceKey';
+    for (final task in currentTasks.toList()) {
+      if (task.comicKey == comicKey) {
+        cancel(task.id);
+      }
+    }
     historyTasks.removeWhere((t) => t.comicKey == comicKey);
     for (var task in currentTasks) {
       if (task.comicKey != comicKey) continue;

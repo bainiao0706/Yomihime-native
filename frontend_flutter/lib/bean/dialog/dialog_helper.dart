@@ -171,9 +171,9 @@ class KazumiDialog {
 
   // 在存在返回值时弹出并附带返回值
   static void dismiss<T>({T? popWith}) {
-    if (observer.hasKazumiDialog && observer.kazumiDialogContext != null) {
+    if (observer.hasKazumiDialog) {
       try {
-        Navigator.of(observer.kazumiDialogContext!).pop(popWith);
+        observer.dismissTopDialog<T>(popWith: popWith);
       } catch (e) {
         debugPrint('Kazumi Dialog Error: Failed to dismiss dialog: $e');
       }
@@ -322,6 +322,16 @@ class KazumiDialogObserver extends NavigatorObserver {
       ? _kazumiDialogRoutes.last.navigator?.context
       : null;
 
+  void dismissTopDialog<T>({T? popWith}) {
+    if (_kazumiDialogRoutes.isEmpty) return;
+    final target = _kazumiDialogRoutes.last;
+    final nav = target.navigator;
+    if (nav == null) return;
+    if (target.isActive) {
+      nav.removeRoute(target, popWith);
+    }
+  }
+
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
     super.didPush(route, previousRoute);
@@ -354,14 +364,14 @@ class KazumiDialogObserver extends NavigatorObserver {
   @override
   void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
     super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
-    if (_isKazumiDialogRoute(oldRoute!)) {
+    if (oldRoute != null && _isKazumiDialogRoute(oldRoute)) {
       _kazumiDialogRoutes.remove(oldRoute);
     }
-    if (_isKazumiDialogRoute(newRoute!)) {
+    if (newRoute != null && _isKazumiDialogRoute(newRoute)) {
       _kazumiDialogRoutes.add(newRoute);
     }
-    if (newRoute.navigator?.context != null) {
-      _updateContexts(newRoute.navigator!.context, newRoute);
+    if (newRoute?.navigator?.context != null) {
+      _updateContexts(newRoute!.navigator!.context, newRoute);
     }
   }
 

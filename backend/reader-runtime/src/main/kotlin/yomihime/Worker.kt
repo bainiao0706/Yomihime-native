@@ -11,6 +11,7 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.model.*
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,6 +19,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import net.dongliu.apk.parser.ApkFile
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -25,22 +27,26 @@ import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 import suwayomi.tachidesk.manga.impl.util.ConstructorRepairReader
 import xyz.nulldev.androidcompat.*
+import xyz.nulldev.androidcompat.webkit.CookieManagerImpl
 import xyz.nulldev.ts.config.configManagerModule
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
-import java.net.CookieHandler
-import java.net.CookieManager
 import java.net.URLClassLoader
+import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.Security
 import java.util.Base64
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.jar.JarFile
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipFile
@@ -51,16 +57,30 @@ import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.system.exitProcess
 
 private const val CONVERT_APK_MAX_BYTES = 64L * 1024 * 1024
+private const val IMAGES_BATCH_MAX_TOTAL_BYTES = 64L * 1024L * 1024L
+private const val DEFAULT_OP_TIMEOUT_MS = 120_000L
+private const val LONG_OP_TIMEOUT_MS = 300_000L
+
+private fun opTimeoutMs(op: String?): Long = when (op) {
+    "convert", "images", "backup", "export_backup" -> LONG_OP_TIMEOUT_MS
+    else -> DEFAULT_OP_TIMEOUT_MS
+}
 
 private fun convert(apk: File, target: File) {
-    require(!target.exists() && target.parentFile == apk.parentFile)
+    val targetParent = requireNotNull(target.absoluteFile.parentFile) { "Target has no parent directory" }
+    val apkParent = requireNotNull(apk.absoluteFile.parentFile) { "APK has no parent directory" }
+    require(!target.exists() && targetParent.canonicalFile == apkParent.canonicalFile)
     require(apk.isFile && apk.length() in 1..CONVERT_APK_MAX_BYTES) { "APK file exceeds 64 MiB limit" }
     val handler = BaksmaliBaseDexExceptionHandler()
+    val parentPath = targetParent.toPath()
+    val tempPath = Files.createTempFile(parentPath, "${target.name}.", ".tmp")
+    // Dex2jar opens the destination as a new zip filesystem; remove the 0-byte placeholder first.
+    Files.deleteIfExists(tempPath)
     try {
         Dex2jar.from(ConstructorRepairReader(MultiDexFileReader.open(apk.readBytes())))
-            .withExceptionHandler(handler).skipDebug(true).dontSanitizeNames(true).computeFrames(true).to(target.toPath())
+            .withExceptionHandler(handler).skipDebug(true).dontSanitizeNames(true).computeFrames(true).to(tempPath)
         check(!handler.hasException()) { "DEX conversion failed" }
-        FileSystems.newFileSystem(target.toPath()).use { fs ->
+        FileSystems.newFileSystem(tempPath).use { fs ->
             ZipFile(apk).use { z ->
                 val manifestEntry = requireNotNull(z.getEntry("AndroidManifest.xml")) { "Missing AndroidManifest.xml" }
                 if (manifestEntry.size > META_MANIFEST_MAX_BYTES) {
@@ -83,7 +103,9 @@ private fun convert(apk: File, target: File) {
                 for (e in z.entries()) {
                     if (e.isDirectory || !(e.name.startsWith("assets/") || e.name.startsWith("res/") || e.name == "resources.arsc")) continue
                     require('\\' !in e.name && ".." !in e.name.split('/'))
-                    val dst = fs.getPath("/" + e.name)
+                    val rootPath = fs.getPath("/")
+                    val dst = fs.getPath("/" + e.name).normalize()
+                    require(dst.startsWith(rootPath) && dst.parent != null && dst != rootPath) { "Invalid zip entry path: ${e.name}" }
                     Files.createDirectories(dst.parent)
                     z.getInputStream(e).use { input ->
                         Files.newOutputStream(dst).use { out ->
@@ -101,9 +123,13 @@ private fun convert(apk: File, target: File) {
                 }
             }
         }
-    } catch (e: Throwable) {
-        runCatching { target.delete() }
-        throw e
+        try {
+            Files.move(tempPath, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(tempPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    } finally {
+        runCatching { Files.deleteIfExists(tempPath) }
     }
 }
 
@@ -673,6 +699,8 @@ private fun normalizeJsonRepoEntry(obj: JsonObject): JsonObject? {
         put("code", code)
         put("lang", lang)
         put("nsfw", nsfw)
+        // Preserve the same integrity check as the Dart JSON catalog path.
+        obj["sha256"]?.let { put("sha256", it) }
     }
 }
 
@@ -730,34 +758,33 @@ private fun readProtoRepo(file: File): JsonArray {
     require(raw.size in 1..PROTO_REPO_MAX_BYTES) { "Invalid repo index size" }
     tryParseJsonRepo(raw)?.let { return it }
 
-    val extensionListSlices = mutableListOf<Pair<Int, Int>>()
-    val topField1Slices = mutableListOf<Pair<Int, Int>>()
-    val reader = ProtoWireReader(raw)
-    while (reader.hasRemaining()) {
-        val tag = reader.readTag()
-        val field = tag ushr 3
-        val wt = tag and 0x7
-        when {
-            field == 101 && wt == 2 -> extensionListSlices.add(reader.readBytesSlice())
-            field == 1 && wt == 2 -> topField1Slices.add(reader.readBytesSlice())
-            else -> reader.skipField(wt)
-        }
-    }
+    // Prefer wrapped lists over legacy entries without retaining offsets for
+    // every field in an untrusted index. Bound output across all wrappers.
     val entries = mutableListOf<JsonObject>()
-    if (extensionListSlices.isNotEmpty()) {
-        for ((s, e) in extensionListSlices) {
-            val remaining = PROTO_REPO_MAX_ENTRIES - entries.size
-            if (remaining <= 0) break
-            entries.addAll(decodeProtoExtensionList(raw, s, e, remaining))
-        }
-    } else if (topField1Slices.isNotEmpty()) {
-        for ((s, e) in topField1Slices) {
-            if (entries.size >= PROTO_REPO_MAX_ENTRIES) break
-            val decoded = runCatching { decodeProtoExtension(raw, s, e) }.getOrNull()
-            if (decoded != null && decoded.strOrEmpty("pkg").isNotBlank()) {
-                entries.add(decoded)
+    for (wanted in listOf(101, 1)) {
+        val reader = ProtoWireReader(raw)
+        var found = false
+        while (reader.hasRemaining()) {
+            val tag = reader.readTag()
+            val wt = tag and 0x7
+            if (tag ushr 3 != wanted || wt != 2 || entries.size >= PROTO_REPO_MAX_ENTRIES) {
+                reader.skipField(wt)
+                continue
+            }
+            found = true
+            val (s, e) = reader.readBytesSlice()
+            if (wanted == 101) {
+                entries.addAll(decodeProtoExtensionList(raw, s, e, PROTO_REPO_MAX_ENTRIES - entries.size))
+            } else {
+                val decoded = try {
+                    decodeProtoExtension(raw, s, e)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                if (decoded != null && decoded.strOrEmpty("pkg").isNotBlank()) entries.add(decoded)
             }
         }
+        if (found) break
     }
     return JsonArray(entries)
 }
@@ -1105,6 +1132,7 @@ private fun buildSourceImageRequest(source: HttpSource, page: Page): Request {
 internal class Session(private val app: App) : AutoCloseable {
     private val loadersByJar = LinkedHashMap<String, Pair<URLClassLoader, Set<String>>>()
     private val skippedByJar = LinkedHashMap<String, List<SkippedSource>>()
+    private val manifestExpectationsByJar = LinkedHashMap<String, Pair<String?, String?>>()
     private val sources = mutableMapOf<String, HttpSource>()
     private val downloadScheduler = DownloadScheduler(
         onLimitsChanged = { maxGlobalImages, conservative ->
@@ -1119,13 +1147,23 @@ internal class Session(private val app: App) : AutoCloseable {
         runCatching { downloadScheduler.shutdown() }
         sources.clear()
         skippedByJar.clear()
+        manifestExpectationsByJar.clear()
         loadersByJar.values.toList().asReversed().forEach { (loader, _) ->
             runCatching { loader.close() }
         }
         loadersByJar.clear()
     }
+    private fun normalizeJarKey(file: File): String {
+        val canonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        return if (System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) {
+            canonical.lowercase(Locale.ROOT)
+        } else {
+            canonical
+        }
+    }
+
     internal fun loadWithReport(file: File, pkg: String? = null, code: String? = null): JsonObject {
-        val key = file.absolutePath
+        val key = normalizeJarKey(file)
         loadersByJar[key]?.let { (_, ids) ->
             val accepted = buildJsonArray {
                 ids.forEach { id ->
@@ -1154,21 +1192,38 @@ internal class Session(private val app: App) : AutoCloseable {
             sources.putAll(keyed)
             loadersByJar[key] = loader to keyed.keys
             skippedByJar[key] = partitioned.skipped
+            manifestExpectationsByJar[key] = pkg to code
             return buildLoadReport(accepted, partitioned.skipped)
         } catch (e: Throwable) {
             runCatching { loader.close() }
             throw e
         }
     }
-    internal fun reloadWithReport(file: File): JsonObject {
-        val key = file.absolutePath
+
+    internal fun unload(file: File): Boolean {
+        val key = normalizeJarKey(file)
+        skippedByJar.remove(key)
+        manifestExpectationsByJar.remove(key)
+        val existing = loadersByJar.remove(key) ?: return false
+        downloadScheduler.cancelAndDrainForSources(existing.second)
+        existing.second.forEach { sources.remove(it) }
+        runCatching { existing.first.close() }
+        return true
+    }
+
+    internal fun reloadWithReport(file: File, pkg: String? = null, code: String? = null): JsonObject {
+        val key = normalizeJarKey(file)
+        val prevExpectation = manifestExpectationsByJar[key]
+        val effectivePkg = pkg ?: prevExpectation?.first
+        val effectiveCode = code ?: prevExpectation?.second
         skippedByJar.remove(key)
         val existing = loadersByJar.remove(key)
         if (existing != null) {
+            downloadScheduler.cancelAndDrainForSources(existing.second)
             existing.second.forEach { sources.remove(it) }
             runCatching { existing.first.close() }
         }
-        return loadWithReport(file, null, null)
+        return loadWithReport(file, effectivePkg, effectiveCode)
     }
 
     suspend fun handle(q: JsonObject): JsonElement {
@@ -1194,8 +1249,15 @@ internal class Session(private val app: App) : AutoCloseable {
             val report = loadWithReport(File(field("jar")), q["pkg"]?.jsonPrimitive?.contentOrNull, q["code"]?.jsonPrimitive?.contentOrNull)
             return if (detailed) report else report.getValue("sources")
         }
+        if (action == "unload") {
+            return JsonPrimitive(unload(File(field("jar"))))
+        }
         if (action == "reload") {
-            val report = reloadWithReport(File(field("jar")))
+            val report = reloadWithReport(
+                File(field("jar")),
+                q["pkg"]?.jsonPrimitive?.contentOrNull,
+                q["code"]?.jsonPrimitive?.contentOrNull,
+            )
             return if (detailed) report else report.getValue("sources")
         }
         if (action == "dlSetLimits") {
@@ -1303,6 +1365,7 @@ internal class Session(private val app: App) : AutoCloseable {
             "images" -> {
                 val rawItems = q["items"]?.jsonArray ?: JsonArray(emptyList())
                 val sem = Semaphore(6)
+                val aggregateBytes = AtomicLong(0L)
                 val results = coroutineScope {
                     rawItems.take(16).map { el ->
                         async(Dispatchers.IO) {
@@ -1318,11 +1381,19 @@ internal class Session(private val app: App) : AutoCloseable {
                                         check(response.isSuccessful) { "HTTP ${response.code}" }
                                         val bytes = response.body.byteStream().readNBytes(48 * 1024 * 1024 + 1)
                                         require(bytes.size in 1..48 * 1024 * 1024)
+                                        val newTotal = aggregateBytes.addAndGet(bytes.size.toLong())
+                                        if (newTotal > IMAGES_BATCH_MAX_TOTAL_BYTES) {
+                                            aggregateBytes.addAndGet(-bytes.size.toLong())
+                                            error("Batch image payload exceeds 64 MiB aggregate limit")
+                                        }
                                         Base64.getEncoder().encodeToString(bytes)
                                     }
                                 }.fold(
                                     onSuccess = { b64 -> buildJsonObject { put("data", b64) } },
-                                    onFailure = { e -> buildJsonObject { put("error", (e.cause ?: e).toString().take(300)) } },
+                                    onFailure = { e ->
+                                        if (e is CancellationException || e is VirtualMachineError || e is ThreadDeath) throw e
+                                        buildJsonObject { put("error", (e.cause ?: e).toString().take(300)) }
+                                    },
                                 )
                             }
                         }
@@ -1374,6 +1445,7 @@ internal class Session(private val app: App) : AutoCloseable {
                         }
                         buildSourceImageRequest(source, page)
                     },
+                    sourceId = field("source"),
                 )
             }
             else -> error("Unknown request")
@@ -1384,12 +1456,11 @@ internal class Session(private val app: App) : AutoCloseable {
 fun main() {
     val output = System.out
     System.setOut(System.err)
+    runCatching { URLConnection.setDefaultUseCaches("jar", false) }
     if (Security.getProvider("BC") == null) {
         Security.addProvider(BouncyCastleProvider())
     }
-    if (CookieHandler.getDefault() !is CookieManager) {
-        CookieHandler.setDefault(CookieManager())
-    }
+    CookieManagerImpl.sharedCookieManager()
     val app = App()
     startKoin { modules(createAppModule(app), androidCompatModule(), configManagerModule()) }
     AndroidCompatInitializer().init()
@@ -1397,14 +1468,16 @@ fun main() {
     val input = System.`in`.bufferedReader(Charsets.UTF_8)
     val edge = Edge(input, output)
     edge.start()
+    edge.startReader()
     Session(app).use { session ->
-        input.forEachLine { rawLine ->
-            val line = rawLine.removePrefix("\uFEFF")
-            if (line.isBlank()) return@forEachLine
+        while (true) {
+            val line = edge.nextRequest() ?: break
+            if (line.isBlank()) continue
             try {
                 val q = Json.parseToJsonElement(line).jsonObject
+                val op = q["op"]?.jsonPrimitive?.contentOrNull
                 edge.begin(q["source"]?.jsonPrimitive?.contentOrNull)
-                val data = runBlocking { session.handle(q) }
+                val data = runBlocking { withTimeout(opTimeoutMs(op)) { session.handle(q) } }
                 edge.answer(buildJsonObject { put("data", data) })
             } catch (e: Throwable) {
                 if (e is VirtualMachineError || e is ThreadDeath) throw e

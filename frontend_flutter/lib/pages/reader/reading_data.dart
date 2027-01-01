@@ -55,8 +55,10 @@ abstract class ReadingData {
 
   Future<Res<List<String>>> loadEp(int ep) async {
     if (downloaded && downloadedEps.isEmpty) {
-      downloadedEps =
-          (await DownloadManager().getComicOrNull(downloadId))!.downloadedEps;
+      final comic = await DownloadManager().getComicOrNull(downloadId);
+      if (comic != null) {
+        downloadedEps = comic.downloadedEps;
+      }
     }
     late final Res<List<String>> result;
     if (downloaded && checkEpDownloaded(ep)) {
@@ -67,8 +69,10 @@ abstract class ReadingData {
         length = await DownloadManager().getComicLength(downloadId);
       }
       result = Res(List.filled(length, ""));
-      final eid = hasEp ? eps?.keys.elementAtOrNull(ep - 1) ?? '0' : '0';
-      TranslationStore().recordChapterPageCount(sourceKey, id, eid, length);
+      if (recordHistory) {
+        final eid = hasEp ? eps?.keys.elementAtOrNull(ep - 1) ?? '0' : '0';
+        TranslationStore().recordChapterPageCount(sourceKey, id, eid, length);
+      }
     } else {
       result = await loadEpNetwork(ep);
     }
@@ -144,6 +148,9 @@ abstract class ReadingData {
 
   /// Optional cleanup hook invoked when the reader page is disposed.
   void dispose() {}
+
+  /// Optional hook invoked when the reader requests opening the book detail page.
+  VoidCallback? get onRequestBookDetail => null;
 
   /// Optional hooks for chapter-skip navigation rules.
   bool isEpRead(int ep) => false;
@@ -246,7 +253,8 @@ class EhReadingData extends ReadingData {
   String get historyCover => gallery.cover;
 
   @override
-  String buildImageKey(int ep, int page, String url) => "${gallery.link}$page";
+  String buildImageKey(int ep, int page, String url) =>
+      "${gallery.link}${page + 1}";
 
   @override
   FavoriteType get favoriteType => FavoriteType.ehentai;
@@ -308,11 +316,13 @@ class JmReadingData extends ReadingData {
   @override
   Stream<DownloadProgress> loadImageNetwork(int ep, int page, String url) {
     var bookId = "";
-    for (int i = url.length - 1; i >= 0; i--) {
-      if (url[i] == '/') {
-        bookId = url.substring(i + 1, url.length - 5);
-        break;
-      }
+    final cleanUrl = url.split('#').first.split('?').first;
+    final slash = cleanUrl.lastIndexOf('/');
+    final dot = cleanUrl.lastIndexOf('.');
+    if (slash >= 0 && dot > slash + 1) {
+      bookId = cleanUrl.substring(slash + 1, dot);
+    } else if (slash >= 0 && slash + 1 < cleanUrl.length) {
+      bookId = cleanUrl.substring(slash + 1);
     }
     return ImageManager().getJmImage(url, null,
         epsId: eps.keys.elementAtOrNull(ep - 1) ?? id,
@@ -565,5 +575,6 @@ class CustomReadingData extends ReadingData {
       "$sourceKey$id${eps?.keys.elementAtOrNull(ep - 1) ?? id}$url";
 
   @override
-  FavoriteType get favoriteType => FavoriteType(source!.intKey);
+  FavoriteType get favoriteType =>
+      FavoriteType(source?.intKey ?? sourceKey.hashCode);
 }

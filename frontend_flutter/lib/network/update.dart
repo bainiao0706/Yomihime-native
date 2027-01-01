@@ -50,9 +50,13 @@ String resolveComicSourceUrl(String url) {
 
 Future<String> getLatestVersion() async {
   var dio = logDio();
-  var res = await dio.get(kProjectLatestReleaseApiUrl);
-  _updateInfo = res.data["body"];
-  return (res.data["tag_name"] as String).replaceFirst("v", "");
+  try {
+    var res = await dio.get(kProjectLatestReleaseApiUrl);
+    _updateInfo = res.data["body"];
+    return (res.data["tag_name"] as String).replaceFirst("v", "");
+  } finally {
+    dio.close();
+  }
 }
 
 Future<bool?> checkUpdate() async {
@@ -72,8 +76,8 @@ bool compareSemVer(String ver1, String ver2) {
   List<String> v2 = ver2.split('.');
 
   for (int i = 0; i < 3; i++) {
-    int num1 = int.parse(v1[i]);
-    int num2 = int.parse(v2[i]);
+    int num1 = int.tryParse(v1.elementAtOrNull(i) ?? "0") ?? 0;
+    int num2 = int.tryParse(v2.elementAtOrNull(i) ?? "0") ?? 0;
 
     if (num1 > num2) {
       return true;
@@ -105,13 +109,13 @@ bool compareSemVer(String ver1, String ver2) {
 
 Future<String?> getUpdatesInfo() async {
   if (_updateInfo == null) return null;
-  _updateInfo!.replaceAll('\r\n', '\n');
-  var lines = _updateInfo!.split("\n");
+  final info = _updateInfo!.replaceAll('\r\n', '\n');
+  _updateInfo = info;
+  final lines = info.split("\n");
   if (lines.length > 5) {
-    lines.add("...");
-    return lines.sublist(5).join("\n");
+    return "${lines.take(5).join("\n")}\n...";
   }
-  return _updateInfo;
+  return info;
 }
 
 Future<String> getDownloadUrl() async {

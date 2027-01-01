@@ -10,7 +10,7 @@ import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-const String kYomihimeVersion = '0.0.1';
+const String kYomihimeVersion = '0.0.2';
 const String kDefaultYomihimeGithubUrl =
     'https://github.com/bainiao0706/Yomihime-native';
 const String _kLegacyPlaceholderGithubUrl =
@@ -225,17 +225,17 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
     });
     final apiUrl =
         'https://api.github.com/repos/${parsed.owner}/${parsed.repo}/releases/latest';
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 10),
+        headers: const {
+          'Accept': 'application/vnd.github+json',
+          'User-Agent': 'Yomihime/$kYomihimeVersion',
+        },
+      ),
+    );
     try {
-      final dio = Dio(
-        BaseOptions(
-          connectTimeout: const Duration(seconds: 10),
-          receiveTimeout: const Duration(seconds: 10),
-          headers: const {
-            'Accept': 'application/vnd.github+json',
-            'User-Agent': 'Yomihime/$kYomihimeVersion',
-          },
-        ),
-      );
       final resp = await dio.get<Map<String, dynamic>>(apiUrl);
       final data = resp.data;
       if (!mounted) return;
@@ -280,6 +280,7 @@ class _SuwayomiAboutPageState extends State<SuwayomiAboutPage> {
       setState(() => _lastCheckSummary = '检查更新失败');
       _showSnack('检查更新失败，请检查网络或仓库地址');
     } finally {
+      dio.close(force: true);
       if (mounted) {
         setState(() => _checkingUpdate = false);
       }

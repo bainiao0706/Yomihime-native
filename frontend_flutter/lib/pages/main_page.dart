@@ -81,17 +81,22 @@ class MainPageState extends State<MainPage> {
 
   void to(Widget Function() widget, {bool preventDuplicate = false}) async {
     if (_isLocked) return;
+    final ctx = _navigatorKey?.currentContext;
+    if (ctx == null) return;
+    Widget? cachedPage;
     if (preventDuplicate && _observer.routes.isNotEmpty) {
-      final page = widget();
-      if ("/${page.runtimeType}" == _observer.routes.last.toString()) return;
+      cachedPage = widget();
+      if ("/${cachedPage.runtimeType}" == _observer.routes.last.toString()) {
+        return;
+      }
     }
-    await App.to(_navigatorKey!.currentContext!, widget);
+    await App.to(ctx, cachedPage == null ? widget : () => cachedPage!);
     if (mounted) setState(() {});
   }
 
   void back() {
     if (_isLocked) return;
-    _navigatorKey!.currentContext!.pop();
+    _navigatorKey?.currentContext?.pop();
   }
 
   @override
@@ -108,6 +113,9 @@ class MainPageState extends State<MainPage> {
   @override
   void dispose() {
     SuwayomiService.instance.removeListener(_onServiceChanged);
+    if (identical(App.mainNavigatorKey, _navigatorKey)) {
+      App.mainNavigatorKey = null;
+    }
     super.dispose();
   }
 

@@ -17,20 +17,20 @@ class Channel<T> {
   var isClosed = false;
 
   Future<void> push(T item) async {
-    if (currentSize >= size) {
+    while (currentSize >= size && !isClosed) {
       _releaseCompleter ??= Completer();
-      return _releaseCompleter!.future.then((_) {
-        if (isClosed) {
-          return;
-        }
-        _queue.addLast(item);
-        currentSize++;
-      });
+      await _releaseCompleter!.future;
+    }
+    if (isClosed) {
+      return;
     }
     _queue.addLast(item);
     currentSize++;
-    _pushCompleter?.complete();
+    final pushCompleter = _pushCompleter;
     _pushCompleter = null;
+    if (pushCompleter != null && !pushCompleter.isCompleted) {
+      pushCompleter.complete();
+    }
   }
 
   Future<T?> pop() async {
@@ -44,15 +44,29 @@ class Channel<T> {
     var item = _queue.removeFirst();
     currentSize--;
     if (_releaseCompleter != null && currentSize < size) {
-      _releaseCompleter!.complete();
+      final releaseCompleter = _releaseCompleter!;
       _releaseCompleter = null;
+      if (!releaseCompleter.isCompleted) {
+        releaseCompleter.complete();
+      }
     }
     return item;
   }
 
   void close() {
+    if (isClosed) {
+      return;
+    }
     isClosed = true;
-    _pushCompleter?.complete();
-    _releaseCompleter?.complete();
+    final pushCompleter = _pushCompleter;
+    _pushCompleter = null;
+    if (pushCompleter != null && !pushCompleter.isCompleted) {
+      pushCompleter.complete();
+    }
+    final releaseCompleter = _releaseCompleter;
+    _releaseCompleter = null;
+    if (releaseCompleter != null && !releaseCompleter.isCompleted) {
+      releaseCompleter.complete();
+    }
   }
 }

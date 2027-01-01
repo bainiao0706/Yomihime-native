@@ -10,6 +10,7 @@ library;
 import 'hime_hooks.dart';
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'hime_permissions.dart';
@@ -62,6 +63,48 @@ class HimeLogEntry {
       '[${timestamp.toIso8601String()}] [${level.toUpperCase()}] $message';
 }
 
+/// Hard maximum string length (64 KiB in UTF-16 code units) for script/page strings.
+const int kHimeMaxStringLength = 65536;
+
+/// Hard maximum list length for `list.append`.
+const int kHimeMaxListLength = 1000;
+
+/// Maximum recursion depth for expression parsing, script blocks, and page nodes.
+const int kHimeMaxRecursionDepth = 48;
+
+/// Hard maximum number of keys allowed in a plugin page or script state map.
+const int kHimeMaxStateKeys = 256;
+
+/// Hard maximum serialized UTF-8 byte size for a plugin page or script state map (256 KiB).
+const int kHimeMaxStateBytes = 256 * 1024;
+
+/// Hard maximum number of widgets rendered in a single declarative page build pass.
+const int kHimeMaxRenderedNodes = 500;
+
+/// Hard maximum number of nodes allowed in a declarative page JSON definition.
+const int kHimeMaxDefinitionNodes = 2000;
+
+/// Validates that [state] does not exceed key count or serialized UTF-8 byte limits.
+void enforceHimeStateLimits(Map<String, dynamic> state) {
+  if (state.length > kHimeMaxStateKeys) {
+    throw const HimeScriptException(
+      '状态键数量超过上限 ($kHimeMaxStateKeys)',
+    );
+  }
+  final String encoded;
+  try {
+    encoded = jsonEncode(state);
+  } catch (e) {
+    throw HimeScriptException('状态包含无法序列化的数据: $e');
+  }
+  final byteLength = utf8.encode(encoded).length;
+  if (byteLength > kHimeMaxStateBytes) {
+    throw const HimeScriptException(
+      '状态体积超过上限 (${kHimeMaxStateBytes ~/ 1024} KiB)',
+    );
+  }
+}
+
 /// Host-enforced navigation route allowlist for `nav.open`.
 const Set<String> kHimeAllowedRoutes = <String>{
   'settings',
@@ -105,12 +148,15 @@ class HimeRestrictedRuntime {
 
   /// Appends a bounded diagnostic log entry for [pluginId].
   void log(String pluginId, String message, {String level = 'info'}) {
+    final bounded = message.length > kHimeMaxStringLength
+        ? message.substring(0, kHimeMaxStringLength)
+        : message;
     final queue = _logs.putIfAbsent(pluginId, Queue<HimeLogEntry>.new);
     queue.addLast(
       HimeLogEntry(
         timestamp: DateTime.now().toUtc(),
         level: level,
-        message: message,
+        message: bounded,
       ),
     );
     while (queue.length > maxLogEntries) {
@@ -130,20 +176,34 @@ class HimeRestrictedRuntime {
     _logs.remove(pluginId);
   }
 
+  /// Creates a fresh execution budget for a single render pass or script run.
+  HimeExecutionBudget createExecutionBudget() =>
+      HimeExecutionBudget(maxSteps, timeout);
+
   /// Safely evaluates an expression against [state] within [maxSteps] and [timeout].
   dynamic evaluateExpression(
     String expr,
-    Map<String, dynamic> state,
-  ) =>
-      _evaluateExpressionWithBudget(expr, state, _ExecutionBudget(maxSteps, timeout));
+    Map<String, dynamic> state, {
+    HimeExecutionBudget? budget,
+  }) =>
+      _evaluateExpressionWithBudget(
+        expr,
+        state,
+        budget ?? createExecutionBudget(),
+      );
+
+  static final RegExp _interpolationPattern = RegExp(r'\{\{(.*?)\}\}');
 
   dynamic _evaluateExpressionWithBudget(
     String expr,
     Map<String, dynamic> state,
-    _ExecutionBudget activeBudget,
+    HimeExecutionBudget activeBudget,
   ) {
     final trimmed = expr.trim();
     if (trimmed.isEmpty) return '';
+    if (trimmed.length > kHimeMaxStringLength) {
+      throw const HimeScriptException('表达式长度超过 64 KiB 上限');
+    }
     final tokens = _tokenize(trimmed, activeBudget);
     final parser = _ExprParser(tokens, state, activeBudget);
     final result = parser.parseExpression();
@@ -156,22 +216,50 @@ class HimeRestrictedRuntime {
   /// Replaces `{{expr}}` placeholders in [template] using [evaluateExpression].
   String interpolate(
     String template,
-    Map<String, dynamic> state,
-  ) =>
-      _interpolateWithBudget(template, state, _ExecutionBudget(maxSteps, timeout));
+    Map<String, dynamic> state, {
+    HimeExecutionBudget? budget,
+  }) =>
+      _interpolateWithBudget(
+        template,
+        state,
+        budget ?? createExecutionBudget(),
+      );
 
   String _interpolateWithBudget(
     String template,
     Map<String, dynamic> state,
-    _ExecutionBudget activeBudget,
+    HimeExecutionBudget activeBudget,
   ) {
-    if (!template.contains('{{')) return template;
-    return template.replaceAllMapped(RegExp(r'\{\{(.*?)\}\}'), (match) {
+    if (template.length > kHimeMaxStringLength) {
+      throw const HimeScriptException('字符串长度超过 64 KiB 上限');
+    }
+    if (!template.contains('{{')) {
+      return template;
+    }
+    final sb = StringBuffer();
+    var lastEnd = 0;
+    for (final match in _interpolationPattern.allMatches(template)) {
       activeBudget.tick();
+      final prefixLen = match.start - lastEnd;
+      if (sb.length + prefixLen > kHimeMaxStringLength) {
+        throw const HimeScriptException('插值结果长度超过 64 KiB 上限');
+      }
+      sb.write(template.substring(lastEnd, match.start));
       final inner = match.group(1) ?? '';
       final value = _evaluateExpressionWithBudget(inner, state, activeBudget);
-      return value == null ? '' : value.toString();
-    });
+      final piece = value == null ? '' : value.toString();
+      if (sb.length + piece.length > kHimeMaxStringLength) {
+        throw const HimeScriptException('插值结果长度超过 64 KiB 上限');
+      }
+      sb.write(piece);
+      lastEnd = match.end;
+    }
+    final tailLen = template.length - lastEnd;
+    if (sb.length + tailLen > kHimeMaxStringLength) {
+      throw const HimeScriptException('插值结果长度超过 64 KiB 上限');
+    }
+    sb.write(template.substring(lastEnd));
+    return sb.toString();
   }
 
   /// Host-enforced RPC gateway checking permissions on every single call.
@@ -237,8 +325,9 @@ class HimeRestrictedRuntime {
                 .recentEvents(limit: HimeEventBus.defaultMaxEvents)
                 .map((event) => event.toJson())
                 .toList(growable: false);
-        final limit = (params['limit'] is num)
-            ? (params['limit'] as num).toInt().clamp(1, 200)
+        final rawLimit = params['limit'];
+        final limit = (rawLimit is num && rawLimit.isFinite)
+            ? rawLimit.toInt().clamp(1, 200)
             : 50;
         if (events.length <= limit) return events;
         return events.sublist(events.length - limit);
@@ -302,11 +391,15 @@ class HimeRestrictedRuntime {
       throw const HimeScriptException('脚本缺少 statements 或 body 列表');
     }
 
-    final budget = _ExecutionBudget(maxSteps, timeout);
+    final budget = HimeExecutionBudget(maxSteps, timeout);
     final working = Map<String, dynamic>.from(state);
-    if (args != null && args.isNotEmpty) {
+    final hasInjectedArgs = args != null && args.isNotEmpty;
+    final hadPrevArgs = working.containsKey('args');
+    final prevArgs = working['args'];
+    if (hasInjectedArgs) {
       working['args'] = Map<String, dynamic>.from(args);
     }
+    enforceHimeStateLimits(working);
 
     await _execStatements(
       registry,
@@ -318,9 +411,14 @@ class HimeRestrictedRuntime {
       recentEventsProvider: recentEventsProvider,
     );
 
-    if (args != null && args.isNotEmpty) {
-      working.remove('args');
+    if (hasInjectedArgs) {
+      if (hadPrevArgs) {
+        working['args'] = prevArgs;
+      } else {
+        working.remove('args');
+      }
     }
+    enforceHimeStateLimits(working);
     return working;
   }
 
@@ -329,10 +427,16 @@ class HimeRestrictedRuntime {
     String pluginId,
     List<dynamic> statements,
     Map<String, dynamic> state,
-    _ExecutionBudget budget, {
+    HimeExecutionBudget budget, {
+    int depth = 0,
     Future<void> Function(String route)? onNavigate,
     List<Map<String, dynamic>> Function()? recentEventsProvider,
   }) async {
+    if (depth > kHimeMaxRecursionDepth) {
+      throw const HimeScriptException(
+        '脚本嵌套层级超过上限 ($kHimeMaxRecursionDepth)',
+      );
+    }
     for (final raw in statements) {
       budget.tick();
       if (raw is! Map) {
@@ -355,6 +459,7 @@ class HimeRestrictedRuntime {
           } else {
             state[key] = stmt['value'];
           }
+          enforceHimeStateLimits(state);
           break;
 
         case 'compute':
@@ -364,6 +469,7 @@ class HimeRestrictedRuntime {
             throw const HimeScriptException('compute 语句缺少 key');
           }
           state[key] = _evaluateExpressionWithBudget(expr, state, budget);
+          enforceHimeStateLimits(state);
           break;
 
         case 'if':
@@ -379,6 +485,7 @@ class HimeRestrictedRuntime {
               branch,
               state,
               budget,
+              depth: depth + 1,
               onNavigate: onNavigate,
               recentEventsProvider: recentEventsProvider,
             );
@@ -402,6 +509,7 @@ class HimeRestrictedRuntime {
               body,
               state,
               budget,
+              depth: depth + 1,
               onNavigate: onNavigate,
               recentEventsProvider: recentEventsProvider,
             );
@@ -430,10 +538,16 @@ class HimeRestrictedRuntime {
           }
           list.add(item);
           final maxItems = stmt['maxItems'];
-          if (maxItems is num && maxItems > 0 && list.length > maxItems.toInt()) {
-            list.removeRange(0, list.length - maxItems.toInt());
+          final int cap = (maxItems is num && maxItems.isFinite && maxItems > 0)
+              ? (maxItems > kHimeMaxListLength
+                  ? kHimeMaxListLength
+                  : maxItems.toInt())
+              : kHimeMaxListLength;
+          if (list.length > cap) {
+            list.removeRange(0, list.length - cap);
           }
           state[key] = list;
+          enforceHimeStateLimits(state);
           break;
 
         case 'list.clear':
@@ -486,6 +600,7 @@ class HimeRestrictedRuntime {
                 state[entry.key.toString()] = entry.value;
               }
             }
+            enforceHimeStateLimits(state);
           }
           break;
 
@@ -522,6 +637,7 @@ class HimeRestrictedRuntime {
           final targetKey = stmt['resultKey']?.toString();
           if (targetKey != null && targetKey.isNotEmpty) {
             state[targetKey] = result;
+            enforceHimeStateLimits(state);
           }
           break;
 
@@ -567,12 +683,15 @@ class HimeRestrictedRuntime {
   }
 }
 
-class _ExecutionBudget {
-  _ExecutionBudget(this.maxSteps, Duration timeout)
-      : _deadline = DateTime.now().add(timeout);
+/// Shared step and monotonic wall-clock execution budget for `.hime` expressions/scripts.
+class HimeExecutionBudget {
+  HimeExecutionBudget(this.maxSteps, Duration timeout)
+      : _timeout = timeout,
+        _stopwatch = Stopwatch()..start();
 
   final int maxSteps;
-  final DateTime _deadline;
+  final Duration _timeout;
+  final Stopwatch _stopwatch;
   int _steps = 0;
 
   void tick() {
@@ -580,7 +699,7 @@ class _ExecutionBudget {
     if (_steps > maxSteps) {
       throw HimeStepLimitException('超过最大执行步数上限 ($maxSteps)');
     }
-    if (DateTime.now().isAfter(_deadline)) {
+    if (_stopwatch.elapsed > _timeout) {
       throw const HimeScriptTimeoutException('脚本执行超时');
     }
   }
@@ -609,7 +728,7 @@ class _Token {
   final dynamic value;
 }
 
-List<_Token> _tokenize(String input, _ExecutionBudget budget) {
+List<_Token> _tokenize(String input, HimeExecutionBudget budget) {
   final tokens = <_Token>[];
   var i = 0;
   while (i < input.length) {
@@ -663,6 +782,7 @@ List<_Token> _tokenize(String input, _ExecutionBudget budget) {
       final sb = StringBuffer();
       var closed = false;
       while (i < input.length) {
+        budget.tick();
         final c = input[i++];
         if (c == r'\' && i < input.length) {
           final esc = input[i++];
@@ -682,6 +802,9 @@ List<_Token> _tokenize(String input, _ExecutionBudget budget) {
         } else {
           sb.write(c);
         }
+        if (sb.length > kHimeMaxStringLength) {
+          throw const HimeScriptException('字符串字面量长度超过 64 KiB 上限');
+        }
       }
       if (!closed) {
         throw const HimeScriptException('字符串字面量未闭合');
@@ -695,6 +818,7 @@ List<_Token> _tokenize(String input, _ExecutionBudget budget) {
       final start = i;
       var hasDot = false;
       while (i < input.length) {
+        budget.tick();
         final cc = input.codeUnitAt(i);
         if (cc >= 48 && cc <= 57) {
           i++;
@@ -706,13 +830,17 @@ List<_Token> _tokenize(String input, _ExecutionBudget budget) {
         }
       }
       final text = input.substring(start, i);
-      final parsed = hasDot ? double.parse(text) : int.parse(text);
+      final num? parsed = hasDot ? double.tryParse(text) : int.tryParse(text);
+      if (parsed == null || !parsed.isFinite) {
+        throw HimeScriptException('无效的数字字面量: "$text"');
+      }
       tokens.add(_Token(_TokType.number, text, parsed));
       continue;
     }
     if (_isIdentStart(code)) {
       final start = i;
       while (i < input.length && _isIdentPart(input.codeUnitAt(i))) {
+        budget.tick();
         i++;
       }
       final text = input.substring(start, i);
@@ -750,9 +878,12 @@ bool _toBool(dynamic value) {
 }
 
 num _toNum(dynamic value) {
-  if (value is num) return value;
+  if (value is num) return value.isFinite ? value : 0;
   if (value is bool) return value ? 1 : 0;
-  if (value is String) return num.tryParse(value.trim()) ?? 0;
+  if (value is String) {
+    final parsed = num.tryParse(value.trim());
+    return (parsed != null && parsed.isFinite) ? parsed : 0;
+  }
   return 0;
 }
 
@@ -761,8 +892,10 @@ class _ExprParser {
 
   final List<_Token> tokens;
   final Map<String, dynamic> state;
-  final _ExecutionBudget budget;
+  final HimeExecutionBudget budget;
   int _pos = 0;
+  int _depth = 0;
+  bool _eval = true;
 
   _Token get current => tokens[_pos];
   bool get isAtEnd => current.type == _TokType.eof;
@@ -777,28 +910,62 @@ class _ExprParser {
     return false;
   }
 
-  dynamic parseExpression() {
-    budget.tick();
-    final cond = _parseOr();
-    if (current.type == _TokType.question) {
-      _advance();
-      final whenTrue = parseExpression();
-      if (current.type != _TokType.colon) {
-        throw const HimeScriptException('三元表达式缺少 ":"');
-      }
-      _advance();
-      final whenFalse = parseExpression();
-      return _toBool(cond) ? whenTrue : whenFalse;
+  T _withDepth<T>(T Function() fn) {
+    if (++_depth > kHimeMaxRecursionDepth) {
+      throw const HimeScriptException(
+        '表达式嵌套层级超过上限 ($kHimeMaxRecursionDepth)',
+      );
     }
-    return cond;
+    try {
+      return fn();
+    } finally {
+      _depth--;
+    }
+  }
+
+  dynamic parseExpression() {
+    return _withDepth(() {
+      budget.tick();
+      final cond = _parseOr();
+      if (current.type == _TokType.question) {
+        _advance();
+        final prevEval = _eval;
+        final takeTrue = prevEval && _toBool(cond);
+        dynamic whenTrue;
+        dynamic whenFalse;
+        try {
+          _eval = takeTrue;
+          whenTrue = parseExpression();
+          if (current.type != _TokType.colon) {
+            throw const HimeScriptException('三元表达式缺少 ":"');
+          }
+          _advance();
+          _eval = prevEval && !takeTrue;
+          whenFalse = parseExpression();
+        } finally {
+          _eval = prevEval;
+        }
+        return prevEval ? (takeTrue ? whenTrue : whenFalse) : null;
+      }
+      return cond;
+    });
   }
 
   dynamic _parseOr() {
     var left = _parseAnd();
     while (_matchOp('||')) {
       budget.tick();
-      final right = _parseAnd();
-      left = _toBool(left) || _toBool(right);
+      final prevEval = _eval;
+      final leftTrue = prevEval && _toBool(left);
+      _eval = prevEval && !leftTrue;
+      try {
+        final right = _parseAnd();
+        if (prevEval) {
+          left = leftTrue || _toBool(right);
+        }
+      } finally {
+        _eval = prevEval;
+      }
     }
     return left;
   }
@@ -807,8 +974,17 @@ class _ExprParser {
     var left = _parseEquality();
     while (_matchOp('&&')) {
       budget.tick();
-      final right = _parseEquality();
-      left = _toBool(left) && _toBool(right);
+      final prevEval = _eval;
+      final leftTrue = prevEval && _toBool(left);
+      _eval = prevEval && leftTrue;
+      try {
+        final right = _parseEquality();
+        if (prevEval) {
+          left = leftTrue && _toBool(right);
+        }
+      } finally {
+        _eval = prevEval;
+      }
     }
     return left;
   }
@@ -818,10 +994,12 @@ class _ExprParser {
     while (true) {
       if (_matchOp('==')) {
         budget.tick();
-        left = left == _parseComparison();
+        final right = _parseComparison();
+        if (_eval) left = left == right;
       } else if (_matchOp('!=')) {
         budget.tick();
-        left = left != _parseComparison();
+        final right = _parseComparison();
+        if (_eval) left = left != right;
       } else {
         break;
       }
@@ -834,16 +1012,20 @@ class _ExprParser {
     while (true) {
       if (_matchOp('<')) {
         budget.tick();
-        left = _toNum(left) < _toNum(_parseAdditive());
+        final right = _parseAdditive();
+        if (_eval) left = _toNum(left) < _toNum(right);
       } else if (_matchOp('<=')) {
         budget.tick();
-        left = _toNum(left) <= _toNum(_parseAdditive());
+        final right = _parseAdditive();
+        if (_eval) left = _toNum(left) <= _toNum(right);
       } else if (_matchOp('>')) {
         budget.tick();
-        left = _toNum(left) > _toNum(_parseAdditive());
+        final right = _parseAdditive();
+        if (_eval) left = _toNum(left) > _toNum(right);
       } else if (_matchOp('>=')) {
         budget.tick();
-        left = _toNum(left) >= _toNum(_parseAdditive());
+        final right = _parseAdditive();
+        if (_eval) left = _toNum(left) >= _toNum(right);
       } else {
         break;
       }
@@ -857,14 +1039,22 @@ class _ExprParser {
       if (_matchOp('+')) {
         budget.tick();
         final right = _parseMultiplicative();
-        if (left is String || right is String) {
-          left = '${left ?? ''}${right ?? ''}';
-        } else {
-          left = _toNum(left) + _toNum(right);
+        if (_eval) {
+          if (left is String || right is String) {
+            final a = left?.toString() ?? '';
+            final b = right?.toString() ?? '';
+            if (a.length + b.length > kHimeMaxStringLength) {
+              throw const HimeScriptException('字符串拼接长度超过 64 KiB 上限');
+            }
+            left = '$a$b';
+          } else {
+            left = _toNum(left) + _toNum(right);
+          }
         }
       } else if (_matchOp('-')) {
         budget.tick();
-        left = _toNum(left) - _toNum(_parseMultiplicative());
+        final right = _parseMultiplicative();
+        if (_eval) left = _toNum(left) - _toNum(right);
       } else {
         break;
       }
@@ -877,15 +1067,22 @@ class _ExprParser {
     while (true) {
       if (_matchOp('*')) {
         budget.tick();
-        left = _toNum(left) * _toNum(_parseUnary());
+        final right = _parseUnary();
+        if (_eval) left = _toNum(left) * _toNum(right);
       } else if (_matchOp('/')) {
         budget.tick();
-        final denom = _toNum(_parseUnary());
-        left = denom == 0 ? 0 : _toNum(left) / denom;
+        final right = _parseUnary();
+        if (_eval) {
+          final denom = _toNum(right);
+          left = denom == 0 ? 0 : _toNum(left) / denom;
+        }
       } else if (_matchOp('%')) {
         budget.tick();
-        final denom = _toNum(_parseUnary());
-        left = denom == 0 ? 0 : _toNum(left) % denom;
+        final right = _parseUnary();
+        if (_eval) {
+          final denom = _toNum(right);
+          left = denom == 0 ? 0 : _toNum(left) % denom;
+        }
       } else {
         break;
       }
@@ -895,9 +1092,24 @@ class _ExprParser {
 
   dynamic _parseUnary() {
     budget.tick();
-    if (_matchOp('!')) return !_toBool(_parseUnary());
-    if (_matchOp('-')) return -_toNum(_parseUnary());
-    if (_matchOp('+')) return _toNum(_parseUnary());
+    if (_matchOp('!')) {
+      return _withDepth(() {
+        final v = _parseUnary();
+        return _eval ? !_toBool(v) : null;
+      });
+    }
+    if (_matchOp('-')) {
+      return _withDepth(() {
+        final v = _parseUnary();
+        return _eval ? -_toNum(v) : null;
+      });
+    }
+    if (_matchOp('+')) {
+      return _withDepth(() {
+        final v = _parseUnary();
+        return _eval ? _toNum(v) : null;
+      });
+    }
     return _parsePrimary();
   }
 
@@ -910,7 +1122,7 @@ class _ExprParser {
       case _TokType.boolLit:
       case _TokType.nullLit:
         _advance();
-        return tok.value;
+        return _eval ? tok.value : null;
 
       case _TokType.lparen:
         _advance();
@@ -937,8 +1149,10 @@ class _ExprParser {
             throw HimeScriptException('函数调用 "${tok.text}" 缺少 ")"');
           }
           _advance();
+          if (!_eval) return null;
           return _callBuiltin(tok.text, args);
         }
+        if (!_eval) return null;
         return _resolveDotted(state, tok.text);
 
       default:
@@ -967,11 +1181,14 @@ class _ExprParser {
       case 'formatDuration':
         return formatHimeDuration(args.isEmpty ? 0 : _toNum(args[0]));
       case 'floor':
-        return (args.isEmpty ? 0 : _toNum(args[0])).floor();
+        final n = args.isEmpty ? 0 : _toNum(args[0]);
+        return n.isFinite ? n.floor() : 0;
       case 'ceil':
-        return (args.isEmpty ? 0 : _toNum(args[0])).ceil();
+        final n = args.isEmpty ? 0 : _toNum(args[0]);
+        return n.isFinite ? n.ceil() : 0;
       case 'round':
-        return (args.isEmpty ? 0 : _toNum(args[0])).round();
+        final n = args.isEmpty ? 0 : _toNum(args[0]);
+        return n.isFinite ? n.round() : 0;
       case 'abs':
         return (args.isEmpty ? 0 : _toNum(args[0])).abs();
       case 'min':
@@ -1003,7 +1220,12 @@ class _ExprParser {
         }
         return '';
       case 'toString':
-        return args.isEmpty || args[0] == null ? '' : args[0].toString();
+        if (args.isEmpty || args[0] == null) return '';
+        final str = args[0].toString();
+        if (str.length > kHimeMaxStringLength) {
+          throw const HimeScriptException('字符串长度超过 64 KiB 上限');
+        }
+        return str;
       case 'toNumber':
         return args.isEmpty ? 0 : _toNum(args[0]);
       default:

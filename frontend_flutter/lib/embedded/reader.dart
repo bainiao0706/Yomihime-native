@@ -1,6 +1,7 @@
 import 'package:pica_comic/hime/hime_hooks.dart' show HimeEventBus;
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show VoidCallback;
 import 'package:pica_comic/foundation/def.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/image_translation/translation_store.dart';
@@ -12,9 +13,13 @@ import 'extension_host.dart';
 import 'library.dart';
 
 class EmbeddedReadingData extends ReadingData {
-  EmbeddedReadingData(this.library, this.book, this.chapters,
-      {bool private = false})
-      : _private = private {
+  EmbeddedReadingData(
+    this.library,
+    this.book,
+    this.chapters, {
+    bool private = false,
+    this.onRequestBookDetail,
+  }) : _private = private {
     downloadedEps = [
       for (var i = 0; i < chapters.length; i++)
         if (chapters[i]['offline'] != null) i,
@@ -24,6 +29,8 @@ class EmbeddedReadingData extends ReadingData {
   final Library library;
   final JsonMap book;
   final List<JsonMap> chapters;
+  @override
+  final VoidCallback? onRequestBookDetail;
   bool _private;
   final _pages = <int, List<JsonMap>>{};
   final _activeChapterIds = <int>{};
@@ -50,6 +57,8 @@ class EmbeddedReadingData extends ReadingData {
     }
   }
 
+  // Once incognito mode is observed on this session, latch private=true so
+  // progress/history writes never leak if incognito is toggled off mid-session.
   bool get _isPrivate {
     if (!_private && SuwayomiService.instance.incognitoMode) {
       _private = true;
@@ -162,7 +171,6 @@ class EmbeddedReadingData extends ReadingData {
     if (ch == null) return const Res.error('章节已移除');
     final chId = _chapterIdForEp(ep);
     if (chId != null) {
-      _activateChapter(chId);
       final latest = library
           .rows('SELECT offline FROM chapters WHERE id=?', [chId]).firstOrNull;
       if (latest != null) {
@@ -172,7 +180,12 @@ class EmbeddedReadingData extends ReadingData {
     final current = ++_generation;
     try {
       final list = await library.pages(book, ch);
-      if (current != _generation) return const Res.error('已切换章节');
+      if (current != _generation || _disposed) {
+        return const Res.error('已切换章节');
+      }
+      if (chId != null) {
+        _activateChapter(chId);
+      }
       _pages.remove(ep);
       _pages[ep] = list;
       while (_pages.length > 3) {
@@ -213,7 +226,13 @@ class EmbeddedReadingData extends ReadingData {
       library.beginChapterRead(chId);
     }
     try {
-      final result = await library.imageWithPath(book, ch, item, page);
+      final result = await library.imageWithPath(
+        book,
+        ch,
+        item,
+        page,
+        useCache: !_isPrivate,
+      );
       yield DownloadProgress(result.bytes.length, result.bytes.length, url,
           result.filePath, result.bytes);
     } finally {

@@ -317,6 +317,58 @@ void main() {
     }
   });
 
+  final runtime = Platform.environment['YOMIHIME_PLUGIN_BUNDLE'];
+  test('packaged JVM reads protobuf catalogs and retains JSON checksums',
+      () async {
+    final previous = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = previous);
+    final lib = Library(root, bundle: runtime);
+    final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final base = 'http://127.0.0.1:${srv.port}';
+    final checksum = sha256.convert(utf8.encode('expected')).toString();
+    List<int> field(int tag, List<int> bytes) =>
+        [...(tag == 101 ? [0xaa, 0x06] : [tag * 8 + 2]), bytes.length, ...bytes];
+    final legacy = field(1, [
+      ...field(2, utf8.encode('example.plugin')),
+      ...field(3, field(1, utf8.encode('example.apk'))),
+      40, 7,
+    ]);
+    srv.listen((request) async {
+      switch (request.uri.path) {
+        case '/wrapped.pb':
+          request.response.add(gzip.encode(field(101, legacy)));
+        case '/legacy.pb':
+          request.response.add(legacy);
+        case '/index.bin':
+          request.response.write(jsonEncode([
+            {'pkg': 'example.plugin', 'code': 7, 'url': 'example.apk',
+             'sha256': checksum},
+          ]));
+        default:
+          request.response.write('unexpected');
+      }
+      await request.response.close();
+    });
+    try {
+      expect(await lib.host.ping(), 'ready');
+      for (final path in ['legacy.pb', 'wrapped.pb']) {
+        final entry = (await lib.catalog('$base/$path')).single;
+        expect(entry['pkg'], 'example.plugin');
+        expect(entry['code'], 7);
+        expect(entry['url'], '$base/example.apk');
+      }
+      final entry = (await lib.catalog('$base/index.bin')).single;
+      expect(entry['sha256'], checksum);
+      await expectLater(lib.installEntry(entry), throwsA(isA<FormatException>()
+          .having((e) => e.message, 'message', '插件校验失败')));
+    } finally {
+      await srv.close(force: true);
+      await lib.host.close();
+      lib.dispose();
+    }
+  }, skip: runtime == null || runtime.isEmpty);
+
   test('real JVM inspectMeta reads metadata from YOMIHIME_TEST_APK', () async {
     final bundle = Platform.environment['YOMIHIME_PLUGIN_BUNDLE'];
     final apkPath = Platform.environment['YOMIHIME_TEST_APK'];

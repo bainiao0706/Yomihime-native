@@ -30,6 +30,7 @@ class SliverGridViewWithFixedItemHeight extends StatelessWidget {
     if (width % maxCrossAxisExtent != 0) {
       crossItems += 1;
     }
+    crossItems = math.max(1, crossItems);
     final itemWidth = width / crossItems;
     return itemWidth / itemHeight;
   }
@@ -52,6 +53,7 @@ class SliverGridDelegateWithFixedHeight extends SliverGridDelegate{
     if (width % maxCrossAxisExtent != 0) {
       crossItems += 1;
     }
+    crossItems = math.max(1, crossItems);
     return SliverGridRegularTileLayout(
         crossAxisCount: crossItems,
         mainAxisStride: itemHeight,
@@ -87,10 +89,12 @@ class SliverGridDelegateWithComics extends SliverGridDelegate{
     if(setting.length == 1){
       setting.add("1.0");
     }
-    if(setting[0] == "1" || setting[0] == "2" || useBriefMode){
-      return getBriefModeLayout(constraints, double.parse(scale ?? setting[1]));
+    final parsedScale =
+        (double.tryParse(scale ?? setting[1]) ?? 1.0).clamp(0.2, 5.0);
+    if (setting[0] == "1" || setting[0] == "2" || useBriefMode) {
+      return getBriefModeLayout(constraints, parsedScale);
     } else {
-      return getDetailedModeLayout(constraints, double.parse(scale ?? setting[1]));
+      return getDetailedModeLayout(constraints, parsedScale);
     }
   }
 
@@ -102,6 +106,7 @@ class SliverGridDelegateWithComics extends SliverGridDelegate{
     if (width % maxCrossAxisExtent != 0) {
       crossItems += 1;
     }
+    crossItems = math.max(1, crossItems);
     return SliverGridRegularTileLayout(
         crossAxisCount: crossItems,
         mainAxisStride: itemHeight,

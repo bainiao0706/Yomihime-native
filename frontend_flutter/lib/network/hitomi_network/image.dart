@@ -45,23 +45,43 @@ class GG{
       return;
     }
     var dio = Dio(BaseOptions(
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 10),
+        sendTimeout: const Duration(seconds: 10),
         responseType: ResponseType.plain,
         headers: {
           "User-Agent": webUA,
           "Referer": "https://hitomi.la/reader/$galleryId.html"
         }
     ));
-    var res = await dio.get<String>("https://ltn.$baseDomain/gg.js?_=1683939645979");
+    final String body;
+    try {
+      var res = await dio.get<String>("https://ltn.$baseDomain/gg.js?_=1683939645979");
+      body = res.data ?? "";
+    } finally {
+      dio.close();
+    }
+    if (body.isEmpty) {
+      throw Exception("Empty gg.js response");
+    }
     RegExp exp = RegExp(r'(?<=case )\d+');
-    Iterable<RegExpMatch> matches = exp.allMatches(res.data!);
+    Iterable<RegExpMatch> matches = exp.allMatches(body);
     numbers = [];
     for (RegExpMatch match in matches) {
       numbers.add(match.group(0)!);
     }
     exp = RegExp(r"(?<=b: ')\d+");
-    b = exp.firstMatch(res.data!)![0];
+    final bMatch = exp.firstMatch(body);
+    if (bMatch == null) {
+      throw Exception("Failed to parse b from gg.js");
+    }
+    b = bMatch.group(0);
     exp = RegExp(r"(?<=var o = )[0-9]+");
-    initialG = int.parse(exp.firstMatch(res.data!)![0]!);
+    final gMatch = exp.firstMatch(body);
+    if (gMatch == null) {
+      throw Exception("Failed to parse initialG from gg.js");
+    }
+    initialG = int.parse(gMatch.group(0)!);
     cacheTime = DateTime.now();
     cacheB = b;
     cacheNumbers = numbers;
@@ -101,7 +121,11 @@ class GG{
 
   String realFullPathFromHash(String hash) {
     RegExp regex = RegExp(r'^.*(..)(.)$');
-    String newPath = regex.stringMatch(hash)!.replaceAllMapped(regex, (match) {
+    final matched = regex.stringMatch(hash);
+    if (matched == null) {
+      throw FormatException("Invalid hitomi hash: $hash");
+    }
+    String newPath = matched.replaceAllMapped(regex, (match) {
       return '${match.group(2)}/${match.group(1)}/$hash';
     });
     return newPath;

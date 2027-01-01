@@ -14,6 +14,7 @@ import 'package:pica_comic/components/select_download_eps.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/image_loader/cached_image.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
 import 'package:pica_comic/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
@@ -1339,6 +1340,11 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
   String get sourceKey;
 
   bool _ensureTranslationReady() {
+    if (McpTranslation.enabled) {
+      if (McpTranslation.ready) return true;
+      context.to(() => const AiTranslationSettingsPage());
+      return false;
+    }
     var lang = TranslationConfig.of(id, sourceKey).sourceLang;
     if (!TranslationModels.isReadyFor(lang)) {
       showConfirmDialog(

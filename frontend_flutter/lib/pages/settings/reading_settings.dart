@@ -94,6 +94,23 @@ Widget _readingSliderRow(
   required ValueChanged<double> onChanged,
   bool compact = false,
 }) {
+  if (XboxGamepadService.instance.console.value) {
+    final clamped = value.clamp(min, max).toDouble();
+    final span = max - min;
+    final step = divisions > 0 ? span / divisions : 1.0;
+    final progress = span <= 0 ? 0.0 : (clamped - min) / span;
+    return PadStepperRow(
+      title: title,
+      valueLabel: label,
+      progress: progress,
+      onDecrement: clamped <= min + 1e-6
+          ? null
+          : () => onChanged((clamped - step).clamp(min, max).toDouble()),
+      onIncrement: clamped >= max - 1e-6
+          ? null
+          : () => onChanged((clamped + step).clamp(min, max).toDouble()),
+    );
+  }
   final scheme = Theme.of(context).colorScheme;
   return Padding(
     padding: EdgeInsets.symmetric(
@@ -175,15 +192,123 @@ class ReadingSettings extends StatefulWidget {
   State<ReadingSettings> createState() => _ReadingSettingsState();
 }
 
-class _ReadingSettingsState extends State<ReadingSettings> {
+class _ReadingSettingsState extends State<ReadingSettings>
+    with WidgetsBindingObserver {
   bool keepScreenOn = appdata.settings[14] == "1";
   bool lowBrightness = appdata.settings[18] == "1";
   bool pageChangeValue = appdata.settings[0] == "1";
   bool showThreeButton = appdata.settings[4] == "1";
   bool useVolumeKeyChangePage = appdata.settings[7] == "1";
+  late String _lastReadingMode = appdata.settings[9];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncReadingMode();
+  }
+
+  @override
+  void didChangeMetrics() {
+    _syncReadingMode();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncReadingMode();
+    }
+  }
+
+  void _syncReadingMode() {
+    final current = appdata.settings[9];
+    if (current != _lastReadingMode && mounted) {
+      setState(() {
+        _lastReadingMode = current;
+      });
+    }
+  }
+
+  Widget _selectRow({
+    required IconData icon,
+    required String title,
+    required int value,
+    required List<String> values,
+    required ValueChanged<int> onChanged,
+  }) {
+    if (XboxGamepadService.instance.console.value) {
+      final current = value.clamp(0, values.length - 1);
+      return PadActionRow(
+        icon: icon,
+        title: title,
+        trailingText: values[current],
+        onTap: () async {
+          final chosen = await showPadChoiceDialog<int>(
+            context: context,
+            title: title,
+            current: current,
+            options: [
+              for (var i = 0; i < values.length; i++)
+                (value: i, label: values[i], subtitle: null),
+            ],
+          );
+          if (chosen != null && mounted) onChanged(chosen);
+        },
+      );
+    }
+    return SelectSetting(
+      leading: Icon(icon, size: 20),
+      title: title,
+      initialValue: value,
+      values: values,
+      onChanged: onChanged,
+    );
+  }
+
+  Widget _switchSettingRow({
+    required String title,
+    required int settingsIndex,
+    required IconData icon,
+  }) {
+    if (XboxGamepadService.instance.console.value) {
+      return PadSwitchRow(
+        icon: icon,
+        title: title,
+        value: appdata.settings[settingsIndex] == '1',
+        onChanged: (value) {
+          setState(() {
+            appdata.settings[settingsIndex] = value ? '1' : '0';
+          });
+          appdata.updateSettings();
+        },
+      );
+    }
+    return SwitchSetting(
+      title: title,
+      settingsIndex: settingsIndex,
+      icon: Icon(icon, size: 20),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final console = XboxGamepadService.instance.console.value;
+    _lastReadingMode = appdata.settings[9];
+    final readingModeIndex =
+        ((int.tryParse(appdata.settings[9]) ?? 1) - 1).clamp(0, 5);
+    final orientationIndex = (int.tryParse(appdata.settings[76]) ?? 0).clamp(0, 2);
+    final autoTurnInterval = (int.tryParse(appdata.settings[33]) ?? 1).clamp(1, 20);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -192,10 +317,10 @@ class _ReadingSettingsState extends State<ReadingSettings> {
           context,
           title: "阅读模式与布局".tl,
           children: [
-            SelectSetting(
-              leading: const Icon(Icons.chrome_reader_mode_outlined, size: 20),
+            _selectRow(
+              icon: Icons.chrome_reader_mode_outlined,
               title: "阅读模式".tl,
-              initialValue: int.parse(appdata.settings[9]) - 1,
+              value: readingModeIndex,
               values: [
                 "从左至右".tl,
                 "从右至左".tl,
@@ -207,15 +332,16 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               onChanged: (i) {
                 setState(() {
                   appdata.settings[9] = (i + 1).toString();
+                  _lastReadingMode = appdata.settings[9];
                 });
                 appdata.updateSettings();
               },
             ),
             if (appdata.settings[9] == "5" || appdata.settings[9] == "6")
-              ListTile(
-                leading: const Icon(Icons.looks_one_outlined, size: 20),
-                title: Text("首页显示单张图片".tl),
-                trailing: AdaptiveSwitch(
+              if (console)
+                PadSwitchRow(
+                  icon: Icons.looks_one_outlined,
+                  title: "首页显示单张图片".tl,
                   value: appdata.implicitData[1] == '1',
                   onChanged: (b) {
                     setState(() {
@@ -223,45 +349,64 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                     });
                     appdata.writeData();
                   },
+                )
+              else
+                ListTile(
+                  leading: const Icon(Icons.looks_one_outlined, size: 20),
+                  title: Text("首页显示单张图片".tl),
+                  trailing: AdaptiveSwitch(
+                    value: appdata.implicitData[1] == '1',
+                    onChanged: (b) {
+                      setState(() {
+                        appdata.implicitData[1] = b ? '1' : '0';
+                      });
+                      appdata.writeData();
+                    },
+                  ),
                 ),
-              ),
             if (appdata.settings[9] != "4")
-              SelectSetting(
-                leading: const Icon(Icons.fit_screen_outlined, size: 20),
+              _selectRow(
+                icon: Icons.fit_screen_outlined,
                 title: "图片缩放".tl,
-                initialValue: int.tryParse(appdata.settings[41]) ?? 0,
+                value: int.tryParse(appdata.settings[41]) ?? 0,
                 values: ["容纳".tl, "适应宽度".tl, "适应高度".tl],
                 onChanged: (i) {
-                  appdata.settings[41] = i.toString();
+                  setState(() {
+                    appdata.settings[41] = i.toString();
+                  });
                   appdata.updateSettings();
                 },
               ),
             Builder(builder: (context) {
               const preloadValues = ["0", "1", "2", "3", "4", "5", "10", "15"];
               final idx = preloadValues.indexOf(appdata.settings[28]);
-              return SelectSetting(
-                leading: const Icon(Icons.image_outlined, size: 20),
+              return _selectRow(
+                icon: Icons.image_outlined,
                 title: "图片预加载".tl,
-                initialValue: idx >= 0 ? idx : 2,
+                value: idx >= 0 ? idx : 2,
                 values: preloadValues,
                 onChanged: (i) {
-                  appdata.settings[28] = preloadValues[i];
+                  setState(() {
+                    appdata.settings[28] = preloadValues[i];
+                  });
                   appdata.updateSettings();
                 },
               );
             }),
             if (App.isAndroid)
-              SelectSetting(
-                leading: const Icon(Icons.screen_lock_rotation_outlined, size: 20),
+              _selectRow(
+                icon: Icons.screen_lock_rotation_outlined,
                 title: "固定屏幕方向".tl,
-                initialValue: int.parse(appdata.settings[76]),
+                value: orientationIndex,
                 values: [
                   "禁用".tl,
                   "横屏".tl,
                   "竖屏".tl,
                 ],
                 onChanged: (i) {
-                  appdata.settings[76] = i.toString();
+                  setState(() {
+                    appdata.settings[76] = i.toString();
+                  });
                   appdata.updateSettings();
                 },
               ),
@@ -271,47 +416,46 @@ class _ReadingSettingsState extends State<ReadingSettings> {
           context,
           title: "翻页与手势".tl,
           children: [
-            SwitchSetting(
+            _switchSettingRow(
               title: "点按翻页".tl,
               settingsIndex: 0,
-              icon: const Icon(Icons.touch_app_outlined, size: 20),
+              icon: Icons.touch_app_outlined,
             ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "反转点按翻页".tl,
               settingsIndex: 70,
-              icon: const Icon(Icons.swap_horiz_rounded, size: 20),
+              icon: Icons.swap_horiz_rounded,
             ),
             if (App.isAndroid)
-              SwitchSetting(
+              _switchSettingRow(
                 title: "使用音量键翻页".tl,
                 settingsIndex: 7,
-                icon: const Icon(Icons.volume_mute_outlined, size: 20),
+                icon: Icons.volume_mute_outlined,
               ),
             _readingSliderRow(
               context,
               icon: Icons.timer_outlined,
               title: "自动翻页时间间隔".tl,
-              value: int.parse(appdata.settings[33]).toDouble(),
-              min: 0,
+              value: autoTurnInterval.toDouble(),
+              min: 1,
               max: 20,
-              divisions: 20,
-              label: "${appdata.settings[33]}s",
+              divisions: 19,
+              label: "${autoTurnInterval}s",
               onChanged: (v) {
-                if (v == 0) return;
-                appdata.settings[33] = v.toInt().toString();
+                appdata.settings[33] = v.round().clamp(1, 20).toString();
                 appdata.updateSettings();
                 setState(() {});
               },
             ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "双击缩放".tl,
               settingsIndex: 49,
-              icon: const Icon(Icons.zoom_out_map_outlined, size: 20),
+              icon: Icons.zoom_out_map_outlined,
             ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "长按缩放".tl,
               settingsIndex: 55,
-              icon: const Icon(Icons.zoom_in_outlined, size: 20),
+              icon: Icons.zoom_in_outlined,
             ),
           ],
         ),
@@ -319,27 +463,27 @@ class _ReadingSettingsState extends State<ReadingSettings> {
           context,
           title: "屏幕与界面".tl,
           children: [
-            SwitchSetting(
+            _switchSettingRow(
               title: "宽屏时显示控制按钮".tl,
               settingsIndex: 4,
-              icon: const Icon(Icons.control_camera_outlined, size: 20),
+              icon: Icons.control_camera_outlined,
             ),
             if (App.isAndroid)
-              SwitchSetting(
+              _switchSettingRow(
                 title: "保持屏幕常亮".tl,
                 settingsIndex: 14,
-                icon: const Icon(Icons.screenshot_outlined, size: 20),
+                icon: Icons.screenshot_outlined,
               ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "深色模式下降低图片亮度".tl,
               settingsIndex: 18,
-              icon: const Icon(Icons.brightness_4_outlined, size: 20),
+              icon: Icons.brightness_4_outlined,
             ),
             if (App.isMobile)
-              ListTile(
-                leading: const Icon(Icons.signal_cellular_alt_outlined, size: 20),
-                title: Text("始终显示状态栏".tl),
-                trailing: AdaptiveSwitch(
+              if (console)
+                PadSwitchRow(
+                  icon: Icons.signal_cellular_alt_outlined,
+                  title: "始终显示状态栏".tl,
                   value: appdata.settings.length > 95 &&
                       appdata.settings[95] == "1",
                   onChanged: (b) {
@@ -351,27 +495,44 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                     });
                     appdata.updateSettings();
                   },
+                )
+              else
+                ListTile(
+                  leading: const Icon(Icons.signal_cellular_alt_outlined, size: 20),
+                  title: Text("始终显示状态栏".tl),
+                  trailing: AdaptiveSwitch(
+                    value: appdata.settings.length > 95 &&
+                        appdata.settings[95] == "1",
+                    onChanged: (b) {
+                      setState(() {
+                        while (appdata.settings.length <= 95) {
+                          appdata.settings.add("0");
+                        }
+                        appdata.settings[95] = b ? "1" : "0";
+                      });
+                      appdata.updateSettings();
+                    },
+                  ),
                 ),
-              ),
             if (App.isMobile)
-              SwitchSetting(
+              _switchSettingRow(
                 title: "在阅读器中显示时间和电量信息".tl,
                 settingsIndex: 98,
-                icon: const Icon(Icons.battery_std_outlined, size: 20),
+                icon: Icons.battery_std_outlined,
               ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "显示页面信息".tl,
               settingsIndex: 57,
-              icon: const Icon(Icons.insert_drive_file_outlined, size: 20),
+              icon: Icons.insert_drive_file_outlined,
             ),
-            SwitchSetting(
+            _switchSettingRow(
               title: "使用深色背景".tl,
               settingsIndex: 81,
-              icon: const Icon(Icons.dark_mode_outlined, size: 20),
+              icon: Icons.dark_mode_outlined,
             ),
           ],
         ),
-        const ReaderExtraSettings(),
+        ReaderExtraSettings(onChanged: _syncReadingMode),
         Padding(
           padding:
               EdgeInsets.only(bottom: MediaQuery.of(context).padding.bottom),
@@ -494,6 +655,26 @@ class _ReaderExtraSettingsState extends State<ReaderExtraSettings> {
     required List<String> values,
     required void Function(int) onChange,
   }) {
+    if (XboxGamepadService.instance.console.value) {
+      final current = value.clamp(0, values.length - 1);
+      return PadActionRow(
+        icon: icon,
+        title: title,
+        trailingText: values[current],
+        onTap: () async {
+          final chosen = await showPadChoiceDialog<int>(
+            context: context,
+            title: title,
+            current: current,
+            options: [
+              for (var i = 0; i < values.length; i++)
+                (value: i, label: values[i], subtitle: null),
+            ],
+          );
+          if (chosen != null && mounted) onChange(chosen);
+        },
+      );
+    }
     return ListTile(
       leading: Icon(icon, size: 20),
       title: Text(title),
@@ -537,6 +718,15 @@ class _ReaderExtraSettingsState extends State<ReaderExtraSettings> {
     required bool value,
     required ValueChanged<bool> onChanged,
   }) {
+    if (XboxGamepadService.instance.console.value) {
+      return PadSwitchRow(
+        icon: icon,
+        title: title,
+        subtitle: subtitle,
+        value: value,
+        onChanged: onChanged,
+      );
+    }
     return SwitchListTile(
       contentPadding: widget.showTitle
           ? const EdgeInsets.symmetric(horizontal: 0, vertical: 2)
@@ -649,6 +839,13 @@ class _ReaderExtraSettingsState extends State<ReaderExtraSettings> {
             subtitle: "检测到长条图时自动切换为连续条漫".tl,
             value: s.readerAutoWebtoonMode,
             onChanged: (b) => _changed(() => s.readerAutoWebtoonMode = b),
+          ),
+          _switch(
+            icon: Icons.aspect_ratio_outlined,
+            title: "窗口尺寸自动切换单/双页".tl,
+            subtitle: "条漫或单页模式下窗口拉宽自动切换为双页，变窄自动切回单页，并同步更新阅读模式设置".tl,
+            value: s.readerAutoSwitchTwoPage,
+            onChanged: (b) => _changed(() => s.readerAutoSwitchTwoPage = b),
           ),
           _slider(
             icon: Icons.width_normal_outlined,
@@ -774,17 +971,26 @@ class _ReaderExtraSettingsState extends State<ReaderExtraSettings> {
             value: s.readerSaveInSubfolder,
             onChanged: (b) => _changed(() => s.readerSaveInSubfolder = b),
           ),
-          ListTile(
-            leading: const Icon(Icons.tune_outlined, size: 20),
-            title: Text("自定义阅读器底部按钮".tl),
-            subtitle: Text(
-              "${selectedLabels.length}/${_bottomButtonItems.length}：${selectedLabels.join('、')}",
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+          if (XboxGamepadService.instance.console.value)
+            PadActionRow(
+              icon: Icons.tune_outlined,
+              title: "自定义阅读器底部按钮".tl,
+              subtitle:
+                  "${selectedLabels.length}/${_bottomButtonItems.length}：${selectedLabels.join('、')}",
+              onTap: _showBottomButtonsDialog,
+            )
+          else
+            ListTile(
+              leading: const Icon(Icons.tune_outlined, size: 20),
+              title: Text("自定义阅读器底部按钮".tl),
+              subtitle: Text(
+                "${selectedLabels.length}/${_bottomButtonItems.length}：${selectedLabels.join('、')}",
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+              onTap: _showBottomButtonsDialog,
             ),
-            trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-            onTap: _showBottomButtonsDialog,
-          ),
         ]),
       ],
     );

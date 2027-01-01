@@ -80,6 +80,7 @@ class _ComicCommentsManagerPageState extends State<ComicCommentsManagerPage> {
 
     var totalSize = comics.fold(0, (sum, c) => sum + c.fileSize);
 
+    if (!mounted) return;
     setState(() {
       _comics = comics;
       _totalSize = totalSize;
@@ -457,7 +458,8 @@ class _ComicCommentsDetailPageState extends State<_ComicCommentsDetailPage> {
   void initState() {
     super.initState();
     _comments = widget.comic.comments
-        .map((c) => Map<String, dynamic>.from(c as Map))
+        .whereType<Map>()
+        .map((c) => Map<String, dynamic>.from(c))
         .toList();
   }
 
@@ -517,9 +519,13 @@ class _ComicCommentsDetailPageState extends State<_ComicCommentsDetailPage> {
                                   .colorScheme
                                   .primaryContainer,
                               child: Text(
-                                (comment['userName'] as String? ?? "?")
-                                    .substring(0, 1)
-                                    .toUpperCase(),
+                                () {
+                                  final userName =
+                                      comment['userName'] as String? ?? "?";
+                                  return userName.isNotEmpty
+                                      ? userName.substring(0, 1).toUpperCase()
+                                      : "?";
+                                }(),
                                 style: TextStyle(
                                     fontSize: 12,
                                     color: Theme.of(context)

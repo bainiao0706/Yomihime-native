@@ -1,14 +1,11 @@
 ///从画廊链接中获取画廊id
 String getGalleryId(String url){
   var i = url.indexOf("/g/");
+  if (i == -1) return "";
   i += 3;
-  String res = "";
-  while(i < url.length){
-    res += url[i];
-    i++;
-    if(url[i] == '/'){
-      break;
-    }
+  final end = url.indexOf('/', i);
+  if (end == -1) {
+    return url.substring(i);
   }
-  return res;
+  return url.substring(i, end);
 }

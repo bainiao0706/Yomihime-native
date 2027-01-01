@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:pica_comic/embedded/lang_flag.dart';
+import 'package:pica_comic/embedded/secrets.dart';
 import 'package:pica_comic/foundation/def.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/http_client.dart';
@@ -91,7 +95,14 @@ class SuwayomiService extends ChangeNotifier {
     notifyListeners();
   }
 
-  late SuwayomiClient client = SuwayomiClient(baseUrl: serverUrl);
+  SuwayomiClient? _client;
+  SuwayomiClient get client => _client ??= SuwayomiClient(
+        baseUrl: serverUrl,
+        isEmbeddedMode: () => isEmbeddedMode,
+      );
+  set client(SuwayomiClient value) {
+    _client = value;
+  }
   SuwayomiServerInfo status = SuwayomiServerInfo.disconnected;
   String? managedNotice;
 
@@ -161,6 +172,9 @@ class SuwayomiService extends ChangeNotifier {
     _updatePollTimer = null;
     _maintenanceTimer?.cancel();
     _maintenanceTimer = null;
+    _downloadCompleteNotifyTimer?.cancel();
+    _downloadCompleteNotifyTimer = null;
+    _pendingDownloadFinishedCount = 0;
   }
 
   void _resetSessionForServerSwitch({bool notify = true}) {
@@ -228,6 +242,10 @@ class SuwayomiService extends ChangeNotifier {
     if (_activeLoads > 0) _activeLoads--;
   }
 
+  // On Windows, secrets are protected with DPAPI (`dpapi1:`).
+  // On non-Windows platforms, the `enc1:` XOR fallback is obfuscation only,
+  // not cryptographic encryption at rest.
+  static const String _dpapiPrefix = 'dpapi1:';
   static const String _secretPrefix = 'enc1:';
   static const List<int> _secretKey = <int>[
     0x59, 0x6F, 0x6D, 0x69, 0x68, 0x69, 0x6D, 0x65,
@@ -236,6 +254,9 @@ class SuwayomiService extends ChangeNotifier {
 
   static String _encodeLocalSecret(String plain) {
     if (plain.isEmpty) return '';
+    if (Platform.isWindows) {
+      return '$_dpapiPrefix${protectSecret(plain)}';
+    }
     final bytes = utf8.encode(plain);
     final obfuscated = List<int>.generate(
       bytes.length,
@@ -246,6 +267,14 @@ class SuwayomiService extends ChangeNotifier {
 
   static String _decodeLocalSecret(String stored) {
     if (stored.isEmpty) return '';
+    if (stored.startsWith(_dpapiPrefix)) {
+      if (!Platform.isWindows) return '';
+      try {
+        return openSecret(stored.substring(_dpapiPrefix.length));
+      } catch (_) {
+        return '';
+      }
+    }
     if (!stored.startsWith(_secretPrefix)) return stored;
     try {
       final raw = base64Decode(stored.substring(_secretPrefix.length));
@@ -316,6 +345,7 @@ class SuwayomiService extends ChangeNotifier {
   bool downloadedOnly = false;
   bool incognitoMode = false;
   Set<String> disabledSourceLangs = {};
+  Set<String> selectedExtLangs = {};
   Set<String> disabledSourceIds = {};
   List<String> searchSourceOrder = [];
   Set<String> searchSelectedSourceIds = {};
@@ -334,7 +364,9 @@ class SuwayomiService extends ChangeNotifier {
   bool downloadDeleteOnManualRead = false;
   bool downloadAllowDeleteBookmarked = false;
   int downloadReadAheadCount = 0;
-  bool trackAutoOpenOnAdd = false;
+  bool trackingSyncEnabled = false;
+  bool trackAutoOpenOnAdd = true;
+  bool get shouldAutoOpenTrackOnAdd => trackingSyncEnabled && trackAutoOpenOnAdd;
   bool trackAutoSyncAfterRead = true;
   bool trackSyncOnManualRead = true;
   // WebDAV & Storage
@@ -354,6 +386,8 @@ class SuwayomiService extends ChangeNotifier {
   bool appLockEnabled = false;
   String appLockPinHash = '';
   bool appUnlocked = true;
+  int appLockFailedAttempts = 0;
+  int appLockLockoutUntilMs = 0;
   bool hideNotificationContent = false;
   bool privacySendCrashLogs = false;
   // Advanced
@@ -421,7 +455,15 @@ class SuwayomiService extends ChangeNotifier {
     serverUrl = prefs.getString('suwayomi_url') ?? serverUrl;
     authMode = SuwayomiAuthMode.fromWire(prefs.getString('suwayomi_auth_mode'));
     username = prefs.getString('suwayomi_username') ?? '';
-    password = _decodeLocalSecret(prefs.getString('suwayomi_password') ?? '');
+    final rawPassword = prefs.getString('suwayomi_password') ?? '';
+    password = _decodeLocalSecret(rawPassword);
+    if (Platform.isWindows &&
+        password.isNotEmpty &&
+        !rawPassword.startsWith(_dpapiPrefix)) {
+      try {
+        await prefs.setString('suwayomi_password', _encodeLocalSecret(password));
+      } catch (_) {}
+    }
     final savedJar = prefs.getString('suwayomi_jar_path');
     jarPath = (savedJar != null && savedJar.trim().isNotEmpty)
         ? savedJar.trim()
@@ -440,6 +482,10 @@ class SuwayomiService extends ChangeNotifier {
     incognitoMode = prefs.getBool('suwayomi_incognito_mode') ?? false;
     disabledSourceLangs =
         (prefs.getStringList('suwayomi_disabled_langs') ?? const []).toSet();
+    selectedExtLangs =
+        (prefs.getStringList('suwayomi_ext_selected_langs') ?? const [])
+            .map(normalizeLangCode)
+            .toSet();
     disabledSourceIds =
         (prefs.getStringList('suwayomi_disabled_sources') ?? const []).toSet();
     searchSourceOrder = List<String>.from(
@@ -490,15 +536,28 @@ class SuwayomiService extends ChangeNotifier {
         prefs.getBool('suwayomi_dl_allow_delete_bookmarked') ?? false;
     downloadReadAheadCount =
         (prefs.getInt('suwayomi_dl_read_ahead_count') ?? 0).clamp(0, 5);
+    trackingSyncEnabled =
+        prefs.getBool('suwayomi_tracking_sync_enabled') ?? false;
     trackAutoOpenOnAdd =
-        prefs.getBool('suwayomi_track_auto_open_on_add') ?? false;
+        prefs.getBool('suwayomi_track_auto_open_on_add') ?? true;
     trackAutoSyncAfterRead =
         prefs.getBool('suwayomi_track_auto_sync_after_read') ?? true;
     trackSyncOnManualRead =
         prefs.getBool('suwayomi_track_sync_on_manual_read') ?? true;
     webdavUrl = prefs.getString('suwayomi_webdav_url') ?? '';
     webdavUsername = prefs.getString('suwayomi_webdav_username') ?? '';
-    webdavPassword = prefs.getString('suwayomi_webdav_password') ?? '';
+    final rawWebdavPassword = prefs.getString('suwayomi_webdav_password') ?? '';
+    webdavPassword = _decodeLocalSecret(rawWebdavPassword);
+    if (Platform.isWindows &&
+        webdavPassword.isNotEmpty &&
+        !rawWebdavPassword.startsWith(_dpapiPrefix)) {
+      try {
+        await prefs.setString(
+          'suwayomi_webdav_password',
+          _encodeLocalSecret(webdavPassword),
+        );
+      } catch (_) {}
+    }
     webdavFolder = prefs.getString('suwayomi_webdav_folder') ?? 'Yomihime';
     webdavAutoSyncHours = prefs.getInt('suwayomi_webdav_sync_hours') ?? 0;
     webdavShowProgress = prefs.getBool('suwayomi_webdav_show_progress') ?? true;
@@ -509,6 +568,13 @@ class SuwayomiService extends ChangeNotifier {
         prefs.getBool('suwayomi_clear_cache_on_start') ?? false;
     appLockEnabled = prefs.getBool('suwayomi_app_lock_enabled') ?? false;
     appLockPinHash = prefs.getString('suwayomi_app_lock_pin_hash') ?? '';
+    appLockFailedAttempts =
+        (prefs.getInt('suwayomi_app_lock_failed_attempts') ?? 0).clamp(0, 1000);
+    appLockLockoutUntilMs =
+        prefs.getInt('suwayomi_app_lock_lockout_until_ms') ?? 0;
+    if (appLockLockoutUntilMs <= DateTime.now().millisecondsSinceEpoch) {
+      appLockLockoutUntilMs = 0;
+    }
     appUnlocked = !(appLockEnabled && appLockPinHash.isNotEmpty);
     hideNotificationContent =
         prefs.getBool('suwayomi_hide_notification_content') ?? false;
@@ -635,8 +701,9 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   void _rebuildClient() {
+    final previous = _client;
     final factory = debugClientFactory;
-    client = factory != null
+    final next = factory != null
         ? factory(
             baseUrl: serverUrl,
             authMode: authMode,
@@ -650,7 +717,11 @@ class SuwayomiService extends ChangeNotifier {
             username: username,
             password: password,
             customUserAgent: customUserAgent,
+            isEmbeddedMode: () => isEmbeddedMode,
           );
+    next.isEmbeddedMode ??= () => isEmbeddedMode;
+    _client = next;
+    previous?.close();
   }
 
   Future<void> setPanoramaCover(bool value) async {
@@ -712,6 +783,22 @@ class SuwayomiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
         'suwayomi_disabled_langs', disabledSourceLangs.toList());
+    notifyListeners();
+  }
+
+  Future<void> setDisabledSourceLangs(Set<String> langs) async {
+    disabledSourceLangs = langs.map(normalizeLangCode).toSet();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        'suwayomi_disabled_langs', disabledSourceLangs.toList());
+    notifyListeners();
+  }
+
+  Future<void> setSelectedExtLangs(Set<String> langs) async {
+    selectedExtLangs = langs.map(normalizeLangCode).toSet();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        'suwayomi_ext_selected_langs', selectedExtLangs.toList());
     notifyListeners();
   }
 
@@ -1146,12 +1233,19 @@ class SuwayomiService extends ChangeNotifier {
     final epoch = _connectionEpoch;
     final activeClient = client;
     _downloadSub = activeClient.observeDownloads(
-      onFinished: (_) {
+      onFinished: (finishedChapterIds) {
         if (!_isSessionCurrent(epoch, activeClient)) return;
+        final visibleFinishedCount = _countVisibleFinishedChapters(
+          finishedChapterIds,
+        );
         _wsFinishedPendingRefresh = true;
         downloadVersion++;
         unawaited(refreshDownloadedChapters());
-        _scheduleDownloadFinishedNotification();
+        if (hideNotificationContent || visibleFinishedCount > 0) {
+          _scheduleDownloadFinishedNotification(
+            finishedCount: visibleFinishedCount,
+          );
+        }
       },
     ).listen(
       (event) {
@@ -2272,6 +2366,13 @@ class SuwayomiService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setTrackingSyncEnabled(bool value) async {
+    trackingSyncEnabled = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('suwayomi_tracking_sync_enabled', value);
+    notifyListeners();
+  }
+
   Future<void> setTrackAutoOpenOnAdd(bool value) async {
     trackAutoOpenOnAdd = value;
     final prefs = await SharedPreferences.getInstance();
@@ -2297,12 +2398,17 @@ class SuwayomiService extends ChangeNotifier {
     int mangaId,
     double chapterNumber,
   ) async {
-    if (isEmbeddedMode || !status.connected || incognitoMode || chapterNumber <= 0) {
-      return;
-    }
-    if (isMangaHiddenLocked(mangaId)) return;
+    if (!chapterNumber.isFinite || chapterNumber <= 0) return;
     final epoch = _connectionEpoch;
     final activeClient = client;
+    bool canSync() =>
+        _isSessionCurrent(epoch, activeClient) &&
+        !isEmbeddedMode &&
+        status.connected &&
+        trackingSyncEnabled &&
+        !incognitoMode &&
+        !isMangaHiddenLocked(mangaId);
+    if (!canSync()) return;
     try {
       final data = await activeClient.execute(
         '''
@@ -2319,13 +2425,13 @@ class SuwayomiService extends ChangeNotifier {
         ''',
         variables: {'id': mangaId},
       );
-      if (!_isSessionCurrent(epoch, activeClient)) return;
+      if (!canSync()) return;
       final nodes =
           ((data['manga'] as Map<String, dynamic>?)?['trackRecords']
                   as Map<String, dynamic>?)?['nodes'] as List<dynamic>? ??
               const [];
       for (final item in nodes) {
-        if (!_isSessionCurrent(epoch, activeClient)) return;
+        if (!canSync()) return;
         final record = item as Map<String, dynamic>;
         final id = (record['id'] as num?)?.toInt();
         final last = (record['lastChapterRead'] as num?)?.toDouble() ?? 0;
@@ -2388,7 +2494,8 @@ class SuwayomiService extends ChangeNotifier {
       }
     }
     if (!_isSessionCurrent(epoch, activeClient)) return;
-    final shouldSyncTrack = !incognitoMode &&
+    final shouldSyncTrack = trackingSyncEnabled &&
+        !incognitoMode &&
         ((manual && trackSyncOnManualRead) ||
             (!manual && trackAutoSyncAfterRead));
     if (shouldSyncTrack) {
@@ -2449,16 +2556,108 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   // ---- Privacy / App Lock ----
-  static String hashAppPin(String pin) =>
+  static const String _pbkdf2Prefix = 'pbkdf2_v1';
+  static const int _pbkdf2Iterations = 120000;
+  static const int _pbkdf2SaltBytes = 16;
+  static const int _pbkdf2KeyBytes = 32;
+
+  static Uint8List _pbkdf2HmacSha256({
+    required List<int> password,
+    required List<int> salt,
+    required int iterations,
+    required int keyLength,
+  }) {
+    final hmac = Hmac(sha256, password);
+    const hashLen = 32;
+    final blocks = (keyLength + hashLen - 1) ~/ hashLen;
+    final output = BytesBuilder(copy: false);
+    for (var block = 1; block <= blocks; block++) {
+      final saltWithIndex = Uint8List(salt.length + 4);
+      saltWithIndex.setRange(0, salt.length, salt);
+      saltWithIndex[salt.length] = (block >> 24) & 0xFF;
+      saltWithIndex[salt.length + 1] = (block >> 16) & 0xFF;
+      saltWithIndex[salt.length + 2] = (block >> 8) & 0xFF;
+      saltWithIndex[salt.length + 3] = block & 0xFF;
+
+      var u = hmac.convert(saltWithIndex).bytes;
+      final t = Uint8List.fromList(u);
+      for (var i = 1; i < iterations; i++) {
+        u = hmac.convert(u).bytes;
+        for (var j = 0; j < hashLen; j++) {
+          t[j] ^= u[j];
+        }
+      }
+      output.add(t);
+    }
+    return Uint8List.fromList(output.takeBytes().sublist(0, keyLength));
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    final aBytes = utf8.encode(a);
+    final bBytes = utf8.encode(b);
+    var diff = aBytes.length ^ bBytes.length;
+    final len = aBytes.length < bBytes.length ? aBytes.length : bBytes.length;
+    for (var i = 0; i < len; i++) {
+      diff |= aBytes[i] ^ bBytes[i];
+    }
+    return diff == 0;
+  }
+
+  static String hashAppPin(String pin) {
+    final rng = Random.secure();
+    final salt = Uint8List.fromList(
+      List<int>.generate(_pbkdf2SaltBytes, (_) => rng.nextInt(256)),
+    );
+    final derived = _pbkdf2HmacSha256(
+      password: utf8.encode(pin),
+      salt: salt,
+      iterations: _pbkdf2Iterations,
+      keyLength: _pbkdf2KeyBytes,
+    );
+    return '$_pbkdf2Prefix\$$_pbkdf2Iterations\$${base64Encode(salt)}\$${base64Encode(derived)}';
+  }
+
+  static String _legacyHashAppPin(String pin) =>
       sha256.convert(utf8.encode('yomihime_lock_v1:$pin')).toString();
+
+  bool get isAppLockLockedOut =>
+      appLockLockoutUntilMs > DateTime.now().millisecondsSinceEpoch;
+
+  int get appLockRemainingSeconds {
+    final remainingMs =
+        appLockLockoutUntilMs - DateTime.now().millisecondsSinceEpoch;
+    return remainingMs <= 0 ? 0 : (remainingMs / 1000).ceil();
+  }
+
+  Future<void> _persistAppLockFailureState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+        'suwayomi_app_lock_failed_attempts',
+        appLockFailedAttempts,
+      );
+      if (appLockLockoutUntilMs > 0) {
+        await prefs.setInt(
+          'suwayomi_app_lock_lockout_until_ms',
+          appLockLockoutUntilMs,
+        );
+      } else {
+        await prefs.remove('suwayomi_app_lock_lockout_until_ms');
+      }
+    } catch (_) {}
+  }
 
   Future<void> enableAppLock(String pin) async {
     appLockPinHash = hashAppPin(pin);
     appLockEnabled = true;
     appUnlocked = true;
+    appLockFailedAttempts = 0;
+    appLockLockoutUntilMs = 0;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('suwayomi_app_lock_enabled', true);
     await prefs.setString('suwayomi_app_lock_pin_hash', appLockPinHash);
+    await prefs.remove('suwayomi_app_lock_failed_attempts');
+    await prefs.remove('suwayomi_app_lock_lockout_until_ms');
     notifyListeners();
   }
 
@@ -2466,19 +2665,83 @@ class SuwayomiService extends ChangeNotifier {
     appLockEnabled = false;
     appLockPinHash = '';
     appUnlocked = true;
+    appLockFailedAttempts = 0;
+    appLockLockoutUntilMs = 0;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('suwayomi_app_lock_enabled', false);
     await prefs.remove('suwayomi_app_lock_pin_hash');
+    await prefs.remove('suwayomi_app_lock_failed_attempts');
+    await prefs.remove('suwayomi_app_lock_lockout_until_ms');
     notifyListeners();
   }
 
   bool verifyAppLockPin(String pin) {
-    if (appLockPinHash.isEmpty) return false;
-    return hashAppPin(pin) == appLockPinHash;
+    final stored = appLockPinHash;
+    if (stored.isEmpty) return false;
+    if (stored.startsWith('$_pbkdf2Prefix\$')) {
+      final parts = stored.split('\$');
+      if (parts.length != 4) return false;
+      final iterations = int.tryParse(parts[1]);
+      if (iterations == null || iterations <= 0) return false;
+      try {
+        final salt = base64Decode(parts[2]);
+        final expectedHash = base64Decode(parts[3]);
+        if (salt.isEmpty || expectedHash.isEmpty) return false;
+        final actual = _pbkdf2HmacSha256(
+          password: utf8.encode(pin),
+          salt: salt,
+          iterations: iterations,
+          keyLength: expectedHash.length,
+        );
+        return _constantTimeEquals(
+          base64Encode(actual),
+          base64Encode(expectedHash),
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+    return _constantTimeEquals(_legacyHashAppPin(pin), stored);
+  }
+
+  Future<void> _upgradeLegacyAppPinIfNeeded(String pin) async {
+    final previousHash = appLockPinHash;
+    if (!previousHash.startsWith('$_pbkdf2Prefix\$')) {
+      final upgraded = hashAppPin(pin);
+      if (appLockPinHash != previousHash || !appLockEnabled) return;
+      appLockPinHash = upgraded;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (appLockPinHash != upgraded || !appLockEnabled) return;
+        await prefs.setString('suwayomi_app_lock_pin_hash', upgraded);
+      } catch (_) {}
+    }
   }
 
   bool unlockAppWithPin(String pin) {
-    if (!verifyAppLockPin(pin)) return false;
+    if (isAppLockLockedOut) return false;
+    if (!verifyAppLockPin(pin)) {
+      appLockFailedAttempts++;
+      int cooldownSeconds = 0;
+      if (appLockFailedAttempts >= 10) {
+        cooldownSeconds = 60;
+      } else if (appLockFailedAttempts >= 7) {
+        cooldownSeconds = 30;
+      } else if (appLockFailedAttempts >= 5) {
+        cooldownSeconds = 10;
+      }
+      if (cooldownSeconds > 0) {
+        appLockLockoutUntilMs =
+            DateTime.now().millisecondsSinceEpoch + cooldownSeconds * 1000;
+      }
+      unawaited(_persistAppLockFailureState());
+      notifyListeners();
+      return false;
+    }
+    unawaited(_upgradeLegacyAppPinIfNeeded(pin));
+    appLockFailedAttempts = 0;
+    appLockLockoutUntilMs = 0;
+    unawaited(_persistAppLockFailureState());
     appUnlocked = true;
     notifyListeners();
     return true;
@@ -2522,7 +2785,14 @@ class SuwayomiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_webdav_url', webdavUrl);
     await prefs.setString('suwayomi_webdav_username', webdavUsername);
-    await prefs.setString('suwayomi_webdav_password', webdavPassword);
+    if (webdavPassword.isEmpty) {
+      await prefs.remove('suwayomi_webdav_password');
+    } else {
+      await prefs.setString(
+        'suwayomi_webdav_password',
+        _encodeLocalSecret(webdavPassword),
+      );
+    }
     await prefs.setString('suwayomi_webdav_folder', webdavFolder);
     await prefs.setInt('suwayomi_webdav_sync_hours', webdavAutoSyncHours);
     await prefs.setBool('suwayomi_webdav_show_progress', webdavShowProgress);
@@ -2593,11 +2863,20 @@ class SuwayomiService extends ChangeNotifier {
         .listSync()
         .whereType<File>()
         .where((f) => autoName.hasMatch(p.basename(f.path)))
+        .map((f) {
+          DateTime modified;
+          try {
+            modified = f.statSync().modified;
+          } catch (_) {
+            modified = DateTime.fromMillisecondsSinceEpoch(0);
+          }
+          return (file: f, modified: modified);
+        })
         .toList()
-      ..sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
-    for (final old in files.skip(5)) {
+      ..sort((a, b) => b.modified.compareTo(a.modified));
+    for (final entry in files.skip(5)) {
       try {
-        await old.delete();
+        await entry.file.delete();
       } catch (_) {}
     }
     lastAutoBackupMs = now.millisecondsSinceEpoch;
@@ -2750,22 +3029,65 @@ class SuwayomiService extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _scheduleDownloadFinishedNotification() {
+  int _countVisibleFinishedChapters(List<int> finishedChapterIds) {
+    if (finishedChapterIds.isEmpty) return 0;
+    if (showHiddenLocked) return finishedChapterIds.length;
+    var visible = 0;
+    for (final chId in finishedChapterIds) {
+      final queueItem = downloadItemForChapter(chId);
+      if (queueItem != null) {
+        if (!isMangaHiddenLocked(queueItem.mangaId)) visible++;
+        continue;
+      }
+      final downloaded =
+          downloadedChapters.where((c) => c.id == chId).firstOrNull;
+      if (downloaded != null) {
+        if (!isMangaHiddenLocked(downloaded.mangaId, downloaded.manga)) {
+          visible++;
+        }
+        continue;
+      }
+      // Without manga metadata we cannot prove visibility when hidden categories exist.
+      if (hiddenCategoryIds.isEmpty) {
+        visible++;
+      }
+    }
+    return visible;
+  }
+
+  void _scheduleDownloadFinishedNotification({int finishedCount = 1}) {
     if (!Platform.isWindows || !downloadNotifyOnComplete) return;
-    _pendingDownloadFinishedCount++;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    if (finishedCount > 0) {
+      _pendingDownloadFinishedCount += finishedCount;
+    }
     _downloadCompleteNotifyTimer?.cancel();
     _downloadCompleteNotifyTimer = Timer(const Duration(seconds: 3), () {
+      _downloadCompleteNotifyTimer = null;
       final count = _pendingDownloadFinishedCount;
       _pendingDownloadFinishedCount = 0;
-      if (count <= 0 || !downloadNotifyOnComplete) return;
-      final remaining = downloadQueue
-          .where((item) =>
-              item.state.toUpperCase() != 'ERROR' &&
-              !isMangaHiddenLocked(item.mangaId))
-          .length;
-      final body = remaining == 0
-          ? '已完成 $count 个章节下载'
-          : '已完成 $count 个章节下载，队列剩余 $remaining 项';
+      if (_disposed ||
+          !_isSessionCurrent(epoch, activeClient) ||
+          !downloadNotifyOnComplete) {
+        return;
+      }
+      if (!hideNotificationContent && count <= 0) {
+        return;
+      }
+      final String body;
+      if (hideNotificationContent) {
+        body = '下载任务已完成';
+      } else {
+        final remaining = downloadQueue
+            .where((item) =>
+                item.state.toUpperCase() != 'ERROR' &&
+                !isMangaHiddenLocked(item.mangaId))
+            .length;
+        body = remaining == 0
+            ? '已完成 $count 个章节下载'
+            : '已完成 $count 个章节下载，队列剩余 $remaining 项';
+      }
       unawaited(SuwayomiWinNotify.show(title: 'Yomihime 下载', body: body));
     });
   }
@@ -2957,6 +3279,8 @@ class SuwayomiService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _cancelSessionBackgroundWork();
+    _client?.close();
+    _client = null;
     super.dispose();
   }
 }

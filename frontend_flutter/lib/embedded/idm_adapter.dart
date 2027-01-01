@@ -24,17 +24,20 @@ typedef ExternalProcessStarter = Future<int> Function(
 /// Default [ExternalProcessStarter] that never invokes a shell.
 Future<int> defaultExternalProcessStarter(
   String executable,
-  List<String> arguments,
-) async {
+  List<String> arguments, {
+  Duration timeout = const Duration(seconds: 2),
+}) async {
   final process = await Process.start(
     executable,
     arguments,
     runInShell: false,
   );
+  unawaited(process.stdin.close().catchError((_) {}));
   // Drain stdio streams so child output cannot stall the process on full pipes.
   unawaited(process.stdout.drain<void>().catchError((_) {}));
   unawaited(process.stderr.drain<void>().catchError((_) {}));
-  return process.exitCode;
+  // GUI downloaders like IDMan.exe can stay running after accepting a queued item.
+  return process.exitCode.timeout(timeout, onTimeout: () => 0);
 }
 
 /// A single candidate page/file for external downloading.
@@ -235,6 +238,15 @@ class IdmDownloadAdapter implements ExternalDownloaderAdapter {
     final trimmed = path.trim();
     if (trimmed.isEmpty) {
       return (ok: false, error: '下载器可执行文件路径不能为空');
+    }
+    if (!p.isAbsolute(trimmed)) {
+      return (ok: false, error: '下载器可执行文件必须使用绝对路径');
+    }
+    if (trimmed.startsWith(r'\\') || trimmed.startsWith('//')) {
+      return (ok: false, error: '不支持网络共享或设备路径作为下载器可执行文件');
+    }
+    if (p.extension(trimmed).toLowerCase() != '.exe') {
+      return (ok: false, error: '下载器可执行文件必须为 .exe 文件');
     }
     final type = FileSystemEntity.typeSync(trimmed, followLinks: true);
     if (type == FileSystemEntityType.notFound) {

@@ -16,17 +16,22 @@ class ListenVolumeController{
 
   void listenVolumeChange(){
     if(!supportsVolumeKeyListener)  return;
-    _streamSubscription = channel.receiveBroadcastStream().listen((event) {
-      if(event == 1){
-        whenUp();
-      }else if(event==2){
-        whenDown();
-      }
-    });
+    _streamSubscription?.cancel();
+    _streamSubscription = channel.receiveBroadcastStream().listen(
+      (event) {
+        if (event == 1) {
+          whenUp();
+        } else if (event == 2) {
+          whenDown();
+        }
+      },
+      onError: (_) {},
+    );
   }
 
   void stop(){
     if(!supportsVolumeKeyListener)  return;
     _streamSubscription?.cancel();
+    _streamSubscription = null;
   }
 }

@@ -19,6 +19,8 @@ class _Client extends SuwayomiClient {
   _Client() : super(baseUrl: 'http://localhost');
   int completions = 0;
   int tracks = 0;
+  int trackerQueries = 0;
+  Completer<void>? holdTrackers;
   final deleted = <int>[];
   Completer<SuwayomiChapter>? response;
   bool fail = false;
@@ -88,6 +90,8 @@ class _Client extends SuwayomiClient {
       };
     }
     if (query.contains('MangaTrackProgress')) {
+      trackerQueries++;
+      await holdTrackers?.future;
       return {
         'manga': {
           'trackRecords': {
@@ -127,12 +131,36 @@ void main() {
       ..downloadedChapters = [chapter]
       ..downloadAutoDeleteMode = 1
       ..downloadAllowDeleteBookmarked = false
+      ..trackingSyncEnabled = true
       ..trackAutoSyncAfterRead = true;
     data = SuwayomiReadingData(
       manga: SuwayomiManga.fromJson({'id': 7}, (path) => path ?? ''),
       chapters: [chapter],
     );
   });
+
+  test('disabled tracking does not query or publish progress', () async {
+    service.trackingSyncEnabled = false;
+    await service.syncMangaTrackersProgress(7, 1);
+    expect(client.trackerQueries, 0);
+    expect(client.tracks, 0);
+  });
+
+  for (final privateMode in [false, true]) {
+    test('recheck tracking consent after query, private=$privateMode', () async {
+      client.holdTrackers = Completer<void>();
+      final pending = service.syncMangaTrackersProgress(7, 1);
+      expect(client.trackerQueries, 1);
+      if (privateMode) {
+        service.incognitoMode = true;
+      } else {
+        service.trackingSyncEnabled = false;
+      }
+      client.holdTrackers!.complete();
+      await pending;
+      expect(client.tracks, 0);
+    });
+  }
 
   testWidgets('private chapter skips sync and remains private through exit', (tester) async {
     service.incognitoMode = true;

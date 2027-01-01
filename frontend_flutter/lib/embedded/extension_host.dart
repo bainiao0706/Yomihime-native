@@ -341,13 +341,17 @@ class WorkerIpcChannel {
       {Duration drainTimeout = const Duration(seconds: 2)}) async {
     _acceptingSubRequests = false;
     if (_pendingSubs.isNotEmpty) {
-      final futures = _pendingSubs.values
-          .map((p) => p.completer.future.catchError((_) => <String, dynamic>{}))
-          .toList(growable: false);
-      try {
-        await Future.wait(futures).timeout(drainTimeout);
-      } on TimeoutException {
+      if (drainTimeout <= Duration.zero) {
         _failPendingSubs(StateError('WebView 子请求等待超时'));
+      } else {
+        final futures = _pendingSubs.values
+            .map((p) => p.completer.future.catchError((_) => <String, dynamic>{}))
+            .toList(growable: false);
+        try {
+          await Future.wait(futures).timeout(drainTimeout);
+        } on TimeoutException {
+          _failPendingSubs(StateError('WebView 子请求等待超时'));
+        }
       }
     }
     _orphanUnnumberedReplies = 0;
@@ -447,6 +451,7 @@ class ExtensionHost {
   final _lock = Lock();
   final _loaded = <String, List<JsonMap>>{};
   final _sessions = <String>{};
+  final _ephemeralWorkers = <ExtensionHost>{};
   String profile = '0';
   Process? _worker;
   String? _activeProxy;
@@ -456,9 +461,13 @@ class ExtensionHost {
   int _activeConservativeIntervalMs = 800;
   bool _activeConservativeThrottleImages = false;
   bool _workerExited = false;
+  int _abortEpoch = 0;
   WorkerIpcChannel? _ipc;
   StreamSubscription<String>? _stderrSub;
   String _diagnostic = '';
+
+  static final RegExp _profilePattern = RegExp(r'^[a-zA-Z0-9_-]+$');
+  static const int _maxWebViewsPerRequest = 8;
 
   static int clampConservativeIntervalMs(int value) => value.clamp(100, 10000);
 
@@ -558,8 +567,7 @@ class ExtensionHost {
     return requestTimeout;
   }
 
-  Future<dynamic> _send(JsonMap request,
-      {String? profileId, Duration? timeout}) async {
+  Future<void> _restartIfConfigChanged({String? profileId}) async {
     final desired = sanitizeWebViewProxy(proxyProvider?.call());
     final uaCfg = _effectiveUserAgentConfig();
     final conservative = _effectiveConservative();
@@ -571,9 +579,23 @@ class ExtensionHost {
       conservative: conservative,
       conservativeIntervalMs: conservativeIntervalMs,
       conservativeThrottleImages: conservativeThrottleImages,
+      profileId: profileId,
     )) {
       await _stop();
     }
+  }
+
+  Future<dynamic> _send(JsonMap request,
+      {String? profileId, Duration? timeout}) async {
+    final activeProfile = profileId ?? profile;
+    if (!_profilePattern.hasMatch(activeProfile)) {
+      throw ArgumentError.value(activeProfile, 'profileId', '无效的配置档 ID');
+    }
+    final desired = sanitizeWebViewProxy(proxyProvider?.call());
+    final uaCfg = _effectiveUserAgentConfig();
+    final conservative = _effectiveConservative();
+    final conservativeIntervalMs = _effectiveConservativeIntervalMs();
+    final conservativeThrottleImages = _effectiveConservativeThrottleImages();
     if (_worker == null) {
       final java = p.join(bundle, 'jre', 'bin', 'java.exe');
       if (!File(java).existsSync()) {
@@ -581,6 +603,7 @@ class ExtensionHost {
       }
       await home.create(recursive: true);
       _diagnostic = '';
+      final spawnEpoch = _abortEpoch;
       final worker = await Process.start(
           java,
           buildJvmArgs(
@@ -592,6 +615,14 @@ class ExtensionHost {
           ),
           workingDirectory: home.path,
           mode: ProcessStartMode.normal);
+      if (_abortEpoch != spawnEpoch) {
+        try {
+          await worker.stdin.close().timeout(const Duration(seconds: 1));
+        } catch (_) {}
+        await _terminateProcessTree(worker);
+        throw StateError('图源运行时已被中止');
+      }
+      unawaited(worker.stdin.done.catchError((_) {}));
       _worker = worker;
       _activeProxy = desired;
       _activeUa = uaCfg.ua;
@@ -632,7 +663,6 @@ class ExtensionHost {
       );
     }
     final ipc = _ipc!;
-    final activeProfile = profileId ?? profile;
     late JsonMap reply;
     final views = <int, SourceBrowser>{};
     try {
@@ -679,6 +709,12 @@ class ExtensionHost {
         final ack = <String, dynamic>{};
         ipc.beginWebAction();
         try {
+          if (!views.containsKey(viewId) &&
+              views.length >= _maxWebViewsPerRequest) {
+            throw StateError(
+              '单次请求创建的 WebView 数量超过上限 ($_maxWebViewsPerRequest)',
+            );
+          }
           final view = views.putIfAbsent(
             viewId,
             () => SourceBrowser(
@@ -826,8 +862,11 @@ class ExtensionHost {
           }
 
           final webAction = reply['web'] as String?;
-          ack['result'] =
-              await runWebAction().timeout(const Duration(seconds: 22));
+          final actionRemaining = remainingTimeout();
+          final actionTimeout = actionRemaining < const Duration(seconds: 22)
+              ? actionRemaining
+              : const Duration(seconds: 22);
+          ack['result'] = await runWebAction().timeout(actionTimeout);
           if ((webAction == 'load' ||
                   webAction == 'reload' ||
                   webAction == 'loadData' ||
@@ -859,7 +898,13 @@ class ExtensionHost {
         } catch (e) {
           ack['error'] = e.toString();
         } finally {
-          await ipc.endWebAction();
+          final remainingForDrain = effectiveTimeout - watch.elapsed;
+          final drainTimeout = remainingForDrain <= Duration.zero
+              ? Duration.zero
+              : (remainingForDrain < const Duration(seconds: 2)
+                  ? remainingForDrain
+                  : const Duration(seconds: 2));
+          await ipc.endWebAction(drainTimeout: drainTimeout);
         }
         await ipc.write(ack, timeout: remainingTimeout());
       }
@@ -895,93 +940,86 @@ class ExtensionHost {
   }
 
   Future<String> ping() => _lock.synchronized(() async {
-        if (_worker != null && _workerExited) {
-          await _stop();
-        }
+        await _restartIfConfigChanged();
         return await _send({'op': 'ping'}) as String;
       });
 
-  Future<JsonMap> signature(String path) => _lock.synchronized(() async {
-        // Inspect signatures in an isolated worker session and release locks immediately.
-        await _stop();
-        try {
-          final result = await _send({'op': 'signature', 'path': path});
-          if (result is! JsonMap) {
-            throw const FormatException('插件签名检查返回无效数据');
-          }
-          return result;
-        } finally {
-          await _stop();
+  Future<T> _runInEphemeralWorker<T>(
+    Future<T> Function(ExtensionHost ephemeral) work,
+  ) async {
+    final ephemeral = ExtensionHost(
+      home,
+      bundle: bundle,
+      requestTimeout: requestTimeout,
+      proxyProvider: proxyProvider,
+      userAgentProvider: userAgentProvider,
+      conservativeProvider: conservativeProvider,
+      conservativeIntervalMsProvider: conservativeIntervalMsProvider,
+      conservativeThrottleImagesProvider: conservativeThrottleImagesProvider,
+      onDiagnostic: onDiagnostic,
+    );
+    _ephemeralWorkers.add(ephemeral);
+    try {
+      return await work(ephemeral);
+    } finally {
+      _ephemeralWorkers.remove(ephemeral);
+      await ephemeral._stop();
+    }
+  }
+
+  Future<JsonMap> signature(String path) => _runInEphemeralWorker((host) async {
+        // Inspect signatures in an isolated worker session without disturbing active downloads.
+        final result = await host._send({'op': 'signature', 'path': path});
+        if (result is! JsonMap) {
+          throw const FormatException('插件签名检查返回无效数据');
         }
+        return result;
       });
 
-  Future<JsonMap> readBackup(String path) => _lock.synchronized(() async {
+  Future<JsonMap> readBackup(String path) =>
+      _runInEphemeralWorker((host) async {
         // Never expose the backup to an extension loaded in a previous session.
-        await _stop();
-        try {
-          return await _send({'op': 'backup', 'path': path}) as JsonMap;
-        } finally {
-          await _stop();
-        }
+        return await host._send({'op': 'backup', 'path': path}) as JsonMap;
       });
 
   Future<List<JsonMap>> readProtoRepo(String path) =>
-      _lock.synchronized(() async {
-        await _stop();
-        try {
-          final result = await _send({'op': 'proto_repo', 'path': path});
-          if (result is! List) {
-            throw const FormatException('插件仓库解析返回无效数据');
-          }
-          return result.cast<JsonMap>();
-        } finally {
-          await _stop();
+      _runInEphemeralWorker((host) async {
+        final result = await host._send({'op': 'proto_repo', 'path': path});
+        if (result is! List) {
+          throw const FormatException('插件仓库解析返回无效数据');
         }
+        return result.cast<JsonMap>();
       });
 
-  Future<JsonMap> inspectMeta(String path) => _lock.synchronized(() async {
-        await _stop();
-        try {
-          final result = await _send({'op': 'meta', 'path': path});
-          if (result is! JsonMap) {
-            throw const FormatException('插件元数据检查返回无效数据');
-          }
-          return result;
-        } finally {
-          await _stop();
+  Future<JsonMap> inspectMeta(String path) =>
+      _runInEphemeralWorker((host) async {
+        final result = await host._send({'op': 'meta', 'path': path});
+        if (result is! JsonMap) {
+          throw const FormatException('插件元数据检查返回无效数据');
         }
+        return result;
       });
 
   Future<int> writeBackup(String path, JsonMap data) =>
-      _lock.synchronized(() async {
-        // Export in an isolated worker session and release locks immediately.
-        await _stop();
-        try {
-          return await _send({'op': 'export_backup', 'path': path, 'data': data})
-              as int;
-        } finally {
-          await _stop();
-        }
+      _runInEphemeralWorker((host) async {
+        // Export in an isolated worker session without disturbing active downloads.
+        return await host
+            ._send({'op': 'export_backup', 'path': path, 'data': data}) as int;
       });
 
   Future<JsonMap> inspect(String jar,
           {String? apk, String? runtime, JsonMap? entry}) =>
-      _lock.synchronized(() async {
-        await _stop();
-        try {
-          if (apk != null) {
-            await _send({'op': 'convert', 'apk': apk, 'jar': jar});
-          }
-          if (runtime != null) await _load(runtime);
-          return parseLoadReport(await _send({
-            'op': 'load',
-            'detailed': true,
-            'jar': jar,
-            if (entry != null) ...{'pkg': entry['pkg'], 'code': entry['code']}
-          }));
-        } finally {
-          await _stop();
+      _runInEphemeralWorker((host) async {
+        if (apk != null) {
+          await host._send({'op': 'convert', 'apk': apk, 'jar': jar});
         }
+        if (runtime != null) await host._load(runtime);
+        return parseLoadReport(await host._send({
+          'op': 'load',
+          'detailed': true,
+          'jar': jar,
+          if (entry != null) ...{'pkg': entry['pkg'], 'code': entry['code']}
+        }));
       });
 
   /// Preserves the base [request] signature so test subclasses stay compatible,
@@ -1005,6 +1043,10 @@ class ExtensionHost {
   /// Aborts the currently running worker process immediately without waiting
   /// on [_lock], allowing hung IPC reads to unwind promptly.
   void abortInFlight() {
+    _abortEpoch++;
+    for (final ephemeral in _ephemeralWorkers.toList(growable: false)) {
+      ephemeral.abortInFlight();
+    }
     final process = _worker;
     if (process == null) return;
     _workerExited = true;
@@ -1029,21 +1071,10 @@ class ExtensionHost {
     }
 
     return _lock.synchronized(() async {
-      final desired = sanitizeWebViewProxy(proxyProvider?.call());
-      final uaCfg = _effectiveUserAgentConfig();
-      final conservative = _effectiveConservative();
-      final conservativeIntervalMs = _effectiveConservativeIntervalMs();
-      final conservativeThrottleImages = _effectiveConservativeThrottleImages();
-      if (shouldRestartWorker(
-        desiredProxy: desired,
-        uaConfig: uaCfg,
-        conservative: conservative,
-        conservativeIntervalMs: conservativeIntervalMs,
-        conservativeThrottleImages: conservativeThrottleImages,
-        profileId: profileId,
-      )) {
-        await _stop();
+      if (!_profilePattern.hasMatch(profileId)) {
+        throw ArgumentError.value(profileId, 'profileId', '无效的配置档 ID');
       }
+      await _restartIfConfigChanged(profileId: profileId);
       profile = profileId;
       if (runtime != null && runtime != jar) {
         await _load(runtime, timeout: remainingTimeout());
@@ -1080,7 +1111,9 @@ class ExtensionHost {
     _stderrSub = null;
     try {
       if (process != null) {
-        unawaited(process.stdin.close().catchError((_) {}));
+        try {
+          await process.stdin.close().timeout(const Duration(seconds: 1));
+        } catch (_) {}
         // Windows locks plugin JARs while a class loader still owns them.
         try {
           await process.exitCode.timeout(const Duration(seconds: 3));
@@ -1095,9 +1128,15 @@ class ExtensionHost {
       }
     } finally {
       if (ipc != null) {
-        unawaited(ipc.close().catchError((_) {}));
+        try {
+          await ipc.close().timeout(const Duration(seconds: 2));
+        } catch (_) {}
       }
-      unawaited(stderrSub?.cancel().catchError((_) {}));
+      if (stderrSub != null) {
+        try {
+          await stderrSub.cancel().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+      }
     }
   }
 
@@ -1180,6 +1219,7 @@ class ExtensionHost {
     required int maxGlobalImages,
   }) =>
       _lock.synchronized(() async {
+        await _restartIfConfigChanged();
         _ensureWorkerBinaryAvailable('dlSetLimits');
         final result = await _send({
           'op': 'dlSetLimits',
@@ -1196,6 +1236,10 @@ class ExtensionHost {
     required List<JsonMap> pages,
     required int maxChapters,
     required int maxGlobalImages,
+    String? jar,
+    String? runtime,
+    JsonMap? Function()? session,
+    String profileId = '0',
   }) {
     final trimmedSource = source.trim();
     final trimmedTaskId = taskId.trim();
@@ -1215,8 +1259,29 @@ class ExtensionHost {
         ArgumentError.value(outputDir, 'outputDir', '输出目录不能为空'),
       );
     }
+    if (!_profilePattern.hasMatch(profileId)) {
+      return Future<JsonMap>.error(
+        ArgumentError.value(profileId, 'profileId', '无效的配置档 ID'),
+      );
+    }
     return _lock.synchronized(() async {
+      await _restartIfConfigChanged(profileId: profileId);
+      profile = profileId;
       _ensureWorkerBinaryAvailable('dlEnqueue');
+      if (runtime != null && runtime != jar) {
+        await _load(runtime);
+      }
+      if (jar != null && jar.isNotEmpty) {
+        await _load(jar);
+      }
+      if (!_sessions.contains(trimmedSource) && session != null) {
+        final state = session();
+        if (state != null) {
+          await _send({...state, 'op': 'session', 'source': trimmedSource},
+              profileId: profileId);
+        }
+        _sessions.add(trimmedSource);
+      }
       final result = await _send({
         'op': 'dlEnqueue',
         'source': trimmedSource,
@@ -1225,7 +1290,7 @@ class ExtensionHost {
         'pages': pages,
         'maxChapters': maxChapters,
         'maxGlobalImages': maxGlobalImages,
-      });
+      }, profileId: profileId);
       return _expectJsonMapReply(
         result,
         op: 'dlEnqueue',
@@ -1243,7 +1308,13 @@ class ExtensionHost {
       );
     }
     return _lock.synchronized(() async {
-      _ensureWorkerBinaryAvailable('dlStatus');
+      await _restartIfConfigChanged();
+      if (_worker == null || _workerExited) {
+        return <String, dynamic>{
+          'taskId': trimmedTaskId,
+          'state': 'not_found',
+        };
+      }
       final result = await _send({
         'op': 'dlStatus',
         'taskId': trimmedTaskId,
@@ -1264,7 +1335,13 @@ class ExtensionHost {
       );
     }
     return _lock.synchronized(() async {
-      _ensureWorkerBinaryAvailable('dlCancel');
+      await _restartIfConfigChanged();
+      if (_worker == null || _workerExited) {
+        return <String, dynamic>{
+          'taskId': trimmedTaskId,
+          'state': 'not_found',
+        };
+      }
       final result = await _send({
         'op': 'dlCancel',
         'taskId': trimmedTaskId,
@@ -1277,5 +1354,14 @@ class ExtensionHost {
     });
   }
 
-  Future<void> close() => _lock.synchronized(_stop);
+  Future<void> close() async {
+    final ephemerals = _ephemeralWorkers.toList(growable: false);
+    for (final ephemeral in ephemerals) {
+      ephemeral.abortInFlight();
+    }
+    await _lock.synchronized(_stop);
+    for (final ephemeral in ephemerals) {
+      await ephemeral.close().catchError((_) {});
+    }
+  }
 }

@@ -4,25 +4,23 @@ import 'package:path_provider/path_provider.dart';
 
 /// 清除长期未使用的缓存
 Future<void> _autoClearCache(String cachePath) async{
-  var imageCachePath = Directory("$cachePath${Platform.pathSeparator}imageCache");
-  var networkCachePath = Directory("$cachePath${Platform.pathSeparator}cachedNetwork");
-  var time = DateTime.now();
-  if(imageCachePath.existsSync()){
-    for(var file in imageCachePath.listSync()){
-      if(file is File){
-        if(time.millisecondsSinceEpoch - file.lastAccessedSync().millisecondsSinceEpoch > 604800000){
-          file.deleteSync();
+  final thresholdMs = DateTime.now().millisecondsSinceEpoch - 604800000;
+  for (final dirName in const ['imageCache', 'cachedNetwork']) {
+    final dir = Directory("$cachePath${Platform.pathSeparator}$dirName");
+    if (!dir.existsSync()) continue;
+    try {
+      for (final file in dir.listSync(followLinks: false)) {
+        if (file is! File) continue;
+        try {
+          if (file.lastAccessedSync().millisecondsSinceEpoch < thresholdMs) {
+            file.deleteSync();
+          }
+        } catch (_) {
+          // Skip files that are locked or removed concurrently.
         }
       }
-    }
-  }
-  if(networkCachePath.existsSync()){
-    for(var file in networkCachePath.listSync()){
-      if(file is File){
-        if(time.millisecondsSinceEpoch - file.lastAccessedSync().millisecondsSinceEpoch > 604800000){
-          file.deleteSync();
-        }
-      }
+    } catch (_) {
+      // Skip unreadable cache directories.
     }
   }
 }

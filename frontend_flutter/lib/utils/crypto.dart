@@ -35,7 +35,6 @@ String generateBangumiMirrorSearchSignature({
 }
 
 Future<String> calculateFileHash(File file) async {
-  final bytes = await file.readAsBytes();
-  final digest = sha256.convert(bytes);
+  final digest = await sha256.bind(file.openRead()).first;
   return digest.toString();
 }

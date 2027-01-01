@@ -32,6 +32,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.textclassifier.TextClassifier
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
@@ -111,11 +112,17 @@ import java.awt.Rectangle
 import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
+import java.lang.reflect.Modifier
 import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JPanel
 import kotlin.io.encoding.Base64
 import kotlin.math.min
@@ -128,23 +135,35 @@ class KcefWebViewProvider(
     private val view: WebView,
 ) : WebViewProvider {
     private val settings = KcefWebSettings()
-    private var viewClient = WebViewClient()
-    private var chromeClient = WebChromeClient()
+    @Volatile private var viewClient = WebViewClient()
+    @Volatile private var chromeClient = WebChromeClient()
     private val renderHandler = RenderHandler()
     private val profile = Profile("default", this)
-    private val urlHttpMapping: MutableMap<String, String> = mutableMapOf()
-    private val mappings: MutableList<FunctionMapping> = mutableListOf()
-    private val webMessageMappings: MutableMap<Pair<String, String>, WebMessageMapping> = mutableMapOf()
-    private val documentScripts: MutableMap<Int, InjectedScript> = mutableMapOf()
-    private val frameIdentifierMapping: MutableMap<String, String> = mutableMapOf()
-    private val worldMapping: MutableMap<Pair<String, String>, Int> = mutableMapOf()
-    private val originMatchedHeaders: MutableMap<HeaderValuePair, LinkedHashSet<String>> = mutableMapOf()
-    private var initialRequestData: InitialRequestData? = null
-    private var documentScriptIdCounter = 1
+    private val urlHttpMapping: MutableMap<String, String> = ConcurrentHashMap()
+    private val mappings: MutableList<FunctionMapping> = CopyOnWriteArrayList()
+    private val webMessageMappings: MutableMap<Pair<String, String>, WebMessageMapping> = ConcurrentHashMap()
+    private val documentScripts: MutableMap<Int, InjectedScript> = ConcurrentHashMap()
+    private val frameIdentifierMapping: MutableMap<String, String> = ConcurrentHashMap()
+    private val worldMapping: MutableMap<Pair<String, String>, Int> = ConcurrentHashMap()
+    private val originMatchedHeaders: MutableMap<HeaderValuePair, MutableSet<String>> = ConcurrentHashMap()
+    @Volatile private var initialRequestData: InitialRequestData? = null
+    private val documentScriptIdCounter = AtomicInteger(1)
 
-    private var kcefClient: CefClient? = null
-    private var browser: CefBrowser? = null
-    private val initLatch = CountDownLatch(1)
+    private val lifecycleLock = Any()
+    private val kcefClientRef = AtomicReference<CefClient?>(null)
+    private val browserRef = AtomicReference<CefBrowser?>(null)
+    @Volatile private var initLatch = CountDownLatch(1)
+
+    private var kcefClient: CefClient?
+        get() = kcefClientRef.get()
+        set(value) = kcefClientRef.set(value)
+
+    private var browser: CefBrowser?
+        get() = browserRef.get()
+        set(value) = browserRef.set(value)
+
+    private fun requireBrowser(): CefBrowser =
+        browserRef.get() ?: throw IllegalStateException("KcefWebViewProvider browser is not initialized or already destroyed")
 
     private val handler = Handler(view.webViewLooper)
 
@@ -162,6 +181,39 @@ class KcefWebViewProvider(
         const val PAGE_WORLD_NAME = ""
 
         private const val PRELOAD_PAGE = "about:blank#suwayomipreloadingpage"
+        private const val MAX_WEB_RESPONSE_BYTES = 16 * 1024 * 1024
+        private const val INIT_TIMEOUT_SECONDS = 30L
+        private val SAFE_JS_INTERFACE_NAME = Regex("^[A-Za-z_$][A-Za-z0-9_$]*$")
+        private val FORBIDDEN_JS_INTERFACE_NAMES = setOf(
+            "__proto__",
+            "prototype",
+            "constructor",
+            "toString",
+            "valueOf",
+            "hasOwnProperty",
+            "window",
+            "document",
+            "location",
+            "navigator",
+            "eval",
+            "Function",
+        )
+
+        private fun extractHttpOrigin(rawUrl: String?): String? {
+            if (rawUrl.isNullOrBlank()) return null
+            val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            val defaultPort = if (scheme == "https") 443 else 80
+            val port = when (uri.port) {
+                -1 -> defaultPort
+                in 1..65535 -> uri.port
+                else -> return null
+            }
+            val formattedHost = if (':' in host && !host.startsWith('[')) "[$host]" else host
+            return "$scheme://$formattedHost:$port"
+        }
 
         private fun findHandler(): Lazy<InitBrowserHandler?> =
             runCatching { KoinPlatformTools.defaultContext().get() }.getOrNull()?.let { it.inject<InitBrowserHandler>() } ?: lazy { null }
@@ -237,19 +289,24 @@ class KcefWebViewProvider(
         DOCUMENT_END,
     }
 
-    private inner class LifeSpanHandler : CefLifeSpanHandlerAdapter() {
+    private inner class LifeSpanHandler(
+        private val readyLatch: CountDownLatch,
+    ) : CefLifeSpanHandlerAdapter() {
         override fun onAfterCreated(browser: CefBrowser) {
             backgroundScope
                 .launch(Dispatchers.IO) {
-                    runCatching {
-                        val res = browser.devToolsClient.executeDevToolsMethod("Page.enable").await()
-                        Log.v(TAG, "Successfully enabled page notifications: $res")
-                    }.exceptionOrNull()?.let {
-                        Log.e(TAG, "Failed to enable page notifications", it)
+                    try {
+                        runCatching {
+                            val res = browser.devToolsClient.executeDevToolsMethod("Page.enable").await()
+                            Log.v(TAG, "Successfully enabled page notifications: $res")
+                        }.exceptionOrNull()?.let {
+                            Log.e(TAG, "Failed to enable page notifications", it)
+                        }
+                        injectDocumentStartScripts()
+                        setUserAgent()
+                    } finally {
+                        readyLatch.countDown()
                     }
-                    injectDocumentStartScripts()
-                    setUserAgent()
-                    initLatch.countDown()
                 }
         }
 
@@ -477,6 +534,18 @@ class KcefWebViewProvider(
             persistent: Boolean,
             callback: CefQueryCallback,
         ): Boolean {
+            if (!frame.isMain) {
+                Log.w(TAG, "Rejected JS bridge call from non-main frame: ${frame.url}")
+                callback.failure(0, "JS bridge is restricted to main frame")
+                return true
+            }
+            val browserOrigin = extractHttpOrigin(browser.url)
+            val frameOrigin = extractHttpOrigin(frame.url)
+            if (browserOrigin == null || frameOrigin == null || browserOrigin != frameOrigin) {
+                Log.w(TAG, "Rejected JS bridge call from disallowed origin: frame=${frame.url} browser=${browser.url}")
+                callback.failure(0, "Origin not allowed")
+                return true
+            }
             val invoke =
                 try {
                     Json.decodeFromString<FunctionCall>(request)
@@ -484,6 +553,12 @@ class KcefWebViewProvider(
                     Log.w(TAG, "Invalid request received $e")
                     return false
                 }
+            if (!SAFE_JS_INTERFACE_NAME.matches(invoke.interfaceName) ||
+                !SAFE_JS_INTERFACE_NAME.matches(invoke.functionName)
+            ) {
+                callback.failure(0, "Invalid interface or method name")
+                return true
+            }
             // TODO: Use a map
             mappings
                 .find {
@@ -640,10 +715,20 @@ class KcefWebViewProvider(
         ): Boolean {
             Log.v(TAG, "Handling request from client's response for ${request.url}")
             try {
-                resolvedData = webResponse.data?.readAllBytes() ?: byteArrayOf()
-                Log.v(TAG, "Resolved client response for ${resolvedData?.size} bytes")
+                val bytes =
+                    webResponse.data?.use { stream ->
+                        stream.readNBytes(MAX_WEB_RESPONSE_BYTES + 1)
+                    } ?: byteArrayOf()
+                if (bytes.size > MAX_WEB_RESPONSE_BYTES) {
+                    Log.w(TAG, "Client response for ${request.url} exceeds $MAX_WEB_RESPONSE_BYTES byte limit")
+                    resolvedData = byteArrayOf()
+                } else {
+                    resolvedData = bytes
+                    Log.v(TAG, "Resolved client response for ${resolvedData?.size} bytes")
+                }
             } catch (e: IOException) {
                 Log.w(TAG, "Failed to read client data", e)
+                resolvedData = byteArrayOf()
             }
             callback.Continue()
             return true
@@ -804,43 +889,55 @@ class KcefWebViewProvider(
         privateBrowsing: Boolean,
     ) {
         Log.v(TAG, "KcefWebViewProvider: initialize")
-        destroy()
-        kcefClient =
-            runBlocking {
-                CefHelper.createClient().apply {
-                    addLifeSpanHandler(LifeSpanHandler())
-                    addDisplayHandler(DisplayHandler())
-                    addLoadHandler(LoadHandler())
-                    addRequestHandler(RequestHandler())
-                    addPermissionHandler(PermissionHandler())
+        val latch: CountDownLatch
+        synchronized(lifecycleLock) {
+            destroy()
+            latch = CountDownLatch(1)
+            initLatch = latch
+            val client =
+                runBlocking {
+                    CefHelper.createClient().apply {
+                        addLifeSpanHandler(LifeSpanHandler(latch))
+                        addDisplayHandler(DisplayHandler())
+                        addLoadHandler(LoadHandler())
+                        addRequestHandler(RequestHandler())
+                        addPermissionHandler(PermissionHandler())
 
-                    val config = CefMessageRouter.CefMessageRouterConfig()
-                    config.jsQueryFunction = QUERY_FN
-                    config.jsCancelFunction = QUERY_CANCEL_FN
-                    addMessageRouter(CefMessageRouter.create(config, MessageRouterHandler()))
-                    val messageConfig = CefMessageRouter.CefMessageRouterConfig()
-                    messageConfig.jsQueryFunction = WEBMESSAGE_FN
-                    messageConfig.jsCancelFunction = WEBMESSAGE_CANCEL_FN
-                    addMessageRouter(CefMessageRouter.create(messageConfig, WebMessageRouterHandler()))
+                        val config = CefMessageRouter.CefMessageRouterConfig()
+                        config.jsQueryFunction = QUERY_FN
+                        config.jsCancelFunction = QUERY_CANCEL_FN
+                        addMessageRouter(CefMessageRouter.create(config, MessageRouterHandler()))
+                        val messageConfig = CefMessageRouter.CefMessageRouterConfig()
+                        messageConfig.jsQueryFunction = WEBMESSAGE_FN
+                        messageConfig.jsCancelFunction = WEBMESSAGE_CANCEL_FN
+                        addMessageRouter(CefMessageRouter.create(messageConfig, WebMessageRouterHandler()))
+                    }
                 }
-            }
-        initHandler?.init(this)
+            kcefClient = client
+            initHandler?.init(this)
 
-        browser =
-            kcefClient!!
-                .createBrowser(
-                    PRELOAD_PAGE,
-                    CefRendering.CefRenderingWithHandler(renderHandler, JPanel()),
-                    false,
-                ).apply {
-                    // NOTE: Without this, we don't seem to be receiving any events
-                    createImmediately()
-                }
-        initLatch.await()
+            browser =
+                client
+                    .createBrowser(
+                        PRELOAD_PAGE,
+                        CefRendering.CefRenderingWithHandler(renderHandler, JPanel()),
+                        false,
+                    ).apply {
+                        // NOTE: Without this, we don't seem to be receiving any events
+                        createImmediately()
+                    }
+        }
+        if (!latch.await(INIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            destroy()
+            throw IllegalStateException("Timed out waiting for CEF browser initialization after ${INIT_TIMEOUT_SECONDS}s")
+        }
+        if (browserRef.get() == null) {
+            throw IllegalStateException("KcefWebViewProvider was destroyed during initialization")
+        }
     }
 
     fun getSource(getter: (String) -> Unit) {
-        browser!!.getSource(getter)
+        requireBrowser().getSource(getter)
     }
 
     // Deprecated - should never be called
@@ -880,10 +977,13 @@ class KcefWebViewProvider(
     ): Array<String> = throw RuntimeException("Stub!")
 
     override fun destroy() {
-        browser?.dispose()
-        browser = null
-        kcefClient?.dispose()
-        kcefClient = null
+        synchronized(lifecycleLock) {
+            browserRef.getAndSet(null)?.dispose()
+            kcefClientRef.getAndSet(null)?.dispose()
+            frameIdentifierMapping.clear()
+            worldMapping.clear()
+            initLatch.countDown()
+        }
     }
 
     override fun setNetworkAvailable(networkUp: Boolean): Unit = throw RuntimeException("Stub!")
@@ -959,7 +1059,7 @@ class KcefWebViewProvider(
                 }.join()
         }
         // we load the preload page here briefly to ensure isInitialLoad can properly detect this Load* call
-        browser!!.also {
+        requireBrowser().also {
             it.loadURL(PRELOAD_PAGE)
             it.stopLoad()
             it.loadURL(url)
@@ -970,7 +1070,7 @@ class KcefWebViewProvider(
         script: String,
         resultCallback: ValueCallback<String>?,
     ) {
-        browser!!.evaluateJavaScript(script.removePrefix("javascript:")) {
+        requireBrowser().evaluateJavaScript(script.removePrefix("javascript:")) {
             Log.v(TAG, "JS returned: $it")
             handler.post { resultCallback?.onReceiveValue(it) }
         }
@@ -982,7 +1082,7 @@ class KcefWebViewProvider(
         resultCallback: JavaScriptExecutionCallback,
     ) {
         val worldId = getJavaScriptWorld(worldName)
-        browser!!.evaluateJavaScript(
+        requireBrowser().evaluateJavaScript(
             script,
             worldId,
             object : JavaScriptExecutionCallback {
@@ -1003,7 +1103,7 @@ class KcefWebViewProvider(
         resultCallback: ValueCallback<String>? = null,
     ) {
         val worldId = getJavaScriptWorld(worldName)
-        browser!!.evaluateJavaScript(script, worldId) {
+        requireBrowser().evaluateJavaScript(script, worldId) {
             Log.v(TAG, "JS returned: $it")
             handler.post { resultCallback?.onReceiveValue(it) }
         }
@@ -1022,19 +1122,19 @@ class KcefWebViewProvider(
     }
 
     override fun reload() {
-        browser!!.reload()
+        requireBrowser().reload()
     }
 
-    override fun canGoBack(): Boolean = browser!!.canGoBack()
+    override fun canGoBack(): Boolean = browser?.canGoBack() ?: false
 
     override fun goBack() {
-        browser!!.goBack()
+        requireBrowser().goBack()
     }
 
-    override fun canGoForward(): Boolean = browser!!.canGoForward()
+    override fun canGoForward(): Boolean = browser?.canGoForward() ?: false
 
     override fun goForward() {
-        browser!!.goForward()
+        requireBrowser().goForward()
     }
 
     override fun canGoBackOrForward(steps: Int): Boolean = throw RuntimeException("Stub!")
@@ -1076,9 +1176,9 @@ class KcefWebViewProvider(
 
     override fun requestImageRef(msg: Message): Unit = throw RuntimeException("Stub!")
 
-    override fun getUrl(): String = browser!!.url
+    override fun getUrl(): String = browser?.url.orEmpty()
 
-    override fun getOriginalUrl(): String = browser!!.url
+    override fun getOriginalUrl(): String = browser?.url.orEmpty()
 
     override fun getTitle(): String = throw RuntimeException("Stub!")
 
@@ -1193,12 +1293,21 @@ class KcefWebViewProvider(
         obj: Any,
         interfaceName: String,
     ) {
+        require(SAFE_JS_INTERFACE_NAME.matches(interfaceName) && interfaceName !in FORBIDDEN_JS_INTERFACE_NAMES) {
+            "Invalid JavascriptInterface name: $interfaceName"
+        }
+        mappings.removeAll { it.interfaceName == interfaceName }
         val cls = obj::class
         mappings.addAll(
-            cls.declaredMemberFunctions.map {
-                // This is ridiculous, but necessary, otherwise "public final" throws
-                it.javaMethod?.isAccessible = true
-                val map = FunctionMapping(interfaceName, it.name, obj, it)
+            cls.declaredMemberFunctions.mapNotNull { fn ->
+                val jm = fn.javaMethod ?: return@mapNotNull null
+                if (!Modifier.isPublic(jm.modifiers) ||
+                    Modifier.isStatic(jm.modifiers) ||
+                    !jm.isAnnotationPresent(JavascriptInterface::class.java)
+                ) {
+                    return@mapNotNull null
+                }
+                val map = FunctionMapping(interfaceName, fn.name, obj, fn)
                 Log.v(TAG, "Exposing: ${map.toNice()}")
                 map
             },
@@ -1567,7 +1676,7 @@ class KcefWebViewProvider(
     ): ScriptHandler {
         if (allowedOrigin.any { TextUtils.isEmpty(it) }) throw Exception("allowedOriginRules can't be null or empty")
 
-        val scriptId = documentScriptIdCounter++
+        val scriptId = documentScriptIdCounter.getAndIncrement()
         documentScripts[scriptId] =
             InjectedScript(
                 script,
@@ -1622,10 +1731,11 @@ class KcefWebViewProvider(
     }
 
     @OptIn(kotlin.ExperimentalStdlibApi::class)
-    private fun getFrameId(): String =
-        frameIdentifierMapping.getOrPutIfMissing(browser!!.mainFrame.identifier) {
+    private fun getFrameId(): String {
+        val b = requireBrowser()
+        return frameIdentifierMapping.getOrPutIfMissing(b.mainFrame.identifier) {
             runBlocking {
-                val res = browser!!.devToolsClient.executeDevToolsMethod("Page.getFrameTree").await()
+                val res = b.devToolsClient.executeDevToolsMethod("Page.getFrameTree").await()
                 Json
                     .parseToJsonElement(res)
                     .jsonObject
@@ -1638,10 +1748,12 @@ class KcefWebViewProvider(
                     .content
             }
         }
+    }
 
     @OptIn(kotlin.ExperimentalStdlibApi::class)
     fun getJavaScriptWorld(name: String): Int {
         if (TextUtils.isEmpty(name)) return 0
+        val b = requireBrowser()
         val frameId = getFrameId()
         return worldMapping.getOrPutIfMissing(Pair(frameId, name)) {
             runBlocking {
@@ -1650,7 +1762,7 @@ class KcefWebViewProvider(
                         put("frameId", frameId)
                         put("worldName", name)
                     }
-                val res = browser!!.devToolsClient.executeDevToolsMethod("Page.createIsolatedWorld", args.toString()).await()
+                val res = b.devToolsClient.executeDevToolsMethod("Page.createIsolatedWorld", args.toString()).await()
                 Json
                     .parseToJsonElement(res)
                     .jsonObject
@@ -1709,7 +1821,9 @@ class KcefWebViewProvider(
         value: String,
         originRules: Set<String>,
     ) {
-        originMatchedHeaders[HeaderValuePair(name, value)] = LinkedHashSet(originRules)
+        val set = ConcurrentHashMap.newKeySet<String>()
+        set.addAll(originRules)
+        originMatchedHeaders[HeaderValuePair(name, value)] = set
     }
 
     fun addOriginMatchedHeader(
@@ -1717,7 +1831,7 @@ class KcefWebViewProvider(
         value: String,
         originRules: Set<String>,
     ) {
-        val origins = originMatchedHeaders.getOrPut(HeaderValuePair(name, value)) { linkedSetOf() }
+        val origins = originMatchedHeaders.computeIfAbsent(HeaderValuePair(name, value)) { ConcurrentHashMap.newKeySet() }
         origins.addAll(originRules)
     }
 
@@ -1856,6 +1970,7 @@ class KcefWebViewProvider(
 
     private suspend fun setUserAgent() {
         val ua = settings.userAgentString ?: return
+        val devTools = browser?.devToolsClient ?: return
         val args =
             buildJsonObject {
                 put("userAgent", ua)
@@ -1865,7 +1980,7 @@ class KcefWebViewProvider(
                 }
             }
         runCatching {
-            val res = browser!!.devToolsClient.executeDevToolsMethod("Emulation.setUserAgentOverride", args.toString()).await()
+            val res = devTools.executeDevToolsMethod("Emulation.setUserAgentOverride", args.toString()).await()
             Log.v(TAG, "Successfully set user agent: $res")
         }.exceptionOrNull()?.let {
             Log.e(TAG, "Failed to set user agent", it)

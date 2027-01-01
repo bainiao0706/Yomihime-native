@@ -16,6 +16,12 @@ class JmCommentsPageLogic extends StateController {
   int page = 1;
   var controller = TextEditingController();
 
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
   void change() {
     loading = !loading;
     update();

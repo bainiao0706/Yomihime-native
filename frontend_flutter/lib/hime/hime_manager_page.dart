@@ -73,6 +73,23 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
     );
   }
 
+  Future<void> _runRegistryAction(
+    Future<void> Function() action, {
+    String? successMessage,
+    required String failurePrefix,
+  }) async {
+    try {
+      await action();
+      if (!mounted) return;
+      if (successMessage != null) {
+        _snack(successMessage);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      _snack('$failurePrefix：$e');
+    }
+  }
+
   Future<void> _importArchive() async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -282,8 +299,12 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
       ),
     );
     if (confirmed == true) {
-      await _registry.uninstall(plugin.id, deleteData: deleteData);
-      _snack('已卸载 ${plugin.manifest.name}');
+      if (!mounted) return;
+      await _runRegistryAction(
+        () => _registry.uninstall(plugin.id, deleteData: deleteData),
+        successMessage: '已卸载 ${plugin.manifest.name}',
+        failurePrefix: '卸载失败',
+      );
     }
   }
 
@@ -395,20 +416,30 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
                 ),
                 IconButton(
                   tooltip: '上移优先级',
-                  onPressed:
-                      index > 0 ? () => _registry.moveUp(plugin.id) : null,
+                  onPressed: index > 0
+                      ? () => unawaited(_runRegistryAction(
+                            () => _registry.moveUp(plugin.id),
+                            failurePrefix: '上移优先级失败',
+                          ))
+                      : null,
                   icon: const Icon(Icons.arrow_upward),
                 ),
                 IconButton(
                   tooltip: '下移优先级',
                   onPressed: index + 1 < total
-                      ? () => _registry.moveDown(plugin.id)
+                      ? () => unawaited(_runRegistryAction(
+                            () => _registry.moveDown(plugin.id),
+                            failurePrefix: '下移优先级失败',
+                          ))
                       : null,
                   icon: const Icon(Icons.arrow_downward),
                 ),
                 Switch(
                   value: plugin.enabled,
-                  onChanged: (v) => _registry.setEnabled(plugin.id, v),
+                  onChanged: (v) => unawaited(_runRegistryAction(
+                    () => _registry.setEnabled(plugin.id, v),
+                    failurePrefix: v ? '启用插件失败' : '停用插件失败',
+                  )),
                 ),
               ],
             ),
@@ -458,8 +489,14 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
                 if (plugin.hasPreviousVersion)
                   OutlinedButton(
                     onPressed: () async {
-                      final ok = await _registry.rollback(plugin.id);
-                      _snack(ok ? '已回滚至上一版本' : '回滚失败');
+                      try {
+                        final ok = await _registry.rollback(plugin.id);
+                        if (!mounted) return;
+                        _snack(ok ? '已回滚至上一版本' : '回滚失败');
+                      } catch (e) {
+                        if (!mounted) return;
+                        _snack('回滚失败：$e');
+                      }
                     },
                     child: const Text('回滚'),
                   ),
@@ -468,10 +505,11 @@ class _HimeManagerPageState extends State<HimeManagerPage> {
                   child: const Text('调试日志'),
                 ),
                 OutlinedButton(
-                  onPressed: () async {
-                    await _registry.clearPluginData(plugin.id);
-                    _snack('已清除插件数据');
-                  },
+                  onPressed: () => unawaited(_runRegistryAction(
+                    () => _registry.clearPluginData(plugin.id),
+                    successMessage: '已清除插件数据',
+                    failurePrefix: '清除插件数据失败',
+                  )),
                   child: const Text('清除数据'),
                 ),
                 TextButton(

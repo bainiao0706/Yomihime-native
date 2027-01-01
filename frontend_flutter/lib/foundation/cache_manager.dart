@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/foundation/sqlite_connection.dart';
@@ -43,8 +45,7 @@ CacheScanResult scanCacheDirectory(
   if (dir.existsSync()) {
     for (var entity in dir.listSync(recursive: true, followLinks: false)) {
       if (entity is! File) continue;
-      var rel =
-          entity.path.substring(cachePath.length + 1).replaceAll('\\', '/');
+      var rel = p.relative(entity.path, from: cachePath).replaceAll('\\', '/');
       int length;
       DateTime modified;
       try {
@@ -140,6 +141,8 @@ class CacheManager {
 
   int _writesSinceCountCheck = 0;
 
+  int _generation = 0;
+
   Future<void> _initialize() async {
     await _ready;
     await _scan();
@@ -180,6 +183,7 @@ class CacheManager {
 
   /// Removes untracked files and recomputes [currentSize] from disk.
   Future<void> _scan() async {
+    final gen = _generation;
     _lastScan = DateTime.now();
     final rows = await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       return db
@@ -191,6 +195,7 @@ class CacheManager {
               })
           .toList();
     });
+    if (gen != _generation) return;
     final keyByEntry = <String, String>{
       for (final row in rows)
         '${row['dir']}/${row['name']}': row['key'] as String,
@@ -209,6 +214,7 @@ class CacheManager {
       _scanTask = null;
       return;
     }
+    if (gen != _generation) return;
     _currentSize = result.size;
     if (result.missingEntries.isNotEmpty) {
       final missingEntries = result.missingEntries;
@@ -219,6 +225,7 @@ class CacheManager {
               [entry.substring(0, slash), entry.substring(slash + 1)]);
         }
       });
+      if (gen != _generation) return;
       for (final entry in result.missingEntries) {
         _types.remove(keyByEntry[entry]);
       }
@@ -258,10 +265,10 @@ class CacheManager {
     this.dir++;
     this.dir %= 100;
     var dir = this.dir.toString();
-    var name = md5.convert(Uint8List.fromList(key.codeUnits)).toString();
+    var name = md5.convert(utf8.encode(key)).toString();
     var file = File('$_cacheDir/$dir/$name');
     while (await file.exists()) {
-      name = md5.convert(Uint8List.fromList(name.codeUnits)).toString();
+      name = md5.convert(utf8.encode(name)).toString();
       file = File('$_cacheDir/$dir/$name');
     }
     await file.create(recursive: true);
@@ -333,7 +340,7 @@ class CacheManager {
   Future<CachingFile> openWrite(String key) async {
     await _ready;
     var (dir, name, file) = await _newFile(key);
-    return CachingFile._(key, dir, name, file);
+    return CachingFile._(this, key, dir, name, file);
   }
 
   Future<String?> findCache(String key) async {
@@ -436,6 +443,8 @@ class CacheManager {
           }
           break;
         }
+        final sizeBefore = _currentSize!;
+        final remainingBefore = remaining;
         for (final row in rows) {
           final key = row['key'] as String;
           await _execute('DELETE FROM cache WHERE key = ?', [key]);
@@ -445,6 +454,13 @@ class CacheManager {
           if (_currentSize! <= _limitSize && remaining <= maxEntries) {
             break;
           }
+        }
+        if (_currentSize! > _limitSize && _currentSize! >= sizeBefore) {
+          _scanTask = _scan();
+          break;
+        }
+        if (remaining > maxEntries && remaining >= remainingBefore) {
+          break;
         }
       }
     } finally {
@@ -466,22 +482,35 @@ class CacheManager {
     _types.remove(key);
   }
 
-  /// Deletes every cache entry whose key starts with [prefix], returning the
-  /// number removed.
+  /// Deletes every cache entry whose key starts with [prefix] (case-sensitive),
+  /// returning the number removed.
   Future<int> deleteByPrefix(String prefix) async {
-    var escapedPrefix = _escapeLike(prefix);
     final rows = await _queryRows('''
       SELECT * FROM cache
-      WHERE key LIKE ? ESCAPE '\\'
-    ''', ['$escapedPrefix%']);
+      WHERE substr(key, 1, length(?)) = ?
+    ''', [prefix, prefix]);
+    if (rows.isEmpty) {
+      return 0;
+    }
+    final keys = <String>[
+      for (final row in rows) row['key'] as String,
+    ];
+    await _ready;
+    await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
+      for (var i = 0; i < keys.length; i += 500) {
+        final chunk = keys.sublist(
+            i, i + 500 > keys.length ? keys.length : i + 500);
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        db.execute(
+          'DELETE FROM cache WHERE key IN ($placeholders)',
+          chunk,
+        );
+      }
+    });
     for (final row in rows) {
       await _deleteFile(row['dir'] as String, row['name'] as String);
       _types.remove(row['key']);
     }
-    await _execute('''
-      DELETE FROM cache
-      WHERE key LIKE ? ESCAPE '\\'
-    ''', ['$escapedPrefix%']);
     return rows.length;
   }
 
@@ -493,18 +522,32 @@ class CacheManager {
 
   Future<void> clear() async {
     await _ready;
-    await Directory(_cacheDir).delete(recursive: true);
-    Directory(_cacheDir).createSync(recursive: true);
+    _generation++;
+    _scanTask = null;
+    final dir = Directory(_cacheDir);
+    if (await dir.exists()) {
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          try {
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
     await _execute('DELETE FROM cache', const []);
     _types.clear();
     _currentSize = 0;
   }
 
   Future<void> deleteKeyword(String keyword) async {
+    final escaped = _escapeLike(keyword);
     final rows = await _queryRows('''
       SELECT * FROM cache
-      WHERE key LIKE ?
-    ''', ['%$keyword%']);
+      WHERE key LIKE ? ESCAPE '\\'
+    ''', ['%$escaped%']);
     for (final row in rows) {
       final key = row['key'] as String;
       await _execute('DELETE FROM cache WHERE key = ?', [key]);
@@ -515,7 +558,9 @@ class CacheManager {
 }
 
 class CachingFile {
-  CachingFile._(this.key, this.dir, this.name, this.file);
+  CachingFile._(this._owner, this.key, this.dir, this.name, this.file);
+
+  final CacheManager _owner;
 
   final String key;
 
@@ -533,6 +578,7 @@ class CachingFile {
   bool _done = false;
 
   Future<void> writeBytes(List<int> data) async {
+    if (_done) return;
     _buffer.add(data);
     if (_buffer.length > 1024 * 1024) {
       _written += _buffer.length;
@@ -547,7 +593,7 @@ class CachingFile {
       await file.writeAsBytes(_buffer.takeBytes(), mode: FileMode.append);
     }
     _done = true;
-    await CacheManager()._commit(
+    await _owner._commit(
         key,
         dir,
         name,
@@ -564,6 +610,7 @@ class CachingFile {
   }
 
   void reset() {
+    if (_done) return;
     _buffer.clear();
     _written = 0;
     if (file.existsSync()) {

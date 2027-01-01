@@ -4,11 +4,13 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/foundation/appdata.dart';
 import 'package:pica_comic/foundation/image_enhance_shader.dart';
+import 'package:pica_comic/suwayomi/gamepad_console.dart';
+import 'package:pica_comic/suwayomi/xbox_gamepad_service.dart';
 import 'package:pica_comic/utils/translations.dart';
 import 'image_enhance_preview.dart';
 
 // Value order: [strength, clarity, contrast, vibrance, denoise, gamma].
-const _presets = <String, List<double>>{
+const Map<String, List<double>> imageEnhancePresets = <String, List<double>>{
   '自然': [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
   '黑白线稿': [0.8, 0.25, 0.25, 0.0, 0.0, 0.0],
   '彩漫': [0.4, 0.15, 0.05, 0.25, 0.0, 0.0],
@@ -20,7 +22,8 @@ const _presets = <String, List<double>>{
 // Display order preserves:
 //   - first slider: 锐化强度
 //   - last slider & last Icons.add: 色彩鲜艳度
-const _controls = [
+const List<(String, int, int, double, double, double, double)>
+    imageEnhanceControlSpecs = [
   (
     '锐化强度',
     ImageEnhanceShader.strengthSettingIndex,
@@ -112,7 +115,7 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
   }
 
   void _write(List<double> values) {
-    for (final ctrl in _controls) {
+    for (final ctrl in imageEnhanceControlSpecs) {
       final idx = ctrl.$3;
       final v = idx < values.length ? values[idx] : ctrl.$7;
       ImageEnhanceShader.writeSetting(ctrl.$2, v.toStringAsFixed(2));
@@ -163,7 +166,7 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
 
   Widget _sliderRow(int controlIndex, List<double> values) {
     final (name, _, valueIndex, min, baseMax, step, defaultVal) =
-        _controls[controlIndex];
+        imageEnhanceControlSpecs[controlIndex];
     final rawValue = values[valueIndex];
     final max = valueIndex == 0
         ? math.max(baseMax, rawValue.clamp(0.0, ImageEnhanceShader.maxStrength))
@@ -172,6 +175,25 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
     final title = name.tl;
     final label = _formatValue(valueIndex, value);
     final divisions = ((max - min) / step).round();
+
+    if (XboxGamepadService.instance.console.value) {
+      final span = max - min;
+      final progress = span <= 0 ? 0.0 : (value - min) / span;
+      void stepBy(double delta) {
+        final next = (value + delta).clamp(min, max);
+        final updated = List<double>.of(_values);
+        updated[valueIndex] = double.parse(next.toStringAsFixed(2));
+        _apply(updated);
+      }
+
+      return PadStepperRow(
+        title: title,
+        valueLabel: label,
+        progress: progress,
+        onDecrement: value <= min + 1e-6 ? null : () => stepBy(-step),
+        onIncrement: value >= max - 1e-6 ? null : () => stepBy(step),
+      );
+    }
 
     Widget adjust(bool increase) => IconButton(
           visualDensity: VisualDensity.compact,
@@ -245,7 +267,7 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
             ImageEnhanceShader.enabledSettingIndex &&
         appdata.settings[ImageEnhanceShader.enabledSettingIndex] == '1';
     final values = _values;
-    final builtInPreset = _presets.entries
+    final builtInPreset = imageEnhancePresets.entries
         .where((e) => listEquals(e.value, values))
         .firstOrNull
         ?.key;
@@ -255,27 +277,124 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
         .firstOrNull
         ?.name;
     final activePreset = builtInPreset ?? customMatch;
+    final console = XboxGamepadService.instance.console.value;
+    void setEnabled(bool v) {
+      setState(() => ImageEnhanceShader.writeSetting(
+            ImageEnhanceShader.enabledSettingIndex,
+            v ? '1' : '0',
+          ));
+      _save();
+    }
+
+    final enabledSubtitle = enabled
+        ? '${activePreset ?? "自定义"} · 仅影响阅读显示'
+        : '调整线条、降噪、明暗和色彩，保留原图';
+
+    if (console) {
+      final currentPresetKey = builtInPreset != null
+          ? 'builtin:$builtInPreset'
+          : customMatch != null
+              ? 'custom:$customMatch'
+              : '';
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        PadSwitchRow(
+          icon: Icons.auto_fix_high_outlined,
+          title: '图像增强'.tl,
+          subtitle: enabledSubtitle,
+          value: enabled,
+          onChanged: setEnabled,
+        ),
+        if (enabled) ...[
+          PadActionRow(
+            icon: Icons.tune_outlined,
+            title: '增强预设'.tl,
+            subtitle: '选择内置预设或已保存的自定义预设',
+            trailingText: activePreset ?? '自定义',
+            onTap: () async {
+              final chosen = await showPadChoiceDialog<String>(
+                context: context,
+                title: '选择增强预设'.tl,
+                current: currentPresetKey,
+                options: [
+                  for (final entry in imageEnhancePresets.entries)
+                    (value: 'builtin:${entry.key}', label: entry.key, subtitle: null),
+                  for (final preset in customPresets)
+                    (
+                      value: 'custom:${preset.name}',
+                      label: preset.name,
+                      subtitle: '自定义预设',
+                    ),
+                ],
+              );
+              if (chosen == null || !mounted) return;
+              if (chosen.startsWith('builtin:')) {
+                final key = chosen.substring('builtin:'.length);
+                final presetValues = imageEnhancePresets[key];
+                if (presetValues != null) _apply(presetValues);
+              } else if (chosen.startsWith('custom:')) {
+                final name = chosen.substring('custom:'.length);
+                final match =
+                    customPresets.where((p) => p.name == name).firstOrNull;
+                if (match != null) _apply(match.values);
+              }
+            },
+          ),
+          PadActionRow(
+            icon: Icons.bookmark_add_outlined,
+            title: '保存预设',
+            subtitle: '将当前参数保存为自定义预设',
+            onTap: _savePresetDialog,
+          ),
+          if (customMatch != null)
+            PadActionRow(
+              icon: Icons.delete_outline,
+              title: '删除自定义预设「$customMatch」',
+              destructive: true,
+              onTap: () {
+                setState(() => shader.deleteCustomPreset(customMatch));
+                _save();
+              },
+            ),
+          const SizedBox(height: 8),
+          ImageEnhancePreview(pageImage: widget.pageImage),
+          for (var i = 0; i < imageEnhanceControlSpecs.length; i++)
+            _sliderRow(i, values),
+          PadActionRow(
+            icon: Icons.undo,
+            title: '撤销',
+            onTap: _history.isEmpty
+                ? null
+                : () => _apply(_history.removeLast(), undo: true),
+          ),
+          PadActionRow(
+            icon: Icons.redo,
+            title: '重做',
+            onTap: _redoStack.isEmpty
+                ? null
+                : () => _apply(_redoStack.removeLast(), redo: true),
+          ),
+          PadActionRow(
+            icon: Icons.restore,
+            title: '恢复默认',
+            onTap: builtInPreset == '自然'
+                ? null
+                : () => _apply(imageEnhancePresets['自然']!),
+          ),
+        ],
+      ]);
+    }
+
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         title: Text('图像增强'.tl),
-        subtitle: Text(
-          enabled
-              ? '${activePreset ?? "自定义"} · 仅影响阅读显示'
-              : '调整线条、降噪、明暗和色彩，保留原图',
-        ),
+        subtitle: Text(enabledSubtitle),
         value: enabled,
-        onChanged: (v) {
-          setState(() => ImageEnhanceShader.writeSetting(
-                ImageEnhanceShader.enabledSettingIndex,
-                v ? '1' : '0',
-              ));
-          _save();
-        },
+        onChanged: setEnabled,
       ),
       if (enabled) ...[
         Wrap(spacing: 6, runSpacing: 4, children: [
-          for (final entry in _presets.entries)
+          for (final entry in imageEnhancePresets.entries)
             ChoiceChip(
               label: Text(entry.key),
               showCheckmark: false,
@@ -304,7 +423,8 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
         ]),
         const SizedBox(height: 8),
         ImageEnhancePreview(pageImage: widget.pageImage),
-        for (var i = 0; i < _controls.length; i++) _sliderRow(i, values),
+        for (var i = 0; i < imageEnhanceControlSpecs.length; i++)
+          _sliderRow(i, values),
         Wrap(alignment: WrapAlignment.end, children: [
           TextButton.icon(
             icon: const Icon(Icons.undo, size: 18),
@@ -325,7 +445,7 @@ class _ImageEnhanceControlsState extends State<ImageEnhanceControls> {
             label: const Text('恢复默认'),
             onPressed: builtInPreset == '自然'
                 ? null
-                : () => _apply(_presets['自然']!),
+                : () => _apply(imageEnhancePresets['自然']!),
           ),
         ]),
       ],

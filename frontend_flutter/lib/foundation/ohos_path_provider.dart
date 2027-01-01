@@ -108,9 +108,16 @@ class OhosPathProvider extends PathProviderPlatform {
         }
         final target = "$base/$bundleDirectory";
         Directory(target).createSync(recursive: true);
-        final testFile = File("$target/.access_test");
-        testFile.writeAsStringSync("ok");
-        testFile.deleteSync();
+        final unique =
+            '${DateTime.now().microsecondsSinceEpoch}_$pid';
+        final testFile = File("$target/.access_test_$unique");
+        try {
+          testFile.writeAsStringSync("ok");
+        } finally {
+          if (testFile.existsSync()) {
+            testFile.deleteSync();
+          }
+        }
         return target;
       } catch (_) {
         // no permission, try next candidate

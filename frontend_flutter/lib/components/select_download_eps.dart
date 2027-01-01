@@ -33,12 +33,34 @@ class _SelectDownloadChapterState extends State<SelectDownloadChapter>
   @override
   void initState() {
     super.initState();
-    if (_isGrouped) {
+    _syncTabController();
+  }
+
+  @override
+  void didUpdateWidget(covariant SelectDownloadChapter oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldCount = oldWidget.chapters?.isGrouped == true
+        ? oldWidget.chapters!.groupCount
+        : 0;
+    final newCount = _isGrouped ? widget.chapters!.groupCount : 0;
+    if (oldCount != newCount) {
+      _syncTabController();
+    }
+  }
+
+  void _syncTabController() {
+    _tabController?.dispose();
+    if (_isGrouped && widget.chapters!.groupCount > 0) {
+      final count = widget.chapters!.groupCount;
+      _selectedGroupIndex = _selectedGroupIndex.clamp(0, count - 1);
       _tabController = TabController(
-        length: widget.chapters!.groupCount,
-        initialIndex: 0,
+        length: count,
+        initialIndex: _selectedGroupIndex,
         vsync: this,
       );
+    } else {
+      _tabController = null;
+      _selectedGroupIndex = 0;
     }
   }
 
@@ -80,7 +102,6 @@ class _SelectDownloadChapterState extends State<SelectDownloadChapter>
                   if (index != _selectedGroupIndex) {
                     setState(() {
                       _selectedGroupIndex = index;
-                      selected.clear();
                     });
                   }
                 },

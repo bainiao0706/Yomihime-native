@@ -9,6 +9,7 @@ import 'package:pica_comic/utils/io_tools.dart';
 import 'package:pica_comic/utils/notification.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
+import 'package:pica_comic/embedded/bookshelf.dart' show disposeEmbeddedLibrary;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
 import 'foundation/def.dart';
@@ -129,7 +130,7 @@ class Appdata {
     "0", //98 在阅读器中显示时间和电量信息
     "0", //99 章节末尾显示评论
     "", //100 webdav disableSyncFields
-    "0", //101
+    "", //101
     "0", //102 下载时保存章节评论
     "0", //103 液态玻璃底部导航栏
     "0", //104 下载漫画时保存普通评论
@@ -224,10 +225,13 @@ class Appdata {
     saveData();
   }
 
-  void writeFavoriteTags() async {
+  Future<void> writeFavoriteTags({bool strict = false}) async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
+        if (strict && externalDirectory == null) {
+          throw StateError('External storage unavailable');
+        }
         if (externalDirectory != null) {
           var file = File("${externalDirectory.path}/favoriteTags.txt");
           if (!await file.exists()) {
@@ -236,16 +240,18 @@ class Appdata {
           await file.writeAsString(favoriteTags.join('\n'));
         }
       } catch (e) {
+        if (strict) rethrow;
         LogManager.addLog(LogLevel.error, "Appdata.writeFavoriteTags",
             "Failed to write favorite tags: $e");
       }
     } else {
       var s = await SharedPreferences.getInstance();
-      await s.setStringList("favoriteTags", favoriteTags.toList());
+      final saved = await s.setStringList("favoriteTags", favoriteTags.toList());
+      if (strict && !saved) throw StateError("Could not save favoriteTags");
     }
   }
 
-  void readFavoriteTags() async {
+  Future<void> readFavoriteTags() async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
@@ -376,7 +382,7 @@ class Appdata {
     }
   }
 
-  void readSearchHistory() async {
+  Future<void> readSearchHistory() async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
@@ -416,21 +422,25 @@ class Appdata {
   }
 
   Future<void> _writeTranslationMap(
-      String fileName, Map<String, dynamic> values) async {
+      String fileName, Map<String, dynamic> values, {bool strict = false}) async {
     try {
       await File('${App.dataPath}/$fileName').writeAsString(jsonEncode(values));
     } catch (e) {
       LogManager.addLog(LogLevel.error, 'Appdata._writeTranslationMap',
           'Failed to write $fileName: $e');
+      if (strict) rethrow;
     }
   }
 
   Future<void> saveData([bool syncData = true]) => updateSettings(syncData);
 
-  Future<void> writeImplicitData() async {
+  Future<void> writeImplicitData({bool strict = false}) async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
+        if (strict && externalDirectory == null) {
+          throw StateError('External storage unavailable');
+        }
         if (externalDirectory != null) {
           var file = File("${externalDirectory.path}/implicitData.txt");
           if (!await file.exists()) {
@@ -439,15 +449,17 @@ class Appdata {
           await file.writeAsString(implicitData.join('\n'));
         }
       } catch (e) {
+        if (strict) rethrow;
         LogManager.addLog(LogLevel.error, "Appdata.writeImplicitData",
             "Failed to write implicit data: $e");
       }
     } else {
       var s = await SharedPreferences.getInstance();
-      await s.setStringList("implicitData", implicitData);
+      final saved = await s.setStringList("implicitData", implicitData);
+      if (strict && !saved) throw StateError("Could not save implicitData");
     }
     await _writeTranslationMap(
-        'image_translation_implicit_data.json', translationImplicitData);
+        'image_translation_implicit_data.json', translationImplicitData, strict: strict);
   }
 
   Future<void> readImplicitData() async {
@@ -502,10 +514,13 @@ class Appdata {
     }
   }
 
-  void writeBlockingKeyword() async {
+  Future<void> writeBlockingKeyword({bool strict = false}) async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
+        if (strict && externalDirectory == null) {
+          throw StateError('External storage unavailable');
+        }
         if (externalDirectory != null) {
           var file = File("${externalDirectory.path}/blockingKeyword.txt");
           if (!await file.exists()) {
@@ -514,16 +529,18 @@ class Appdata {
           await file.writeAsString(blockingKeyword.join('\n'));
         }
       } catch (e) {
+        if (strict) rethrow;
         LogManager.addLog(LogLevel.error, "Appdata.writeBlockingKeyword",
             "Failed to write blocking keyword: $e");
       }
     } else {
       var s = await SharedPreferences.getInstance();
-      await s.setStringList("blockingKeyword", blockingKeyword);
+      final saved = await s.setStringList("blockingKeyword", blockingKeyword);
+      if (strict && !saved) throw StateError("Could not save blockingKeyword");
     }
   }
 
-  void readBlockingKeyword() async {
+  Future<void> readBlockingKeyword() async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
@@ -571,7 +588,7 @@ class Appdata {
     }
   }
 
-  void readJmBlockingKeyword() async {
+  Future<void> readJmBlockingKeyword() async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
@@ -619,7 +636,7 @@ class Appdata {
     }
   }
 
-  void readBlockedCommentWords() async {
+  Future<void> readBlockedCommentWords() async {
     if (Platform.isAndroid) {
       try {
         var externalDirectory = await getExternalStorageDirectory();
@@ -793,16 +810,28 @@ class Appdata {
     }
   }
 
-  Future<void> updateSettings([bool syncData = true]) async {
-    var settingsFile = File("${App.dataPath}/settings");
+  Future<void> _settingsWrites = Future.value();
 
-    await settingsFile.writeAsString(jsonEncode(settings));
-    await _writeTranslationMap(
-        'image_translation_settings.json', translationSettings);
+  Future<void> updateSettings([bool syncData = true]) {
+    final path = App.dataPath;
+    final values = jsonEncode(settings);
+    final translation = jsonEncode(translationSettings);
+    final write = _settingsWrites.then((_) async {
+      Future<void> replace(String name, String contents) async {
+        final temp = File('$path/$name.tmp');
+        await temp.writeAsString(contents, flush: true);
+        await temp.rename('$path/$name');
+      }
 
-    if (syncData) {
-      Webdav.uploadData();
-    }
+      await replace('settings', values);
+      await replace('image_translation_settings.json', translation);
+      if (syncData) Webdav.uploadData();
+    });
+    // Report failure to this caller without poisoning subsequent saves.
+    _settingsWrites = write.catchError((Object error) {
+      Log.error('Appdata.updateSettings', error.toString());
+    });
+    return write;
   }
 
   Future<void> writeFirstUse() async {
@@ -827,15 +856,15 @@ class Appdata {
     try {
       await readSettings();
 
-      readFavoriteTags();
+      await readFavoriteTags();
 
-      readSearchHistory();
+      await readSearchHistory();
 
-      readBlockingKeyword();
+      await readBlockingKeyword();
 
-      readJmBlockingKeyword();
+      await readJmBlockingKeyword();
 
-      readBlockedCommentWords();
+      await readBlockedCommentWords();
 
       if (!App.isAndroid) {
         var s = await SharedPreferences.getInstance();
@@ -910,31 +939,78 @@ class Appdata {
     }
   }
 
+  /// Keep credentials and device-local scripts out of portable backups.
+  Map<String, dynamic> portableTranslationSettings(Map<String, dynamic> input,
+      {bool restoring = false}) {
+    const providers = 'imageTranslationProviders';
+    const scripts = 'imageTranslationScripts';
+    const legacyKey = 'imageTranslationLlmKey';
+    final result = Map<String, dynamic>.of(input)
+      ..remove(scripts)
+      ..remove(legacyKey);
+    if (restoring && translationSettings.containsKey(scripts)) {
+      result[scripts] = translationSettings[scripts];
+    }
+    if (restoring && translationSettings.containsKey(legacyKey) &&
+        input['imageTranslationLlmUrl'] == translationSettings['imageTranslationLlmUrl']) {
+      result[legacyKey] = translationSettings[legacyKey];
+    }
+    final entries = input[providers];
+    if (entries is List) {
+      final local = translationSettings[providers];
+      result[providers] = entries.whereType<Map>().map((entry) {
+        final metadata = Map<String, dynamic>.from(entry)
+          ..remove('key')
+          ..remove('script');
+        if (restoring && local is List) {
+          final match = local.whereType<Map>().where((item) =>
+              item['id'] == entry['id'] && item['url'] == entry['url'] &&
+              item['kind'] == entry['kind']).firstOrNull;
+          if (match?['key'] is String) metadata['key'] = match!['key'];
+        }
+        return metadata;
+      }).toList();
+    }
+    return result;
+  }
+
   Map<String, dynamic> toJson() => {
-        "settings": settings,
+        "settings": List<String>.of(settings)..[45] = '',
         "firstUse": firstUse,
         "blockingKeywords": blockingKeyword,
         "favoriteTags": favoriteTags.toList(),
-        "translationSettings": translationSettings,
+        "translationSettings": portableTranslationSettings(translationSettings),
         "translationImplicitData": translationImplicitData,
       };
 
-  bool readDataFromJson(Map<String, dynamic> json) {
+  Future<bool> readDataFromJson(Map<String, dynamic> json) async {
+    final oldSettings = List<String>.of(settings);
+    final oldFirstUse = List<String>.of(firstUse);
+    final oldKeywords = blockingKeyword;
+    final oldTags = favoriteTags;
+    final oldTranslation = translationSettings;
+    final oldImplicit = translationImplicitData;
+    var writing = false;
     try {
       var newSettings = List<String>.from(json["settings"]);
       var downloadPath = settings[22];
       var authRequired = settings[13];
+      final webdav = settings[45];
+      while (settings.length <= 144) {
+        settings.add(_Settings._readerExtraDefaults[settings.length] ?? "0");
+      }
       for (var i = 0; i < settings.length && i < newSettings.length; i++) {
         settings[i] = newSettings[i];
       }
       settings[22] = downloadPath;
       settings[13] = authRequired;
+      settings[45] = webdav;
       var newFirstUse = List<String>.from(json["firstUse"]);
       for (var i = 0; i < firstUse.length && i < newFirstUse.length; i++) {
         firstUse[i] = newFirstUse[i];
       }
       if (json["history"] != null) {
-        history.readDataFromJson(json["history"]);
+        await history.readDataFromJson(json["history"]);
       }
       // merge data
       blockingKeyword = Set<String>.from(
@@ -943,19 +1019,46 @@ class Appdata {
       favoriteTags =
           Set.from((json["favoriteTags"] ?? []) + List.from(favoriteTags));
       if (json['translationSettings'] is Map) {
-        translationSettings =
-            Map<String, dynamic>.from(json['translationSettings'] as Map);
+        translationSettings = portableTranslationSettings(
+            Map<String, dynamic>.from(json['translationSettings'] as Map),
+            restoring: true);
       }
       if (json['translationImplicitData'] is Map) {
         translationImplicitData =
             Map<String, dynamic>.from(json['translationImplicitData'] as Map);
       }
-      writeData(false);
+      writing = true;
+      await writeImplicitData(strict: true);
+      await updateSettings(false);
+      if (!App.isAndroid) {
+        final prefs = await SharedPreferences.getInstance();
+        if (!await prefs.setStringList('firstUse', firstUse)) {
+          throw StateError('Could not save firstUse');
+        }
+      }
+      await writeFavoriteTags(strict: true);
+      await writeBlockingKeyword(strict: true);
       return true;
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Appdata.readDataFromJson",
           "error reading appdata$e\n$s");
-      readData();
+      settings = oldSettings;
+      firstUse = oldFirstUse;
+      blockingKeyword = oldKeywords;
+      favoriteTags = oldTags;
+      translationSettings = oldTranslation;
+      translationImplicitData = oldImplicit;
+      if (writing) {
+        try {
+          // The surrounding file transaction restores the settings files.
+          // Restore preference-backed values independently of settings.tmp.
+          if (!App.isAndroid) await writeFirstUse();
+          await writeFavoriteTags();
+          await writeBlockingKeyword();
+        } catch (rollbackError) {
+          Log.error('Appdata.restore', 'Settings rollback failed: $rollbackError');
+        }
+      }
       return false;
     }
   }
@@ -1049,13 +1152,85 @@ Future<void> clearAppdata() async {
     'settings',
     'image_translation_settings.json',
     'image_translation_implicit_data.json',
+    'comic_specific_settings.json',
+    'widget_history_snapshot.json',
   ]) {
-    var file = File('${App.dataPath}/$name');
-    if (await file.exists()) {
-      await file.delete();
+    try {
+      var file = File('${App.dataPath}/$name');
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (e, st) {
+      LogManager.addLog(
+          LogLevel.error, "clearAppdata", "Failed to delete $name: $e\n$st");
     }
   }
-  appdata.history.clearHistory();
+  if (Platform.isAndroid) {
+    try {
+      final externalDir = await getExternalStorageDirectory();
+      if (externalDir != null) {
+        for (final name in const [
+          'searchHistory.txt',
+          'favoriteTags.txt',
+          'implicitData.txt',
+          'blockingKeyword.txt',
+          'jmBlockingKeyword.txt',
+          'blockedCommentWords.txt',
+        ]) {
+          try {
+            final file = File('${externalDir.path}/$name');
+            if (await file.exists()) {
+              await file.delete();
+            }
+          } catch (e, st) {
+            LogManager.addLog(LogLevel.error, "clearAppdata",
+                "Failed to delete Android external file $name: $e\n$st");
+          }
+        }
+      }
+    } catch (e, st) {
+      LogManager.addLog(LogLevel.error, "clearAppdata",
+          "Failed to clear Android external storage files: $e\n$st");
+    }
+  }
+  for (final dirName in const ['chapter_comments', 'comic_comments']) {
+    try {
+      final dir = Directory('${App.dataPath}/$dirName');
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (e, st) {
+      LogManager.addLog(LogLevel.error, "clearAppdata",
+          "Failed to delete directory $dirName: $e\n$st");
+    }
+  }
+  try {
+    await appdata.history.clearHistory();
+  } catch (e, st) {
+    LogManager.addLog(LogLevel.error, "clearAppdata",
+        "Failed to clear history: $e\n$st");
+  }
+  try {
+    await ImageFavoriteManager.clearAll();
+  } catch (e, st) {
+    LogManager.addLog(LogLevel.error, "clearAppdata",
+        "Failed to clear image favorites: $e\n$st");
+  }
+  try {
+    await disposeEmbeddedLibrary();
+  } catch (e, st) {
+    LogManager.addLog(LogLevel.error, "clearAppdata",
+        "Failed to dispose embedded library: $e\n$st");
+  }
+  try {
+    final embeddedDir = Directory('${App.dataPath}/embedded-v1');
+    if (await embeddedDir.exists()) {
+      await embeddedDir.delete(recursive: true);
+    }
+  } catch (e, st) {
+    LogManager.addLog(LogLevel.error, "clearAppdata",
+        "Failed to delete embedded-v1 directory: $e\n$st");
+  }
   appdata = Appdata();
   await appdata.readData();
   await eraseCache();
@@ -1353,6 +1528,7 @@ class _Settings {
     141: "0.0",
     142: "0.0",
     143: "",
+    144: "1",
   };
 
   String _readerExtra(int index) {
@@ -1552,6 +1728,13 @@ class _Settings {
   set customFontFamily(String value) {
     _setReaderExtra(140, value.trim());
   }
+
+  /// Automatically switch between single/webtoon mode and double-page spread
+  /// when resizing the reader window, syncing the persisted reading mode.
+  bool get readerAutoSwitchTwoPage => _readerExtra(144) != "0";
+
+  set readerAutoSwitchTwoPage(bool value) =>
+      _setReaderExtra(144, value ? "1" : "0");
 }
 
 class ChapterCommentsStorage {

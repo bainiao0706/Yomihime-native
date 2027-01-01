@@ -342,7 +342,7 @@ public class CustomContext extends Context {
 
     @Override
     public File getDatabasePath(String s) {
-        return new File(new File(androidFiles.getRootDir(), "databases"), s);
+        return resolveSafeChild(new File(androidFiles.getRootDir(), "databases"), s);
     }
 
     @Override

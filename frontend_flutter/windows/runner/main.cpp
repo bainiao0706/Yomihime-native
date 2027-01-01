@@ -14,7 +14,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) {
+    return EXIT_FAILURE;
+  }
+  const bool com_initialized = SUCCEEDED(com_hr);
 
   flutter::DartProject project(L"data");
 
@@ -27,16 +31,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 800);
   if (!window.Create(L"Yomihime", origin, size)) {
+    if (com_initialized) {
+      ::CoUninitialize();
+    }
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
 
   ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
+  BOOL ret;
+  while ((ret = ::GetMessage(&msg, nullptr, 0, 0)) > 0) {
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
-  return EXIT_SUCCESS;
+  if (com_initialized) {
+    ::CoUninitialize();
+  }
+  return ret == -1 ? EXIT_FAILURE : EXIT_SUCCESS;
 }

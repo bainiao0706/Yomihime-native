@@ -470,6 +470,17 @@ void main() {
         'suwayomi_clear_cache_on_start': true,
       });
 
+      Future<void> waitForLocalClear() async {
+        // init starts a background disk scan. Wait for its completion signal.
+        final timer = Stopwatch()..start();
+        while (service.lastStartupLocalCacheClearResult == null) {
+          if (timer.elapsed > const Duration(seconds: 5)) {
+            fail('Startup cache clear did not report completion');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      }
+
       // Disconnected startup
       final offlineCached =
           File('${tempCacheDir.path}${Platform.pathSeparator}offline.img')
@@ -494,7 +505,7 @@ void main() {
       };
       service.initialized = false;
       await service.init();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await waitForLocalClear();
       expect(service.status.connected, isFalse);
       expect(offlineCached.existsSync(), isFalse);
       expect(offlineClient.clearCachedImagesCalls, 0);
@@ -523,7 +534,7 @@ void main() {
       };
       service.initialized = false;
       await service.init();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await waitForLocalClear();
       expect(service.status.connected, isTrue);
       expect(onlineCached.existsSync(), isFalse);
       expect(onlineClient.clearCachedImagesCalls, 1);

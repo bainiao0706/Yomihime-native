@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
+import 'gamepad_console.dart';
+import 'gamepad_focus.dart';
 import 'suwayomi_client.dart';
 import 'suwayomi_service.dart';
+import 'xbox_gamepad_service.dart';
 
 const _downloadSwitches = {
   'autoDownloadNewChapters': '自动下载新章节',
@@ -388,83 +391,132 @@ class _SuwayomiServerSettingsPageState
   Widget build(BuildContext context) {
     final pending = _pending;
     final enabled = _client != null && pending == null;
-    return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      appBar: AppBar(
-        title: const Text('服务器设置'),
-        actions: [
-          IconButton(
-            tooltip: '刷新服务器设置',
-            onPressed: enabled ? _refresh : null,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: _client == null
-          ? const Center(
-              child: Padding(
-                padding: EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.cloud_off_outlined, size: 48),
-                    SizedBox(height: 12),
-                    Text(
-                      '尚未连接 Suwayomi 服务器。连接后即可管理更新、下载和缓存。',
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : Column(
-              children: [
-                if (pending != null)
-                  LinearProgressIndicator(semanticsLabel: pending),
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        final body = _client == null
+            ? const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      _section(
-                        context,
-                        '更新与下载策略',
-                        _saved != null
-                            ? _policyForm(context, enabled)
-                            : [
-                                Text(_loadError ?? '正在加载服务器设置…'),
-                                if (_loadError != null)
-                                  Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: TextButton(
-                                      onPressed: enabled ? _refresh : null,
-                                      child: const Text('重试'),
-                                    ),
-                                  ),
-                              ],
+                      Icon(Icons.cloud_off_outlined, size: 48),
+                      SizedBox(height: 12),
+                      Text(
+                        '尚未连接 Suwayomi 服务器。连接后即可管理更新、下载和缓存。',
+                        textAlign: TextAlign.center,
                       ),
-                      const SizedBox(height: 12),
-                      _section(context, '缓存与存储清理', [
-                        for (final action in _Cleanup.values)
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(action.icon),
-                            title: Text(action.label),
-                            trailing: pending == '正在${action.label}'
-                                ? const SizedBox.square(
-                                    dimension: 20,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2),
-                                  )
-                                : const Icon(Icons.chevron_right),
-                            enabled: enabled,
-                            onTap: enabled ? () => _clear(action) : null,
-                          ),
-                      ]),
                     ],
                   ),
                 ),
-              ],
-            ),
+              )
+            : Column(
+                children: [
+                  if (pending != null)
+                    LinearProgressIndicator(semanticsLabel: pending),
+                  Expanded(
+                    child: ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                      children: [
+                        _section(
+                          context,
+                          '更新与下载策略',
+                          _saved != null
+                              ? _policyForm(context, enabled)
+                              : [
+                                  Text(_loadError ?? '正在加载服务器设置…'),
+                                  if (_loadError != null)
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: TextButton(
+                                        onPressed: enabled ? _refresh : null,
+                                        child: const Text('重试'),
+                                      ),
+                                    ),
+                                ],
+                        ),
+                        const SizedBox(height: 12),
+                        _section(context, '缓存与存储清理', [
+                          for (final action in _Cleanup.values)
+                            if (isConsole)
+                              PadActionRow(
+                                icon: action.icon,
+                                title: action.label,
+                                trailingText:
+                                    pending == '正在${action.label}' ? '清理中…' : null,
+                                destructive: true,
+                                onTap: enabled ? () => _clear(action) : null,
+                              )
+                            else
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(action.icon),
+                                title: Text(action.label),
+                                trailing: pending == '正在${action.label}'
+                                    ? const SizedBox.square(
+                                        dimension: 20,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2),
+                                      )
+                                    : const Icon(Icons.chevron_right),
+                                enabled: enabled,
+                                onTap: enabled ? () => _clear(action) : null,
+                              ),
+                        ]),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+
+        if (isConsole) {
+          return PadShell(
+            pageTitle: '服务器设置',
+            onBack: () => Navigator.of(context).maybePop(),
+            headerStatus: [
+              PadTile(
+                borderRadius: 999,
+                onTap: enabled ? _refresh : () {},
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.refresh,
+                        size: 18,
+                        color: enabled
+                            ? Theme.of(context).colorScheme.onSurface
+                            : Theme.of(context).disabledColor,
+                      ),
+                      const SizedBox(width: 6),
+                      const Text('刷新'),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            child: body,
+          );
+        }
+
+        return Scaffold(
+          backgroundColor: Theme.of(context).colorScheme.surface,
+          appBar: AppBar(
+            title: const Text('服务器设置'),
+            actions: [
+              IconButton(
+                tooltip: '刷新服务器设置',
+                onPressed: enabled ? _refresh : null,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+          body: body,
+        );
+      },
     );
   }
 
@@ -524,20 +576,51 @@ class _SuwayomiServerSettingsPageState
         decimal: true,
       ),
       const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        children: [
-          for (final hours in presets)
-            ChoiceChip(
-              label: Text(hours == 0 ? '关闭' : '${hours}h'),
-              selected: interval == hours,
-              onSelected: enabled
-                  ? (_) => setState(() => _interval.text = '$hours')
-                  : null,
-            ),
-        ],
-      ),
+      if (XboxGamepadService.instance.console.value)
+        PadActionRow(
+          icon: Icons.schedule_outlined,
+          title: '快速选择更新间隔',
+          trailingText: interval == null
+              ? '自定义'
+              : interval == 0
+                  ? '关闭'
+                  : '${interval == interval.truncateToDouble() ? interval.toStringAsFixed(0) : interval}h',
+          onTap: enabled
+              ? () async {
+                  final chosen = await showPadChoiceDialog<int>(
+                    context: context,
+                    title: '定时全局更新间隔',
+                    current: interval?.round() ?? -1,
+                    options: [
+                      for (final hours in presets)
+                        (
+                          value: hours,
+                          label: hours == 0 ? '关闭' : '${hours}h',
+                          subtitle: null,
+                        ),
+                    ],
+                  );
+                  if (chosen != null && mounted) {
+                    setState(() => _interval.text = '$chosen');
+                  }
+                }
+              : null,
+        )
+      else
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            for (final hours in presets)
+              ChoiceChip(
+                label: Text(hours == 0 ? '关闭' : '${hours}h'),
+                selected: interval == hours,
+                onSelected: enabled
+                    ? (_) => setState(() => _interval.text = '$hours')
+                    : null,
+              ),
+          ],
+        ),
       const SizedBox(height: 12),
       _boundedNumber(
         _parallel,
@@ -611,6 +694,14 @@ class _SuwayomiServerSettingsPageState
   }
 
   Widget _switch(String key, String label, bool enabled) {
+    if (XboxGamepadService.instance.console.value) {
+      return PadSwitchRow(
+        title: label,
+        value: _switches[key]!,
+        onChanged:
+            enabled ? (value) => setState(() => _switches[key] = value) : null,
+      );
+    }
     return SwitchListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),

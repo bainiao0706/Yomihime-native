@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
 import 'suwayomi_input_config.dart';
+import 'suwayomi_nav_order_dialog.dart';
+import 'suwayomi_service.dart';
+import 'gamepad_console.dart';
 import 'xbox_gamepad_service.dart';
 
 class SuwayomiInputSettingsPage extends StatefulWidget {
@@ -98,6 +101,22 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
     }
     _config.setGamepadButton(action, button);
     _showNotice('已绑定「${action.label}」为 ${button.displayLabel}');
+  }
+
+  Future<void> _openViewButtonActionDialog() async {
+    final chosen = await showPadChoiceDialog<WheelAction>(
+      context: context,
+      title: 'View 键功能',
+      current: _config.viewButtonAction,
+      options: [
+        for (final action in WheelAction.values)
+          (value: action, label: action.label, subtitle: null),
+      ],
+    );
+    if (chosen != null && mounted) {
+      _config.viewButtonAction = chosen;
+      _showNotice('已将 View 键设为「${chosen.label}」');
+    }
   }
 
   Future<void> _confirmResetDefaults() async {
@@ -201,6 +220,29 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
     required int divisions,
     required ValueChanged<double> onChanged,
   }) {
+    if (_gamepad.console.value) {
+      final step = divisions <= 0 ? (max - min) : (max - min) / divisions;
+      final clamped = value.clamp(min, max).toDouble();
+      final span = max - min;
+      final progress = span <= 0 ? 0.0 : (clamped - min) / span;
+      double snap(double raw) {
+        if (step <= 0) return raw.clamp(min, max).toDouble();
+        final snapped = (min + ((raw - min) / step).round() * step)
+            .clamp(min, max)
+            .toDouble();
+        return double.parse(snapped.toStringAsFixed(4));
+      }
+
+      return PadStepperRow(
+        title: title,
+        valueLabel: valueLabel,
+        progress: progress,
+        onDecrement:
+            clamped <= min + 1e-6 ? null : () => onChanged(snap(clamped - step)),
+        onIncrement:
+            clamped >= max - 1e-6 ? null : () => onChanged(snap(clamped + step)),
+      );
+    }
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Padding(
@@ -260,6 +302,18 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
     final colors = theme.colorScheme;
     final bindings = _config.keyBindings[action] ?? const <KeyBinding>[];
 
+    if (_gamepad.console.value) {
+      return PadActionRow(
+        title: action.label,
+        icon: Icons.keyboard_rounded,
+        trailingText: bindings.isEmpty
+            ? '未绑定'
+            : bindings.map((b) => b.displayLabel).join(' / '),
+        active: bindings.isNotEmpty,
+        onTap: () => _openKeyCaptureDialog(action),
+      );
+    }
+
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => _openKeyCaptureDialog(action),
@@ -307,6 +361,16 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
     final colors = theme.colorScheme;
     final button = _config.gamepadBindings[action];
 
+    if (_gamepad.console.value) {
+      return PadActionRow(
+        title: action.label,
+        icon: Icons.sports_esports_rounded,
+        trailingText: button?.displayLabel ?? '未绑定',
+        active: button != null,
+        onTap: () => _openGamepadBindDialog(action),
+      );
+    }
+
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => _openGamepadBindDialog(action),
@@ -339,6 +403,7 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
     final globalActions =
         InputAction.values.where((a) => !a.isReaderAction).toList();
 
+    final isConsole = _gamepad.console.value;
     final sections = <Widget>[
       _InputSectionCard(
         title: '设备状态与参数',
@@ -346,18 +411,226 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
         children: [
           _buildStatusBadge(context),
           const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-            title: const Text('启用键盘控制'),
-            value: _config.keyboardEnabled,
-            onChanged: (v) => _config.keyboardEnabled = v,
-          ),
-          SwitchListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-            title: const Text('启用 Xbox 手柄'),
-            value: _config.gamepadEnabled,
-            onChanged: (v) => _config.gamepadEnabled = v,
-          ),
+          if (isConsole) ...[
+            PadSwitchRow(
+              icon: Icons.keyboard_rounded,
+              title: '启用键盘控制',
+              value: _config.keyboardEnabled,
+              onChanged: (v) => _config.keyboardEnabled = v,
+            ),
+            PadSwitchRow(
+              icon: Icons.sports_esports_rounded,
+              title: '启用 Xbox 手柄',
+              value: _config.gamepadEnabled,
+              onChanged: (v) => _config.gamepadEnabled = v,
+            ),
+          ] else ...[
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+              title: const Text('启用键盘控制'),
+              value: _config.keyboardEnabled,
+              onChanged: (v) => _config.keyboardEnabled = v,
+            ),
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+              title: const Text('启用 Xbox 手柄'),
+              value: _config.gamepadEnabled,
+              onChanged: (v) => _config.gamepadEnabled = v,
+            ),
+          ],
+          if (Platform.isWindows) ...[
+            for (final rt in [false, true])
+              if (isConsole)
+                PadActionRow(
+                  icon: rt ? Icons.rotate_right : Icons.rotate_left,
+                  title: rt ? 'RT 右轮盘' : 'LT 左轮盘',
+                  subtitle: _config.wheel(rt).map((a) => a.label).join(' · '),
+                  trailingText: '${_config.wheel(rt).length} / 10',
+                  onTap: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => PadWheelEditor(right: rt),
+                  ),
+                )
+              else
+                ListTile(
+                  leading: Icon(rt ? Icons.rotate_right : Icons.rotate_left),
+                  title: Text(rt ? 'RT 右轮盘' : 'LT 左轮盘'),
+                  subtitle: Text(
+                      _config.wheel(rt).map((a) => a.label).join(' · '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis),
+                  trailing: Text('${_config.wheel(rt).length} / 10'),
+                  onTap: () => showDialog<void>(
+                      context: context,
+                      builder: (_) => PadWheelEditor(right: rt)),
+                ),
+            if (isConsole)
+              PadActionRow(
+                icon: Icons.menu_open_rounded,
+                title: '自定义快捷菜单',
+                subtitle:
+                    _config.quickMenuItems.map((a) => a.label).join(' · '),
+                trailingText:
+                    '${_config.quickMenuItems.length} / ${WheelAction.maxQuickMenuItems}',
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => const PadQuickMenuEditor(),
+                ),
+              )
+            else
+              ListTile(
+                leading: const Icon(Icons.menu_open_rounded),
+                title: const Text('自定义快捷菜单'),
+                subtitle: Text(
+                  _config.quickMenuItems.map((a) => a.label).join(' · '),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: Text(
+                  '${_config.quickMenuItems.length} / ${WheelAction.maxQuickMenuItems}',
+                ),
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => const PadQuickMenuEditor(),
+                ),
+              ),
+            if (isConsole)
+              PadActionRow(
+                icon: Icons.smart_button_rounded,
+                title: 'View 键功能',
+                subtitle: _config.viewButtonAction.label,
+                onTap: _openViewButtonActionDialog,
+              )
+            else
+              ListTile(
+                leading: const Icon(Icons.smart_button_rounded),
+                title: const Text('View 键功能'),
+                subtitle: Text(_config.viewButtonAction.label),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _openViewButtonActionDialog,
+              ),
+            ListenableBuilder(
+              listenable: SuwayomiService.instance,
+              builder: (context, _) {
+                final orderText =
+                    formatNavTabOrder(SuwayomiService.instance.navTabOrder);
+                return isConsole
+                    ? PadActionRow(
+                        icon: Icons.reorder_rounded,
+                        title: '导航栏顺序',
+                        subtitle: orderText,
+                        onTap: () => showNavTabOrderDialog(context),
+                      )
+                    : ListTile(
+                        leading: const Icon(Icons.reorder_rounded),
+                        title: const Text('导航栏顺序'),
+                        subtitle: Text(
+                          orderText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () => showNavTabOrderDialog(context),
+                      );
+              },
+            ),
+            const Text(
+                '大屏模式 · 长按 LT 或 RT，推动左摇杆选择，松开扳机执行。LB / RB 切换页面，Y 打开键盘，Xbox 打开菜单，View 执行自定义功能。'),
+            ListenableBuilder(
+                listenable:
+                    Listenable.merge([_gamepad.console, _gamepad.connected]),
+                builder: (_, child) {
+                  final subtitle = _config.autoConsoleOnConnect
+                      ? '已开启热切换：连接自动进入，断开自动切回 PC 模式。'
+                      : '连接手柄时询问。双击左摇杆可在手柄界面与 PC 模式间切换。';
+                  return _gamepad.console.value
+                      ? PadSwitchRow(
+                          icon: Icons.tv_rounded,
+                          title: '手柄界面',
+                          subtitle: subtitle,
+                          value: _gamepad.console.value,
+                          onChanged: _gamepad.connected.value
+                              ? _gamepad.chooseConsole
+                              : null,
+                        )
+                      : SwitchListTile(
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 4),
+                          title: const Text('手柄界面'),
+                          subtitle: Text(subtitle),
+                          value: _gamepad.console.value,
+                          onChanged: _gamepad.connected.value
+                              ? _gamepad.chooseConsole
+                              : null,
+                        );
+                }),
+            if (isConsole)
+              PadSwitchRow(
+                icon: Icons.swap_horiz_rounded,
+                title: '手柄热切换',
+                subtitle: '开启后连接手柄自动进入手柄界面，断开手柄自动切回 PC 模式',
+                value: _config.autoConsoleOnConnect,
+                onChanged: (v) {
+                  _config.autoConsoleOnConnect = v;
+                  if (v && _gamepad.connected.value && !_gamepad.console.value) {
+                    _gamepad.chooseConsole(true);
+                  }
+                },
+              )
+            else
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                title: const Text('手柄热切换'),
+                subtitle: const Text('开启后连接手柄自动进入手柄界面，断开手柄自动切回 PC 模式'),
+                value: _config.autoConsoleOnConnect,
+                onChanged: (v) {
+                  _config.autoConsoleOnConnect = v;
+                  if (v && _gamepad.connected.value && !_gamepad.console.value) {
+                    _gamepad.chooseConsole(true);
+                  }
+                },
+              ),
+            if (isConsole)
+              PadSwitchRow(
+                icon: Icons.mouse_rounded,
+                title: '全局鼠标模式',
+                subtitle: '单击左摇杆切换鼠标与快捷键。阅读器外双击左摇杆切换手柄界面。仅在本软件位于前台时响应。',
+                value: _config.pointerMode,
+                onChanged: (value) => _config.pointerMode = value,
+              )
+            else
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                title: const Text('全局鼠标模式'),
+                subtitle: const Text(
+                    '单击左摇杆切换鼠标与快捷键。阅读器外双击左摇杆切换手柄界面。仅在本软件位于前台时响应。'),
+                value: _config.pointerMode,
+                onChanged: (value) => _config.pointerMode = value,
+              ),
+            const Padding(
+                padding: EdgeInsets.all(8),
+                child: Text(
+                    '旧版焦点导航 · 左摇杆或十字键移动焦点，A 确认，B 返回，X 长按操作，Y 键盘，右摇杆或 LB / RB 上下滚动。进入阅读器时自动暂停。')),
+            if (_config.pointerMode) ...[
+              const Padding(
+                  padding: EdgeInsets.fromLTRB(8, 4, 8, 12),
+                  child: Text(
+                      '左摇杆移动指针，按住 LT 微调。右摇杆上下或左右滚动，LT + 右摇杆上下缩放（Ctrl + 滚轮）。\n'
+                      'A 或 RT 左键，按住拖动。View 双击，X 右键，按下右摇杆为中键。\n'
+                      'LB / RB 鼠标后退与前进。十字键控制方向，Menu 确认，B 返回。\n'
+                      'Y 打开或关闭屏幕键盘。先点击输入框，再用指针选字。中/英键模拟 Shift，需系统输入法支持。')),
+              _buildSliderTile(
+                context: context,
+                title: '指针速度',
+                valueLabel: '${_config.pointerSpeed.toStringAsFixed(1)}×',
+                value: _config.pointerSpeed,
+                min: 0.3,
+                max: 2.5,
+                divisions: 22,
+                onChanged: (v) => _config.pointerSpeed = v,
+              ),
+            ],
+          ],
           _buildSliderTile(
             context: context,
             title: '摇杆死区',
@@ -394,7 +667,7 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
       ),
       const SizedBox(height: 14),
       _InputSectionCard(
-        title: 'Xbox 手柄按键',
+        title: 'Xbox 手柄按键（快捷键模式）',
         icon: Icons.gamepad_rounded,
         children: [
           _buildGroupHeader(context, '阅读器'),
@@ -405,14 +678,23 @@ class _SuwayomiInputSettingsPageState extends State<SuwayomiInputSettingsPage> {
         ],
       ),
       const SizedBox(height: 16),
-      Align(
-        alignment: Alignment.centerRight,
-        child: OutlinedButton.icon(
-          onPressed: _confirmResetDefaults,
-          icon: const Icon(Icons.restore_rounded, size: 18),
-          label: const Text('恢复默认设置'),
+      if (isConsole)
+        PadActionRow(
+          icon: Icons.restore_rounded,
+          title: '恢复默认设置',
+          destructive: true,
+          trailingIcon: null,
+          onTap: _confirmResetDefaults,
+        )
+      else
+        Align(
+          alignment: Alignment.centerRight,
+          child: OutlinedButton.icon(
+            onPressed: _confirmResetDefaults,
+            icon: const Icon(Icons.restore_rounded, size: 18),
+            label: const Text('恢复默认设置'),
+          ),
         ),
-      ),
     ];
 
     if (widget.embedded) {
@@ -835,7 +1117,7 @@ class _GamepadBindDialogState extends State<_GamepadBindDialog> {
                     Expanded(
                       child: Text(
                         selected == null
-                            ? '直接按下 Xbox 手柄按键，或在下方选择'
+                            ? '鼠标模式请在下方选择，快捷键模式可直接按键'
                             : '当前已选：${selected.displayLabel}',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colors.primary,
@@ -880,7 +1162,8 @@ class _GamepadBindDialogState extends State<_GamepadBindDialog> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  for (final btn in GamepadButton.values)
+                  for (final btn in GamepadButton.values
+                      .where((b) => b != GamepadButton.lStickClick))
                     ChoiceChip(
                       label: Text(btn.displayLabel),
                       selected: selected == btn,

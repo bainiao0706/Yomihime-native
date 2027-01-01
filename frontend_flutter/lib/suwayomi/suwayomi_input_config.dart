@@ -5,6 +5,84 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/app.dart';
 
+enum WheelAction {
+  library('书架'),
+  updates('更新'),
+  history('历史'),
+  browse('浏览'),
+  more('更多'),
+  queue('下载队列'),
+  search('全局搜索'),
+  settings('设置'),
+  downloads('已下载'),
+  stats('阅读统计'),
+  calendar('更新日历'),
+  backup('同步与备份'),
+  quick('快速查找'),
+  sources('图源管理'),
+  errors('更新错误'),
+  keyboard('虚拟键盘'),
+  mouse('鼠标模式');
+
+  const WheelAction(this.label);
+  final String label;
+  static const maxItems = 10;
+  static const maxQuickMenuItems = 14;
+  static const left = [
+    library,
+    updates,
+    history,
+    browse,
+    more,
+    queue,
+    search,
+    settings
+  ];
+  static const right = [
+    quick,
+    downloads,
+    stats,
+    calendar,
+    backup
+  ];
+  static const defaultQuickMenu = [
+    library,
+    updates,
+    history,
+    browse,
+    more,
+    search,
+    queue,
+    settings,
+    mouse,
+  ];
+  static List<WheelAction> decode(Object? raw, bool rt) {
+    final names = values.asNameMap();
+    final result = <WheelAction>{};
+    if (raw is List) {
+      for (final name in raw) {
+        final action = names[name];
+        if (action != null) result.add(action);
+        if (result.length == maxItems) break;
+      }
+    }
+    return result.isEmpty ? (rt ? right : left) : List.unmodifiable(result);
+  }
+
+  static List<WheelAction> decodeQuickMenu(Object? raw) {
+    final names = values.asNameMap();
+    final result = <WheelAction>{};
+    if (raw is List) {
+      for (final name in raw) {
+        final action = names[name];
+        if (action != null) result.add(action);
+        if (result.length == maxQuickMenuItems) break;
+      }
+    }
+    return result.isEmpty ? defaultQuickMenu : List.unmodifiable(result);
+  }
+}
+
 enum InputAction {
   // Reader actions
   nextPage,
@@ -315,6 +393,63 @@ class InputControlConfig extends ChangeNotifier {
 
   bool _keyboardEnabled = true;
   bool _gamepadEnabled = true;
+  List<WheelAction> _lt = WheelAction.left, _rt = WheelAction.right;
+  List<WheelAction> _quickMenu = WheelAction.defaultQuickMenu;
+  List<WheelAction> wheel(bool rt) => rt ? _rt : _lt;
+  List<WheelAction> get quickMenuItems => _quickMenu;
+  void setWheel(bool rt, List<WheelAction> items) {
+    final actions = WheelAction.decode(items.map((e) => e.name).toList(), rt);
+    if (rt) {
+      _rt = actions;
+    } else {
+      _lt = actions;
+    }
+    notifyListeners();
+    save();
+  }
+
+  void setQuickMenu(List<WheelAction> items) {
+    _quickMenu =
+        WheelAction.decodeQuickMenu(items.map((e) => e.name).toList());
+    notifyListeners();
+    save();
+  }
+
+  void resetQuickMenu() {
+    _quickMenu = WheelAction.defaultQuickMenu;
+    notifyListeners();
+    save();
+  }
+
+  bool _coverTint = true;
+  bool get coverTint => _coverTint;
+  set coverTint(bool enabled) {
+    if (_coverTint == enabled) return;
+    _coverTint = enabled;
+    notifyListeners();
+    save();
+  }
+
+  WheelAction _viewButtonAction = WheelAction.search;
+  WheelAction get viewButtonAction => _viewButtonAction;
+  set viewButtonAction(WheelAction value) {
+    if (_viewButtonAction == value) return;
+    _viewButtonAction = value;
+    notifyListeners();
+    save();
+  }
+
+  bool _autoConsoleOnConnect = false;
+  bool get autoConsoleOnConnect => _autoConsoleOnConnect;
+  set autoConsoleOnConnect(bool enabled) {
+    if (_autoConsoleOnConnect == enabled) return;
+    _autoConsoleOnConnect = enabled;
+    notifyListeners();
+    save();
+  }
+
+  bool _pointerMode = true;
+  double _pointerSpeed = 1;
   double _stickDeadzone = 0.28;
   double _stickScrollSpeed = 1.0;
   int _repeatDelayMs = 320;
@@ -324,6 +459,24 @@ class InputControlConfig extends ChangeNotifier {
 
   bool get keyboardEnabled => _keyboardEnabled;
   bool get gamepadEnabled => _gamepadEnabled;
+  bool get pointerMode => _pointerMode;
+  double get pointerSpeed => _pointerSpeed;
+
+  set pointerMode(bool value) {
+    if (_pointerMode == value) return;
+    _pointerMode = value;
+    notifyListeners();
+    save();
+  }
+
+  set pointerSpeed(double value) {
+    final speed = value.clamp(0.3, 2.5).toDouble();
+    if (_pointerSpeed == speed) return;
+    _pointerSpeed = speed;
+    notifyListeners();
+    save();
+  }
+
   double get stickDeadzone => _stickDeadzone;
   double get stickScrollSpeed => _stickScrollSpeed;
   int get repeatDelayMs => _repeatDelayMs;
@@ -383,8 +536,16 @@ class InputControlConfig extends ChangeNotifier {
   }
 
   void _applyDefaults() {
+    _lt = WheelAction.left;
+    _rt = WheelAction.right;
+    _quickMenu = WheelAction.defaultQuickMenu;
     _keyboardEnabled = true;
     _gamepadEnabled = true;
+    _coverTint = true;
+    _viewButtonAction = WheelAction.search;
+    _autoConsoleOnConnect = false;
+    _pointerMode = true;
+    _pointerSpeed = 1;
     _stickDeadzone = 0.28;
     _stickScrollSpeed = 1.0;
     _repeatDelayMs = 320;
@@ -501,6 +662,21 @@ class InputControlConfig extends ChangeNotifier {
       _gamepadEnabled = decoded['gamepadEnabled'] is bool
           ? decoded['gamepadEnabled'] as bool
           : true;
+      _lt = WheelAction.decode(decoded['ltWheel'], false);
+      _rt = WheelAction.decode(decoded['rtWheel'], true);
+      _quickMenu = WheelAction.decodeQuickMenu(decoded['quickMenu']);
+      _coverTint = decoded['consoleCoverTint'] != false;
+      final rawViewAction = decoded['viewAction'];
+      _viewButtonAction = rawViewAction is String
+          ? (WheelAction.values.asNameMap()[rawViewAction] ??
+              WheelAction.search)
+          : WheelAction.search;
+      _autoConsoleOnConnect = decoded['autoConsoleOnConnect'] == true;
+      _pointerMode = decoded['pointerMode'] != false;
+      if (decoded['pointerSpeed'] is num) {
+        _pointerSpeed =
+            (decoded['pointerSpeed'] as num).clamp(0.3, 2.5).toDouble();
+      }
       if (decoded['stickDeadzone'] is num) {
         _stickDeadzone = (decoded['stickDeadzone'] as num)
             .toDouble()
@@ -581,7 +757,9 @@ class InputControlConfig extends ChangeNotifier {
     return null;
   }
 
-  Future<void> save() async {
+  Future<void> _pendingSave = Future.value();
+  Future<void> save() => _pendingSave = _pendingSave.then((_) => _saveNow());
+  Future<void> _saveNow() async {
     final file = _configFile;
     if (file == null) return;
     try {
@@ -591,6 +769,14 @@ class InputControlConfig extends ChangeNotifier {
       final payload = <String, dynamic>{
         'keyboardEnabled': _keyboardEnabled,
         'gamepadEnabled': _gamepadEnabled,
+        'ltWheel': _lt.map((e) => e.name).toList(),
+        'rtWheel': _rt.map((e) => e.name).toList(),
+        'quickMenu': _quickMenu.map((e) => e.name).toList(),
+        'consoleCoverTint': _coverTint,
+        'viewAction': _viewButtonAction.name,
+        'autoConsoleOnConnect': _autoConsoleOnConnect,
+        'pointerMode': _pointerMode,
+        'pointerSpeed': _pointerSpeed,
         'stickDeadzone': _stickDeadzone,
         'stickScrollSpeed': _stickScrollSpeed,
         'repeatDelayMs': _repeatDelayMs,

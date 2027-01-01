@@ -31,23 +31,49 @@ class SmoothScrollProvider extends StatefulWidget {
 
   final Widget Function(BuildContext, ScrollController, ScrollPhysics) builder;
 
-  static bool get isMouseScroll => _SmoothScrollProviderState._isMouseScroll;
+  static bool get isMouseScroll => _SmoothScrollProviderState._lastIsMouseScroll;
 
   @override
   State<SmoothScrollProvider> createState() => _SmoothScrollProviderState();
 }
 
 class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
-  late final ScrollController _controller;
+  late ScrollController _controller;
+
+  late bool _ownsController;
 
   double? _futurePosition;
 
-  static bool _isMouseScroll = App.isDesktop;
+  static bool _lastIsMouseScroll = App.isDesktop;
+
+  bool _isMouseScroll = _lastIsMouseScroll;
 
   @override
   void initState() {
+    _ownsController = widget.controller == null;
     _controller = widget.controller ?? ScrollController();
     super.initState();
+  }
+
+  @override
+  void didUpdateWidget(covariant SmoothScrollProvider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _controller = widget.controller ?? ScrollController();
+      _futurePosition = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_ownsController) {
+      _controller.dispose();
+    }
+    super.dispose();
   }
 
   @override
@@ -62,21 +88,24 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (event) {
-        if (_isMouseScroll) {
+        if (_isMouseScroll && mounted) {
           setState(() {
             _isMouseScroll = false;
+            _lastIsMouseScroll = false;
           });
         }
       },
       onPointerSignal: (pointerSignal) {
         if (pointerSignal is PointerScrollEvent) {
           if (pointerSignal.kind == PointerDeviceKind.mouse &&
-              !_isMouseScroll) {
+              !_isMouseScroll &&
+              mounted) {
             setState(() {
               _isMouseScroll = true;
+              _lastIsMouseScroll = true;
             });
           }
-          if (!_isMouseScroll) return;
+          if (!_isMouseScroll || !_controller.hasClients) return;
           var currentLocation = _controller.position.pixels;
           _futurePosition ??= currentLocation;
           double k = (_futurePosition! - currentLocation).abs() / 1600 + 1;
@@ -119,7 +148,7 @@ class AppScrollBar extends StatefulWidget {
 }
 
 class _AppScrollBarState extends State<AppScrollBar> {
-  late final ScrollController _scrollController;
+  late ScrollController _scrollController;
 
   double minExtent = 0;
   double maxExtent = 0;
@@ -146,7 +175,9 @@ class _AppScrollBarState extends State<AppScrollBar> {
     super.initState();
     _scrollController = widget.controller;
     _scrollController.addListener(onChanged);
-    Future.microtask(onChanged);
+    Future.microtask(() {
+      if (mounted) onChanged();
+    });
     _dragGestureRecognizer = VerticalDragGestureRecognizer()
       ..onUpdate = onUpdate
       ..onStart = (_) {
@@ -155,6 +186,19 @@ class _AppScrollBarState extends State<AppScrollBar> {
       ..onEnd = (_) {
         _scheduleHide();
       };
+  }
+
+  @override
+  void didUpdateWidget(covariant AppScrollBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _scrollController.removeListener(onChanged);
+      _scrollController = widget.controller;
+      _scrollController.addListener(onChanged);
+      Future.microtask(() {
+        if (mounted) onChanged();
+      });
+    }
   }
 
   @override
@@ -204,8 +248,9 @@ class _AppScrollBarState extends State<AppScrollBar> {
   }
 
   void onUpdate(DragUpdateDetails details) {
-    if (maxExtent - minExtent <= 0 ||
-        viewHeight == 0 ||
+    if (!_scrollController.hasClients ||
+        maxExtent - minExtent <= 0 ||
+        viewHeight <= _scrollIndicatorSize ||
         details.primaryDelta == null) {
       return;
     }
@@ -218,7 +263,7 @@ class _AppScrollBarState extends State<AppScrollBar> {
   }
 
   void onChanged() {
-    if (_scrollController.positions.isEmpty) return;
+    if (!mounted || !_scrollController.hasClients) return;
     var position = _scrollController.position;
 
     if (position.minScrollExtent == minExtent &&
@@ -248,11 +293,11 @@ class _AppScrollBarState extends State<AppScrollBar> {
               listenable: _thumbSignal,
               builder: (context, _) {
                 var scrollHeight = (maxExtent - minExtent);
-                var top = scrollHeight == 0
+                final maxTop = math.max(0.0, height - _scrollIndicatorSize);
+                var top = scrollHeight <= 0
                     ? 0.0
-                    : (position - minExtent) /
-                          scrollHeight *
-                          (height - _scrollIndicatorSize);
+                    : ((position - minExtent) / scrollHeight * maxTop)
+                        .clamp(0.0, maxTop);
                 return Positioned(
                   top: top + widget.topPadding,
                   right: 0,

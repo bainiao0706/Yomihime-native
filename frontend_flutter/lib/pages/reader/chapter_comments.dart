@@ -66,6 +66,7 @@ class _ChapterCommentsPageState extends State<ChapterCommentsPage> {
       appdata.settings.length > 102 && appdata.settings[102] == "1";
 
   List<Comment>? _paging;
+  bool _loadMoreFailed = false;
 
   @override
   void initState() {
@@ -239,8 +240,11 @@ class _ChapterCommentsPageState extends State<ChapterCommentsPage> {
     if (identical(_paging, comments)) _paging = null;
     if (!mounted || _loading || !identical(comments, _comments)) return;
     if (res.error) {
+      _loadMoreFailed = true;
       context.showMessage(message: res.errorMessage ?? "Unknown Error");
+      setState(() {});
     } else {
+      _loadMoreFailed = false;
       var filteredComments = res.data.where((c) => !_shouldBlockComment(c)).toList();
       setState(() {
         comments.addAll(filteredComments);
@@ -334,6 +338,7 @@ class _ChapterCommentsPageState extends State<ChapterCommentsPage> {
           setState(() {
             _loading = true;
             _error = null;
+            _loadMoreFailed = false;
           });
           firstLoad();
         },
@@ -393,6 +398,19 @@ class _ChapterCommentsPageState extends State<ChapterCommentsPage> {
 
                     if (index == _comments!.length) {
                       if (_page < (maxPage ?? _page + 1)) {
+                        if (_loadMoreFailed) {
+                          return Center(
+                            child: TextButton(
+                              onPressed: () {
+                                setState(() {
+                                  _loadMoreFailed = false;
+                                });
+                                loadMore();
+                              },
+                              child: Text("重试".tl),
+                            ),
+                          );
+                        }
                         loadMore();
                         return const ListLoadingIndicator();
                       } else {
@@ -590,9 +608,11 @@ class _ChapterCommentTileState extends State<_ChapterCommentTile> {
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
           if (widget.comment.score != null &&
+              widget.comment.id != null &&
               widget.source.voteCommentFunc != null)
             buildVote(),
           if (widget.comment.score != null &&
+              widget.comment.id != null &&
               widget.source.likeCommentFunc != null)
             buildLike(),
           // Only show reply button if comment has both id and replyCount
@@ -660,14 +680,15 @@ class _ChapterCommentTileState extends State<_ChapterCommentTile> {
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
         onTap: () async {
-          if (isLiking) return;
+          final commentId = widget.comment.id;
+          if (isLiking || commentId == null) return;
           setState(() {
             isLiking = true;
           });
           var res = await widget.source.likeCommentFunc!(
             widget.comicId,
             widget.epId,
-            widget.comment.id!,
+            commentId,
             !isLiked,
           );
           if (!mounted) return;
@@ -711,7 +732,8 @@ class _ChapterCommentTileState extends State<_ChapterCommentTile> {
   bool isVotingDown = false;
 
   void vote(bool isUp) async {
-    if (isVotingUp || isVotingDown) return;
+    final commentId = widget.comment.id;
+    if (isVotingUp || isVotingDown || commentId == null) return;
     setState(() {
       if (isUp) {
         isVotingUp = true;
@@ -723,7 +745,7 @@ class _ChapterCommentTileState extends State<_ChapterCommentTile> {
     var res = await widget.source.voteCommentFunc!(
       widget.comicId,
       widget.epId,
-      widget.comment.id!,
+      commentId,
       isUp,
       isCancel,
     );
@@ -903,13 +925,47 @@ class _CommentImage {
 class _RichCommentContentState extends State<_RichCommentContent> {
   List<InlineSpan> textSpan = [];
   List<_CommentImage> images = [];
-  bool isRendered = false;
+  final List<TapGestureRecognizer> _recognizers = [];
+  String? _renderedText;
+  Color? _renderedPrimaryColor;
+  Brightness? _renderedBrightness;
+
+  void _clearRendered() {
+    for (final recognizer in _recognizers) {
+      recognizer.dispose();
+    }
+    _recognizers.clear();
+    textSpan = [];
+    images = [];
+  }
+
+  @override
+  void dispose() {
+    _clearRendered();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RichCommentContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _clearRendered();
+      render();
+      _renderedText = widget.text;
+    }
+  }
 
   @override
   void didChangeDependencies() {
-    if (!isRendered) {
+    final theme = Theme.of(context);
+    if (_renderedText != widget.text ||
+        _renderedPrimaryColor != theme.colorScheme.primary ||
+        _renderedBrightness != theme.brightness) {
+      _clearRendered();
       render();
-      isRendered = true;
+      _renderedText = widget.text;
+      _renderedPrimaryColor = theme.colorScheme.primary;
+      _renderedBrightness = theme.brightness;
     }
     super.didChangeDependencies();
   }
@@ -949,39 +1005,41 @@ class _RichCommentContentState extends State<_RichCommentContent> {
             var tagContent = text.substring(i + 1, j);
             var splits = tagContent.split(' ');
             splits.removeWhere((element) => element.isEmpty);
-            var tagName = splits[0];
-            var attributes = <String, String>{};
-            for (var k = 1; k < splits.length; k++) {
-              var attr = splits[k];
-              var attrSplits = attr.split('=');
-              if (attrSplits.length == 2) {
-                attributes[attrSplits[0]] = attrSplits[1].replaceAll('"', '');
+            if (splits.isNotEmpty) {
+              var tagName = splits[0];
+              var attributes = <String, String>{};
+              for (var k = 1; k < splits.length; k++) {
+                var attr = splits[k];
+                var attrSplits = attr.split('=');
+                if (attrSplits.length == 2) {
+                  attributes[attrSplits[0]] = attrSplits[1].replaceAll('"', '');
+                }
               }
-            }
-            const acceptedTags = [
-              'img', 'a', 'b', 'i', 'u', 's', 'br', 'span', 'strong',
-            ];
-            if (acceptedTags.contains(tagName)) {
-              writeBuffer();
-              if (tagName == 'img') {
-                var url = attributes['src'];
-                String? link;
-                for (var tag in s) {
-                  if (tag.name == 'a') {
-                    link = tag.attributes['href'];
-                    break;
+              const acceptedTags = [
+                'img', 'a', 'b', 'i', 'u', 's', 'br', 'span', 'strong',
+              ];
+              if (acceptedTags.contains(tagName)) {
+                writeBuffer();
+                if (tagName == 'img') {
+                  var url = attributes['src'];
+                  String? link;
+                  for (var tag in s) {
+                    if (tag.name == 'a') {
+                      link = tag.attributes['href'];
+                      break;
+                    }
                   }
+                  if (url != null) {
+                    images.add(_CommentImage(url, link));
+                  }
+                } else if (tagName == 'br') {
+                  buffer.write('\n');
+                } else {
+                  s.add(_Tag(tagName, attributes));
                 }
-                if (url != null) {
-                  images.add(_CommentImage(url, link));
-                }
-              } else if (tagName == 'br') {
-                buffer.write('\n');
-              } else {
-                s.add(_Tag(tagName, attributes));
+                i = j + 1;
+                continue;
               }
-              i = j + 1;
-              continue;
             }
           }
         } else {
@@ -991,17 +1049,19 @@ class _RichCommentContentState extends State<_RichCommentContent> {
             var tagContent = text.substring(i + 2, j);
             var splits = tagContent.split(' ');
             splits.removeWhere((element) => element.isEmpty);
-            var tagName = splits[0];
-            if (s.isNotEmpty && s.last.name == tagName) {
-              writeBuffer();
-              s.removeLast();
-              i = j + 1;
-              continue;
-            }
-            if (tagName == 'br') {
-              i = j + 1;
-              buffer.write('\n');
-              continue;
+            if (splits.isNotEmpty) {
+              var tagName = splits[0];
+              if (s.isNotEmpty && s.last.name == tagName) {
+                writeBuffer();
+                s.removeLast();
+                i = j + 1;
+                continue;
+              }
+              if (tagName == 'br') {
+                i = j + 1;
+                buffer.write('\n');
+                continue;
+              }
             }
           }
         }
@@ -1018,14 +1078,16 @@ class _RichCommentContentState extends State<_RichCommentContent> {
         var url = text.substring(i, j);
         if (url.startsWith('http')) {
           writeBuffer();
+          final recognizer = TapGestureRecognizer()
+            ..onTap = () {
+              _Tag.handleLink(url);
+            };
+          _recognizers.add(recognizer);
           textSpan.add(
             TextSpan(
               text: url,
               style: TextStyle(color: Theme.of(context).colorScheme.primary),
-              recognizer: TapGestureRecognizer()
-                ..onTap = () {
-                  _Tag.handleLink(url);
-                },
+              recognizer: recognizer,
             ),
           );
           i = j;
@@ -1113,9 +1175,11 @@ class _EmbeddedChapterCommentsPageState
   int _page = 1;
   int? maxPage;
   var textController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
   bool sending = false;
 
   List<Comment>? _paging;
+  bool _loadMoreFailed = false;
 
   @override
   void initState() {
@@ -1126,6 +1190,7 @@ class _EmbeddedChapterCommentsPageState
   @override
   void dispose() {
     textController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -1167,10 +1232,13 @@ class _EmbeddedChapterCommentsPageState
     if (identical(_paging, comments)) _paging = null;
     if (!mounted || _loading || !identical(comments, _comments)) return;
     if (res.error) {
+      _loadMoreFailed = true;
       if (mounted) {
         context.showMessage(message: res.errorMessage ?? "Unknown Error");
+        setState(() {});
       }
     } else if (mounted) {
+      _loadMoreFailed = false;
       var filteredComments =
           res.data.where((c) => !_shouldBlockComment(c)).toList();
       setState(() {
@@ -1249,6 +1317,7 @@ class _EmbeddedChapterCommentsPageState
           setState(() {
             _loading = true;
             _error = null;
+            _loadMoreFailed = false;
           });
           firstLoad();
         },
@@ -1267,14 +1336,13 @@ class _EmbeddedChapterCommentsPageState
   Widget _buildCommentsList(bool showAvatar) {
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
     final crossAxisCount = isLandscape ? 2 : 1;
-    final scrollController = ScrollController();
     
     return Scrollbar(
-      controller: scrollController,
+      controller: _scrollController,
       thumbVisibility: true,
       thickness: 8,
       child: MasonryGridView.count(
-        controller: scrollController,
+        controller: _scrollController,
         crossAxisCount: crossAxisCount,
         mainAxisSpacing: 0,
         crossAxisSpacing: 0,
@@ -1283,6 +1351,19 @@ class _EmbeddedChapterCommentsPageState
         itemBuilder: (context, index) {
           if (index == _comments!.length) {
             if (_page < (maxPage ?? _page + 1)) {
+              if (_loadMoreFailed) {
+                return Center(
+                  child: TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _loadMoreFailed = false;
+                      });
+                      loadMore();
+                    },
+                    child: Text("重试".tl),
+                  ),
+                );
+              }
               loadMore();
               return const ListLoadingIndicator();
             } else {

@@ -1,8 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/platform_utils.dart';
+import 'package:pica_comic/utils/io_extensions.dart';
 import 'package:share_plus/share_plus.dart' as share_plus;
 
 class AppShare {
@@ -66,7 +68,8 @@ class AppShare {
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
     }
-    final safeName = filename.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final base = p.basename(filename);
+    final safeName = sanitizeFileName(base);
     final file = File('${dir.path}${Platform.pathSeparator}$safeName');
     await file.writeAsBytes(data, flush: true);
     return file;

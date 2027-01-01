@@ -87,7 +87,8 @@ class TranslatedImageProvider
     }
 
     final imageBytes = await read();
-    if (ImageTranslationService.isReadyForLang(translationConfig.sourceLang)) {
+    if (TranslationConfig.autoTranslateOnRead &&
+        ImageTranslationService.isReadyForLang(translationConfig.sourceLang)) {
       service.schedule(
         translationKey,
         cid,
@@ -106,6 +107,9 @@ class TranslatedImageProvider
   Future<TranslatedImageProvider> obtainKey(ImageConfiguration configuration) {
     return Future.value(this);
   }
+
+  @override
+  String get cacheKey => ImageManager.resolveCustomCacheKey(imageKey);
 
   @override
   String get key => '$imageKey@$translationKey#${translationConfig.mode.token}'

@@ -94,8 +94,13 @@ class JmSettings extends StatefulWidget {
     JmDomainList? remoteList;
     if (fetchLatest) {
       final loading = showLoadingDialog(context);
-      final res = await JmNetwork().fetchDomainListFromGitHub();
-      loading.close();
+      final res = await () async {
+        try {
+          return await JmNetwork().fetchDomainListFromGitHub();
+        } finally {
+          loading.close();
+        }
+      }();
       if (res.error) {
         showToast(message: "${"更新失败".tl}: ${res.errorMessage}");
       } else {
@@ -253,8 +258,13 @@ class JmSettings extends StatefulWidget {
     JmDomainList? remoteList;
     if (fetchLatest) {
       final loading = showLoadingDialog(context);
-      final res = await JmNetwork().fetchDomainListFromGitHub();
-      loading.close();
+      final res = await () async {
+        try {
+          return await JmNetwork().fetchDomainListFromGitHub();
+        } finally {
+          loading.close();
+        }
+      }();
       if (res.error) {
         showToast(message: "${"更新失败".tl}: ${res.errorMessage}");
       } else {
@@ -437,6 +447,7 @@ class JmSettings extends StatefulWidget {
       try {
         var res = await JmNetwork().dailyChk();
         controller?.close();
+        controller = null;
         var title = res.success ? "签到成功".tl : "签到失败".tl;
         var msg =
             res.success ? "${res.subData}".tl : (res.errorMessage ?? "Error");
@@ -543,7 +554,8 @@ class _JmSettingsState extends State<JmSettings> {
           leading: const Icon(Icons.dns_outlined),
           title: Text("图片分流".tl),
           trailing: components.Select(
-            initialValue: int.parse(appdata.appSettings.jmImgUrlIndex),
+            initialValue: (int.tryParse(appdata.appSettings.jmImgUrlIndex) ?? 0)
+                .clamp(0, 3),
             values: [
               "分流1".tl,
               "分流2".tl,
@@ -561,7 +573,7 @@ class _JmSettingsState extends State<JmSettings> {
           leading: const Icon(Icons.favorite_border),
           title: Text("收藏夹漫画排序模式".tl),
           trailing: components.Select(
-            initialValue: int.parse(appdata.settings[42]),
+            initialValue: (int.tryParse(appdata.settings[42]) ?? 0).clamp(0, 1),
             width: App.locale.languageCode == "en" ? 130 : 120,
             values: [
               "最新收藏".tl,
@@ -628,9 +640,14 @@ class _JmDomainOptionRowState extends State<_JmDomainOptionRow> {
       }
       final url = JmNetwork.normalizeDomain(raw);
       final stopwatch = Stopwatch()..start();
-      await Dio()
-          .head(url, options: Options(validateStatus: (_) => true))
-          .timeout(const Duration(seconds: 3));
+      final dio = Dio();
+      try {
+        await dio
+            .head(url, options: Options(validateStatus: (_) => true))
+            .timeout(const Duration(seconds: 3));
+      } finally {
+        dio.close();
+      }
       stopwatch.stop();
       return stopwatch.elapsedMilliseconds;
     } catch (_) {

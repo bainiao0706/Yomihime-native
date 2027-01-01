@@ -20,6 +20,10 @@ class EnhancedComicImage extends StatefulWidget {
     required this.builder,
   });
 
+  /// Transient compare-original bypass controlled by the reader console overlay.
+  /// Does not mutate persisted [ImageEnhanceShader] settings.
+  static final ValueNotifier<bool> bypass = ValueNotifier<bool>(false);
+
   final ui.Image image;
 
   /// Paints the enhanced image, or [image] itself until that is ready.
@@ -49,9 +53,18 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
         ImageEnhanceShader.instance.gamma,
       );
 
+  void _onBypassChanged() {
+    if (!mounted) return;
+    if (!EnhancedComicImage.bypass.value) {
+      _maybeEnhance();
+    }
+    setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    EnhancedComicImage.bypass.addListener(_onBypassChanged);
     _maybeEnhance();
   }
 
@@ -68,6 +81,7 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
       _disposeEnhanced();
       return;
     }
+    if (EnhancedComicImage.bypass.value) return;
     final signature = _signature();
     if (_rendering || signature == _builtSignature) return;
     _rendering = true;
@@ -89,10 +103,21 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
     ui.Image source,
     ImageEnhanceShader shaderManager,
   ) async {
+    const maxDimension = 8192;
+    const maxPixels = 32 * 1024 * 1024;
+    if (source.width <= 0 ||
+        source.height <= 0 ||
+        source.width > maxDimension ||
+        source.height > maxDimension ||
+        source.width > maxPixels ~/ source.height) {
+      return null;
+    }
     ui.FragmentShader? shader;
     ui.Picture? picture;
+    ui.Image? retainedSource;
     try {
-      shader = shaderManager.shaderFor(source);
+      retainedSource = source.clone();
+      shader = shaderManager.shaderFor(retainedSource);
       if (shader == null) return null;
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
@@ -100,18 +125,23 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
       // sampler's texel grid exactly (uv = FlutterFragCoord / uSize).
       final paint = Paint()..shader = shader;
       canvas.drawRect(
-        Rect.fromLTWH(0, 0, source.width.toDouble(), source.height.toDouble()),
+        Rect.fromLTWH(
+          0,
+          0,
+          retainedSource.width.toDouble(),
+          retainedSource.height.toDouble(),
+        ),
         paint,
       );
       picture = recorder.endRecording();
-      return await picture.toImage(source.width, source.height);
+      return await picture.toImage(retainedSource.width, retainedSource.height);
     } catch (_) {
       return null;
     } finally {
-      // Both must be released even if toImage() throws, to avoid leaking
-      // native resources.
+      // All native handles must be released even if toImage() throws.
       picture?.dispose();
       shader?.dispose();
+      retainedSource?.dispose();
     }
   }
 
@@ -123,11 +153,12 @@ class _EnhancedComicImageState extends State<EnhancedComicImage> {
 
   @override
   void dispose() {
+    EnhancedComicImage.bypass.removeListener(_onBypassChanged);
     _disposeEnhanced();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) =>
-      widget.builder(_enhanced ?? widget.image);
+  Widget build(BuildContext context) => widget.builder(
+      EnhancedComicImage.bypass.value ? widget.image : (_enhanced ?? widget.image));
 }

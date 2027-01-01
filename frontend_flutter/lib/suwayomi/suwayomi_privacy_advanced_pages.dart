@@ -9,10 +9,12 @@ import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
+import 'gamepad_console.dart';
 import 'suwayomi_models.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_settings_sections.dart'
     show EmbeddedSettingsBridge, invokeEmbeddedSettingsBridge;
+import 'xbox_gamepad_service.dart';
 
 const _kCfIntervalOptions = <(int, String)>[
   (0, '不限速 (0 ms)'),
@@ -117,30 +119,82 @@ class SuwayomiAppLockOverlay extends StatefulWidget {
 }
 
 class _SuwayomiAppLockOverlayState extends State<SuwayomiAppLockOverlay> {
+  final _service = SuwayomiService.instance;
   final _pinController = TextEditingController();
   final _pinFocus = FocusNode();
   bool _obscure = true;
   String? _error;
+  Timer? _lockoutTimer;
+
+  bool get _isLockedOut => _service.isAppLockLockedOut;
+
+  int get _remainingLockoutSeconds => _service.appLockRemainingSeconds;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isLockedOut) {
+      _error = '失败次数过多，请 $_remainingLockoutSeconds 秒后重试';
+      _startLockoutTimer();
+    }
+  }
+
+  void _startLockoutTimer() {
+    _lockoutTimer?.cancel();
+    _lockoutTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (!_isLockedOut) {
+        timer.cancel();
+        setState(() {
+          _error = null;
+        });
+      } else {
+        setState(() {
+          _error = '失败次数过多，请 $_remainingLockoutSeconds 秒后重试';
+        });
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _lockoutTimer?.cancel();
     _pinFocus.dispose();
     _pinController.dispose();
     super.dispose();
   }
 
   void _unlock() {
+    if (_isLockedOut) {
+      setState(() => _error = '失败次数过多，请 $_remainingLockoutSeconds 秒后重试');
+      _startLockoutTimer();
+      return;
+    }
     final pin = _pinController.text;
     if (pin.isEmpty) {
       setState(() => _error = '请输入应用锁密码');
       _pinFocus.requestFocus();
       return;
     }
-    final ok = SuwayomiService.instance.unlockAppWithPin(pin);
+    final ok = _service.unlockAppWithPin(pin);
     if (!ok) {
-      setState(() => _error = '密码错误，请重试');
+      final remaining = _remainingLockoutSeconds;
+      final attempts = _service.appLockFailedAttempts;
+      setState(() {
+        if (remaining > 0) {
+          _error = '密码错误次数过多，请 $remaining 秒后重试';
+          _startLockoutTimer();
+        } else {
+          _error = '密码错误，请重试（已失败 $attempts 次）';
+        }
+      });
       _pinController.clear();
       _pinFocus.requestFocus();
+    } else {
+      _lockoutTimer?.cancel();
     }
   }
 
@@ -270,8 +324,12 @@ class _SuwayomiAppLockOverlayState extends State<SuwayomiAppLockOverlay> {
                         SizedBox(
                           height: 44,
                           child: FilledButton(
-                            onPressed: _unlock,
-                            child: const Text('解锁'),
+                            onPressed: _isLockedOut ? null : _unlock,
+                            child: Text(
+                              _isLockedOut
+                                  ? '请等待 $_remainingLockoutSeconds 秒'
+                                  : '解锁',
+                            ),
                           ),
                         ),
                       ],
@@ -346,7 +404,7 @@ class _SuwayomiPrivacySettingsPageState
           requireCurrentPin: false,
         ),
       );
-      if (pin == null || pin.isEmpty) return;
+      if (pin == null || pin.isEmpty || !mounted) return;
       await _service.enableAppLock(pin);
       _notify('已启用应用锁');
     } else {
@@ -358,7 +416,7 @@ class _SuwayomiPrivacySettingsPageState
           verify: _service.verifyAppLockPin,
         ),
       );
-      if (verified != true) return;
+      if (verified != true || !mounted) return;
       await _service.disableAppLock();
       _notify('已关闭应用锁');
     }
@@ -374,23 +432,46 @@ class _SuwayomiPrivacySettingsPageState
         verifyCurrentPin: _service.verifyAppLockPin,
       ),
     );
-    if (pin == null || pin.isEmpty) return;
+    if (pin == null || pin.isEmpty || !mounted) return;
     await _service.enableAppLock(pin);
     _notify('应用锁密码已更新');
   }
 
   @override
   Widget build(BuildContext context) {
+    final console = XboxGamepadService.instance.console.value;
     final isEmbedded = _service.isEmbeddedMode;
+    Widget switchRow({
+      required String title,
+      required String subtitle,
+      required bool value,
+      required ValueChanged<bool>? onChanged,
+    }) {
+      if (console) {
+        return PadSwitchRow(
+          title: title,
+          subtitle: subtitle,
+          value: value,
+          onChanged: onChanged,
+        );
+      }
+      return SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(title),
+        subtitle: Text(subtitle),
+        value: value,
+        onChanged: onChanged,
+      );
+    }
+
     final children = [
       _SectionCard(
         title: '安全',
         icon: Icons.shield_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('应用锁'),
-            subtitle: const Text('启动应用、从后台返回或手动锁定后需输入密码'),
+          switchRow(
+            title: '应用锁',
+            subtitle: '启动应用、从后台返回或手动锁定后需输入密码',
             value: _service.appLockEnabled,
             onChanged: _toggleAppLock,
           ),
@@ -414,10 +495,9 @@ class _SuwayomiPrivacySettingsPageState
             ),
             const SizedBox(height: 4),
           ],
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('隐藏通知内容'),
-            subtitle: const Text('开启后 Windows 更新通知不显示具体漫画标题'),
+          switchRow(
+            title: '隐藏通知内容',
+            subtitle: '开启后 Windows 更新通知不显示具体漫画标题',
             value: _service.hideNotificationContent,
             onChanged: _service.setHideNotificationContent,
           ),
@@ -428,10 +508,9 @@ class _SuwayomiPrivacySettingsPageState
         title: '隐私界面',
         icon: Icons.visibility_off_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('无痕模式'),
-            subtitle: const Text('阅读时暂停历史记录与预下载等痕迹写入'),
+          switchRow(
+            title: '无痕模式',
+            subtitle: '阅读时暂停历史记录与预下载等痕迹写入',
             value: _service.incognitoMode,
             onChanged: _service.setIncognitoMode,
           ),
@@ -481,10 +560,9 @@ class _SuwayomiPrivacySettingsPageState
         title: '诊断与日志',
         icon: Icons.analytics_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('发送匿名崩溃日志'),
-            subtitle: const Text('仅保存本机开关偏好，当前版本不自动上传数据'),
+          switchRow(
+            title: '发送匿名崩溃日志',
+            subtitle: '仅保存本机开关偏好，当前版本不自动上传数据',
             value: _service.privacySendCrashLogs,
             onChanged: _service.setPrivacySendCrashLogs,
           ),
@@ -624,7 +702,7 @@ class _SuwayomiAdvancedSettingsPageState
       '确认清除',
       destructive: true,
     );
-    if (!ok) return;
+    if (!mounted || !ok) return;
     await _run('清除全局 Cookie 与缓存失败', () async {
       await _service.client.execute(
         'mutation { clearCookiesAndCache(input: {}) { clientMutationId } }',
@@ -640,7 +718,7 @@ class _SuwayomiAdvancedSettingsPageState
       '确认清除',
       destructive: true,
     );
-    if (!ok) return;
+    if (!mounted || !ok) return;
     await _run('清除本地 WebView 数据失败', () async {
       final sep = Platform.pathSeparator;
       final candidates = <String>{
@@ -766,54 +844,67 @@ class _SuwayomiAdvancedSettingsPageState
       );
 
       var latestCookies = <Map<String, dynamic>>[];
-      var polling = false;
-      Future<void> pollCookies() async {
-        if (polling || wv.isClosed) return;
-        polling = true;
-        try {
-          final seen = <String>{};
-          final collected = <Map<String, dynamic>>[];
-          for (final targetUrl in <String>{url, lastUrl}) {
-            final targetHost = Uri.tryParse(targetUrl)?.host ?? host;
-            final list = await wv.getCookies(targetUrl);
-            for (final c in list) {
-              final domain = (c.domain ?? targetHost).replaceAll('\x00', '');
-              final name = c.name.replaceAll('\x00', '');
-              final value = (c.value?.toString() ?? '').replaceAll('\x00', '');
-              final path = (c.path ?? '/').replaceAll('\x00', '');
-              if (name.isEmpty) continue;
-              final cleanDomain =
-                  domain.toLowerCase().replaceFirst(RegExp(r'^\.'), '');
-              if (cleanDomain.isEmpty ||
-                  (host != cleanDomain && !host.endsWith('.$cleanDomain'))) {
-                continue;
-              }
-              final normalizedPath = path.isEmpty ? '/' : path;
-              final key = '$domain\x00$normalizedPath\x00$name';
-              if (!seen.add(key)) continue;
-              collected.add({
-                'name': name,
-                'value': value,
-                'domain': domain,
-                'path': normalizedPath,
-              });
-            }
-          }
-          if (collected.isNotEmpty) {
-            latestCookies = collected;
-          }
-        } catch (_) {
-        } finally {
-          polling = false;
+      Future<void>? activePoll;
+      Future<void> pollCookies({bool allowClosed = false}) {
+        if (activePoll != null) {
+          if (!allowClosed) return activePoll!;
+          return activePoll!.then((_) => pollCookies(allowClosed: true));
         }
+        if (!allowClosed && wv.isClosed) return Future<void>.value();
+        final future = () async {
+          try {
+            final seen = <String>{};
+            final collected = <Map<String, dynamic>>[];
+            for (final targetUrl in <String>{url, lastUrl}) {
+              final targetHost = Uri.tryParse(targetUrl)?.host ?? host;
+              final list = await wv.getCookies(targetUrl);
+              for (final c in list) {
+                final domain = (c.domain ?? targetHost).replaceAll('\x00', '');
+                final name = c.name.replaceAll('\x00', '');
+                final value = (c.value?.toString() ?? '').replaceAll('\x00', '');
+                final path = (c.path ?? '/').replaceAll('\x00', '');
+                if (name.isEmpty) continue;
+                final cleanDomain =
+                    domain.toLowerCase().replaceFirst(RegExp(r'^\.'), '');
+                if (cleanDomain.isEmpty ||
+                    (host != cleanDomain && !host.endsWith('.$cleanDomain'))) {
+                  continue;
+                }
+                final normalizedPath = path.isEmpty ? '/' : path;
+                final key = '$domain\x00$normalizedPath\x00$name';
+                if (!seen.add(key)) continue;
+                collected.add({
+                  'name': name,
+                  'value': value,
+                  'domain': domain,
+                  'path': normalizedPath,
+                });
+              }
+            }
+            if (collected.isNotEmpty) {
+              latestCookies = collected;
+            }
+          } catch (_) {
+          } finally {
+            activePoll = null;
+          }
+        }();
+        activePoll = future;
+        return future;
       }
 
       pollTimer = Timer.periodic(
         const Duration(milliseconds: 1200),
-        (_) => pollCookies(),
+        (_) => unawaited(pollCookies()),
       );
       await wv.onClose;
       pollTimer.cancel();
+      pollTimer = null;
+      // Wait for any in-flight poll and do a final cookie read before syncing.
+      if (activePoll != null) {
+        await activePoll;
+      }
+      await pollCookies(allowClosed: true);
 
       if (picked.sourceId != null &&
           !_service.isEmbeddedMode &&
@@ -865,7 +956,7 @@ class _SuwayomiAdvancedSettingsPageState
       '确认重置',
       destructive: true,
     );
-    if (!ok) return;
+    if (!mounted || !ok) return;
     await _run('重置失败', () async {
       final raw = appdata.translationSettings['readerSettings'];
       if (raw is Map && raw.isNotEmpty) {
@@ -888,11 +979,46 @@ class _SuwayomiAdvancedSettingsPageState
 
   @override
   Widget build(BuildContext context) {
+    final console = XboxGamepadService.instance.console.value;
     final isEmbedded = _service.isEmbeddedMode;
     final colors = Theme.of(context).colorScheme;
     final currentDoh = _kDohOptions.any((e) => e.$1 == _service.dohProvider)
         ? _service.dohProvider
         : 'none';
+    final currentDohLabel =
+        _kDohOptions.where((e) => e.$1 == currentDoh).firstOrNull?.$2 ?? '关闭';
+    final currentCfInterval = _kCfIntervalOptions
+            .any((e) => e.$1 == _service.cloudflareMinIntervalMs)
+        ? _service.cloudflareMinIntervalMs
+        : 800;
+    final currentCfIntervalLabel = _kCfIntervalOptions
+            .where((e) => e.$1 == currentCfInterval)
+            .firstOrNull
+            ?.$2 ??
+        '800 ms (推荐)';
+
+    Widget switchRow({
+      required String title,
+      required String subtitle,
+      required bool value,
+      required ValueChanged<bool>? onChanged,
+    }) {
+      if (console) {
+        return PadSwitchRow(
+          title: title,
+          subtitle: subtitle,
+          value: value,
+          onChanged: onChanged,
+        );
+      }
+      return SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(title),
+        subtitle: Text(subtitle),
+        value: value,
+        onChanged: onChanged,
+      );
+    }
 
     final children = [
       _SectionCard(
@@ -920,26 +1046,46 @@ class _SuwayomiAdvancedSettingsPageState
             trailing: const Icon(Icons.chevron_right),
             onTap: _busy ? null : _clearLocalWebViewData,
           ),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.dns_outlined),
-            title: const Text('DNS over HTTPS'),
-            subtitle: const Text('仅保存本机偏好，当前不会更改 DNS 解析方式'),
-            trailing: DropdownButton<String>(
-              value: currentDoh,
-              underline: const SizedBox.shrink(),
-              items: [
-                for (final (value, label) in _kDohOptions)
-                  DropdownMenuItem<String>(
-                    value: value,
-                    child: Text(label),
-                  ),
-              ],
-              onChanged: (value) {
-                if (value != null) _service.setDohProvider(value);
+          if (console)
+            PadActionRow(
+              icon: Icons.dns_outlined,
+              title: 'DNS over HTTPS',
+              subtitle: '仅保存本机偏好，当前不会更改 DNS 解析方式',
+              trailingText: currentDohLabel,
+              onTap: () async {
+                final chosen = await showPadChoiceDialog<String>(
+                  context: context,
+                  title: 'DNS over HTTPS',
+                  current: currentDoh,
+                  options: [
+                    for (final (value, label) in _kDohOptions)
+                      (value: value, label: label, subtitle: null),
+                  ],
+                );
+                if (chosen != null) _service.setDohProvider(chosen);
               },
+            )
+          else
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.dns_outlined),
+              title: const Text('DNS over HTTPS'),
+              subtitle: const Text('仅保存本机偏好，当前不会更改 DNS 解析方式'),
+              trailing: DropdownButton<String>(
+                value: currentDoh,
+                underline: const SizedBox.shrink(),
+                items: [
+                  for (final (value, label) in _kDohOptions)
+                    DropdownMenuItem<String>(
+                      value: value,
+                      child: Text(label),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null) _service.setDohProvider(value);
+                },
+              ),
             ),
-          ),
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.web_asset_outlined),
@@ -952,10 +1098,9 @@ class _SuwayomiAdvancedSettingsPageState
             trailing: const Icon(Icons.edit_outlined),
             onTap: _editUserAgent,
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('强制覆盖插件自带 User-Agent'),
-            subtitle: const Text('开启后，插件硬编码的 User-Agent 请求头也会被全局设置替换'),
+          switchRow(
+            title: '强制覆盖插件自带 User-Agent',
+            subtitle: '开启后，插件硬编码的 User-Agent 请求头也会被全局设置替换',
             value: _service.forceOverrideUserAgent,
             onChanged: (value) {
               if (_service.isEmbeddedMode) {
@@ -972,10 +1117,9 @@ class _SuwayomiAdvancedSettingsPageState
         title: 'Cloudflare 保护与手动验证',
         icon: Icons.verified_user_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('降低 Cloudflare 触发（保守请求模式）'),
-            subtitle: Text(_cloudflarePolicyStatus()),
+          switchRow(
+            title: '降低 Cloudflare 触发（保守请求模式）',
+            subtitle: _cloudflarePolicyStatus(),
             value: _service.cloudflareConservativeMode,
             onChanged: (value) {
               if (_service.isEmbeddedMode) {
@@ -984,41 +1128,65 @@ class _SuwayomiAdvancedSettingsPageState
               _service.setCloudflarePolicy(conservativeMode: value);
             },
           ),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.speed_outlined),
-            title: const Text('同站点请求间隔'),
-            subtitle: const Text('按域名温和限速，减少连续请求触发限流（默认 800 ms）'),
-            trailing: DropdownButton<int>(
-              value: _kCfIntervalOptions
-                      .any((e) => e.$1 == _service.cloudflareMinIntervalMs)
-                  ? _service.cloudflareMinIntervalMs
-                  : 800,
-              underline: const SizedBox.shrink(),
-              items: [
-                for (final (ms, label) in _kCfIntervalOptions)
-                  DropdownMenuItem<int>(
-                    value: ms,
-                    child: Text(label),
-                  ),
-              ],
-              onChanged: _service.cloudflareConservativeMode
-                  ? (value) {
-                      if (value != null) {
+          if (console)
+            PadActionRow(
+              icon: Icons.speed_outlined,
+              title: '同站点请求间隔',
+              subtitle: '按域名温和限速，减少连续请求触发限流（默认 800 ms）',
+              trailingText: currentCfIntervalLabel,
+              onTap: _service.cloudflareConservativeMode
+                  ? () async {
+                      final chosen = await showPadChoiceDialog<int>(
+                        context: context,
+                        title: '同站点请求间隔',
+                        current: currentCfInterval,
+                        options: [
+                          for (final (ms, label) in _kCfIntervalOptions)
+                            (value: ms, label: label, subtitle: null),
+                        ],
+                      );
+                      if (chosen != null) {
                         if (_service.isEmbeddedMode) {
                           EmbeddedSettingsBridge.library
-                              ?.setConservativeIntervalMs(value);
+                              ?.setConservativeIntervalMs(chosen);
                         }
-                        _service.setCloudflarePolicy(minIntervalMs: value);
+                        _service.setCloudflarePolicy(minIntervalMs: chosen);
                       }
                     }
                   : null,
+            )
+          else
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.speed_outlined),
+              title: const Text('同站点请求间隔'),
+              subtitle: const Text('按域名温和限速，减少连续请求触发限流（默认 800 ms）'),
+              trailing: DropdownButton<int>(
+                value: currentCfInterval,
+                underline: const SizedBox.shrink(),
+                items: [
+                  for (final (ms, label) in _kCfIntervalOptions)
+                    DropdownMenuItem<int>(
+                      value: ms,
+                      child: Text(label),
+                    ),
+                ],
+                onChanged: _service.cloudflareConservativeMode
+                    ? (value) {
+                        if (value != null) {
+                          if (_service.isEmbeddedMode) {
+                            EmbeddedSettingsBridge.library
+                                ?.setConservativeIntervalMs(value);
+                          }
+                          _service.setCloudflarePolicy(minIntervalMs: value);
+                        }
+                      }
+                    : null,
+              ),
             ),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('同时限制图片请求间隔'),
-            subtitle: const Text('默认关闭；开启后翻页与下载速度会更慢，但对限流站点更保守'),
+          switchRow(
+            title: '同时限制图片请求间隔',
+            subtitle: '默认关闭；开启后翻页与下载速度会更慢，但对限流站点更保守',
             value: _service.cloudflareThrottleImages,
             onChanged: _service.cloudflareConservativeMode
                 ? (value) {
@@ -1059,10 +1227,9 @@ class _SuwayomiAdvancedSettingsPageState
             trailing: const Icon(Icons.chevron_right),
             onTap: _busy ? null : _refreshLibraryCovers,
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('预加载书架封面颜色'),
-            subtitle: const Text('仅保存偏好，当前不会自动预加载颜色'),
+          switchRow(
+            title: '预加载书架封面颜色',
+            subtitle: '仅保存偏好，当前不会自动预加载颜色',
             value: _service.preloadCoverColors,
             onChanged: _service.setPreloadCoverColors,
           ),
@@ -1074,10 +1241,9 @@ class _SuwayomiAdvancedSettingsPageState
             trailing: const Icon(Icons.chevron_right),
             onTap: _busy ? null : _resetPerComicReaderSettings,
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('更新书架漫画标题以匹配图源'),
-            subtitle: const Text('仅保存偏好，当前不会自动修改标题'),
+          switchRow(
+            title: '更新书架漫画标题以匹配图源',
+            subtitle: '仅保存偏好，当前不会自动修改标题',
             value: _service.updateTitlesFromSource,
             onChanged: _service.setUpdateTitlesFromSource,
           ),
@@ -1157,35 +1323,60 @@ class _SuwayomiAdvancedSettingsPageState
         title: '下载与开发者工具',
         icon: Icons.build_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('禁用非 ASCII 文件名'),
-            subtitle: const Text('仅保存偏好，当前不会更改下载文件名'),
+          switchRow(
+            title: '禁用非 ASCII 文件名',
+            subtitle: '仅保存偏好，当前不会更改下载文件名',
             value: _service.disableNonAsciiFilenames,
             onChanged: _service.setDisableNonAsciiFilenames,
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('包含章节 URL 哈希值'),
-            subtitle: const Text('仅保存偏好，当前不会将哈希值写入文件名'),
+          switchRow(
+            title: '包含章节 URL 哈希值',
+            subtitle: '仅保存偏好，当前不会将哈希值写入文件名',
             value: _service.includeChapterUrlHash,
             onChanged: _service.setIncludeChapterUrlHash,
           ),
-          const SizedBox(height: 8),
-          Text('日志级别', style: Theme.of(context).textTheme.bodyMedium),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final (value, label) in _kLogLevelOptions)
-                ChoiceChip(
-                  label: Text(label),
-                  selected: _service.logLevel == value,
-                  onSelected: (_) => _service.setLogLevel(value),
-                ),
-            ],
-          ),
+          if (console)
+            Builder(builder: (context) {
+              final currentLabel = _kLogLevelOptions
+                      .where((e) => e.$1 == _service.logLevel)
+                      .firstOrNull
+                      ?.$2 ??
+                  '信息';
+              return PadActionRow(
+                icon: Icons.article_outlined,
+                title: '日志级别',
+                trailingText: currentLabel,
+                onTap: () async {
+                  final chosen = await showPadChoiceDialog<int>(
+                    context: context,
+                    title: '日志级别',
+                    current: _service.logLevel,
+                    options: [
+                      for (final (value, label) in _kLogLevelOptions)
+                        (value: value, label: label, subtitle: null),
+                    ],
+                  );
+                  if (chosen != null) _service.setLogLevel(chosen);
+                },
+              );
+            })
+          else ...[
+            const SizedBox(height: 8),
+            Text('日志级别', style: Theme.of(context).textTheme.bodyMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final (value, label) in _kLogLevelOptions)
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: _service.logLevel == value,
+                    onSelected: (_) => _service.setLogLevel(value),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 10),
           Divider(
             height: 1,

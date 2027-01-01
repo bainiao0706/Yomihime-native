@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/log.dart';
 
+import 'gamepad_file_browser.dart';
 import 'suwayomi_service.dart';
 
 class SuwayomiWebDavSync {
@@ -10,9 +13,13 @@ class SuwayomiWebDavSync {
 
   static const String backupFileName = 'yomihime_sync.tachibk';
   static const Duration _connectionTimeout = Duration(seconds: 15);
+  static const Duration _idleTimeout = Duration(seconds: 30);
+  static const Duration _requestTimeout = Duration(seconds: 30);
+  static const Duration _transferTimeout = Duration(minutes: 5);
 
-  static HttpClient _createClient() =>
-      HttpClient()..connectionTimeout = _connectionTimeout;
+  static HttpClient _createClient() => HttpClient()
+    ..connectionTimeout = _connectionTimeout
+    ..idleTimeout = _idleTimeout;
 
   static String _authHeader(String user, String pass) =>
       'Basic ${base64Encode(utf8.encode('$user:$pass'))}';
@@ -37,6 +44,13 @@ class SuwayomiWebDavSync {
         (uri.scheme != 'http' && uri.scheme != 'https') ||
         uri.host.isEmpty) {
       throw StateError('无效的 WebDAV 服务器 URL：$trimmed');
+    }
+    if (uri.scheme == 'http') {
+      LogManager.addLog(
+        LogLevel.warning,
+        'WebDAV',
+        '正在使用明文 HTTP 连接 WebDAV 服务器（${uri.host}），凭据和数据可能面临窃听风险，建议改用 HTTPS。',
+      );
     }
     return uri;
   }
@@ -102,20 +116,21 @@ class SuwayomiWebDavSync {
         query: null,
         fragment: null,
       );
-      final req = await httpClient.openUrl('MKCOL', segUri);
+      final req = await httpClient.openUrl('MKCOL', segUri).timeout(_requestTimeout);
       _attachAuth(req, user, pass);
-      final resp = await req.close();
-      await resp.drain<void>();
+      final resp = await req.close().timeout(_requestTimeout);
+      await resp.drain<void>().timeout(_requestTimeout);
       final code = resp.statusCode;
       if (code == 200 || code == 201 || code == 301 || code == 405) {
         continue;
       }
       if (code == 409) {
-        final probe = await httpClient.openUrl('PROPFIND', segUri);
+        final probe =
+            await httpClient.openUrl('PROPFIND', segUri).timeout(_requestTimeout);
         _attachAuth(probe, user, pass);
         probe.headers.set('Depth', '0');
-        final probeResp = await probe.close();
-        await probeResp.drain<void>();
+        final probeResp = await probe.close().timeout(_requestTimeout);
+        await probeResp.drain<void>().timeout(_requestTimeout);
         if (probeResp.statusCode == 207 ||
             (probeResp.statusCode >= 200 && probeResp.statusCode < 300)) {
           continue;
@@ -139,18 +154,20 @@ class SuwayomiWebDavSync {
 
     final client = _createClient();
     try {
-      var request = await client.openUrl('PROPFIND', baseUri);
+      var request =
+          await client.openUrl('PROPFIND', baseUri).timeout(_requestTimeout);
       _attachAuth(request, user, password);
       request.headers.set('Depth', '0');
-      var response = await request.close();
-      await response.drain<void>();
+      var response = await request.close().timeout(_requestTimeout);
+      await response.drain<void>().timeout(_requestTimeout);
       var code = response.statusCode;
 
       if (code == 405 || code == 501) {
-        request = await client.openUrl('OPTIONS', baseUri);
+        request =
+            await client.openUrl('OPTIONS', baseUri).timeout(_requestTimeout);
         _attachAuth(request, user, password);
-        response = await request.close();
-        await response.drain<void>();
+        response = await request.close().timeout(_requestTimeout);
+        await response.drain<void>().timeout(_requestTimeout);
         code = response.statusCode;
       }
 
@@ -159,11 +176,12 @@ class SuwayomiWebDavSync {
       }
 
       if (folderUri.path != baseUri.path) {
-        final folderReq = await client.openUrl('PROPFIND', folderUri);
+        final folderReq =
+            await client.openUrl('PROPFIND', folderUri).timeout(_requestTimeout);
         _attachAuth(folderReq, user, password);
         folderReq.headers.set('Depth', '0');
-        final folderResp = await folderReq.close();
-        await folderResp.drain<void>();
+        final folderResp = await folderReq.close().timeout(_requestTimeout);
+        await folderResp.drain<void>().timeout(_requestTimeout);
         final folderCode = folderResp.statusCode;
         if (folderCode == 401 || folderCode == 403) {
           throw StateError(_httpErrorMessage(folderCode, '访问云端目录'));
@@ -183,6 +201,9 @@ class SuwayomiWebDavSync {
 
   static Future<String> uploadBackup() async {
     final service = SuwayomiService.instance;
+    if (service.isEmbeddedMode) {
+      throw StateError(SuwayomiService.embeddedModeDisabledMessage);
+    }
     if (service.webdavSyncing) {
       throw StateError('已有 WebDAV 同步任务正在进行中，请稍候');
     }
@@ -195,6 +216,7 @@ class SuwayomiWebDavSync {
 
     final user = service.webdavUsername.trim();
     final pass = service.webdavPassword;
+    final activeClient = service.client;
     final tempPath =
         '${Directory.systemTemp.path}${Platform.pathSeparator}yomihime_webdav_up_${DateTime.now().millisecondsSinceEpoch}.tachibk';
     final tempFile = File(tempPath);
@@ -204,8 +226,14 @@ class SuwayomiWebDavSync {
     try {
       final fileUri = _backupFileUri(service.webdavUrl, service.webdavFolder);
 
-      final backupUrl = await service.client.createBackupUrl();
-      await service.client.downloadBackupFile(backupUrl, tempPath);
+      final backupUrl = await activeClient.createBackupUrl();
+      if (!identical(activeClient, service.client)) {
+        throw StateError('服务器连接已切换，请重新执行 WebDAV 上传');
+      }
+      await activeClient.downloadBackupFile(backupUrl, tempPath);
+      if (!identical(activeClient, service.client)) {
+        throw StateError('服务器连接已切换，请重新执行 WebDAV 上传');
+      }
       if (!await tempFile.exists() || await tempFile.length() == 0) {
         throw StateError('生成的备份文件为空');
       }
@@ -221,13 +249,13 @@ class SuwayomiWebDavSync {
 
       service.setWebDavSyncing(true, '正在上传备份至 WebDAV…');
       final fileLength = await tempFile.length();
-      final putReq = await httpClient.putUrl(fileUri);
+      final putReq = await httpClient.putUrl(fileUri).timeout(_requestTimeout);
       _attachAuth(putReq, user, pass);
       putReq.headers.contentType = ContentType('application', 'octet-stream');
       putReq.contentLength = fileLength;
-      await putReq.addStream(tempFile.openRead());
-      final putResp = await putReq.close();
-      await putResp.drain<void>();
+      await putReq.addStream(tempFile.openRead()).timeout(_transferTimeout);
+      final putResp = await putReq.close().timeout(_requestTimeout);
+      await putResp.drain<void>().timeout(_requestTimeout);
       if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
         throw StateError(_httpErrorMessage(putResp.statusCode, '上传备份'));
       }
@@ -251,6 +279,9 @@ class SuwayomiWebDavSync {
 
   static Future<String> downloadAndRestoreBackup() async {
     final service = SuwayomiService.instance;
+    if (service.isEmbeddedMode) {
+      throw StateError(SuwayomiService.embeddedModeDisabledMessage);
+    }
     if (service.webdavSyncing) {
       throw StateError('已有 WebDAV 同步任务正在进行中，请稍候');
     }
@@ -263,6 +294,7 @@ class SuwayomiWebDavSync {
 
     final user = service.webdavUsername.trim();
     final pass = service.webdavPassword;
+    final activeClient = service.client;
     final tempPath =
         '${Directory.systemTemp.path}${Platform.pathSeparator}yomihime_webdav_dl_${DateTime.now().millisecondsSinceEpoch}.tachibk';
     final tempFile = File(tempPath);
@@ -272,11 +304,11 @@ class SuwayomiWebDavSync {
     try {
       final fileUri = _backupFileUri(service.webdavUrl, service.webdavFolder);
 
-      final getReq = await httpClient.getUrl(fileUri);
+      final getReq = await httpClient.getUrl(fileUri).timeout(_requestTimeout);
       _attachAuth(getReq, user, pass);
-      final getResp = await getReq.close();
+      final getResp = await getReq.close().timeout(_requestTimeout);
       if (getResp.statusCode < 200 || getResp.statusCode >= 300) {
-        await getResp.drain<void>();
+        await getResp.drain<void>().timeout(_requestTimeout);
         if (getResp.statusCode == 404) {
           throw StateError('云端未找到同步备份文件（$backupFileName）');
         }
@@ -284,14 +316,27 @@ class SuwayomiWebDavSync {
       }
 
       final sink = tempFile.openWrite();
-      await getResp.pipe(sink);
+      try {
+        await getResp.pipe(sink).timeout(_transferTimeout);
+      } catch (_) {
+        try {
+          await sink.close();
+        } catch (_) {}
+        rethrow;
+      }
 
       if (!await tempFile.exists() || await tempFile.length() == 0) {
         throw StateError('下载的云端备份文件为空');
       }
 
+      if (!identical(activeClient, service.client)) {
+        throw StateError('服务器连接已切换，请重新执行 WebDAV 恢复');
+      }
       service.setWebDavSyncing(true, '正在恢复备份数据…');
-      final restoreMsg = await service.client.restoreBackupFile(tempPath);
+      final restoreMsg = await activeClient.restoreBackupFile(tempPath);
+      if (!identical(activeClient, service.client)) {
+        throw StateError('服务器连接已切换，已跳过刷新');
+      }
 
       await Future.wait([
         service.refreshLibrary(),
@@ -318,16 +363,31 @@ class SuwayomiWebDavSync {
   }
 
   static String _csvEscape(String value) {
-    if (value.contains(',') ||
-        value.contains('"') ||
-        value.contains('\n') ||
-        value.contains('\r')) {
-      return '"${value.replaceAll('"', '""')}"';
+    var safe = value;
+    if (safe.isNotEmpty) {
+      final first = safe[0];
+      if (first == '=' ||
+          first == '+' ||
+          first == '-' ||
+          first == '@' ||
+          first == '\t' ||
+          first == '\r') {
+        safe = "'$safe";
+      }
     }
-    return value;
+    if (safe.contains(',') ||
+        safe.contains('"') ||
+        safe.contains('\n') ||
+        safe.contains('\r')) {
+      return '"${safe.replaceAll('"', '""')}"';
+    }
+    return safe;
   }
 
-  static Future<String?> exportLibraryList({required String format}) async {
+  static Future<String?> exportLibraryList({
+    required String format,
+    BuildContext? context,
+  }) async {
     final normalized = format.trim().toLowerCase();
     if (normalized != 'csv' && normalized != 'json') {
       throw ArgumentError.value(format, 'format', '仅支持 csv 或 json');
@@ -335,7 +395,8 @@ class SuwayomiWebDavSync {
 
     final service = SuwayomiService.instance;
     final categoryMap = {
-      for (final c in service.categories) c.id: c.name,
+      for (final c in service.categories)
+        if (service.showHiddenLocked || !c.isHidden) c.id: c.name,
     };
     final visibleMangas = service.libraryMangas
         .where((m) => !service.isMangaHiddenLocked(m.id, m))
@@ -391,10 +452,12 @@ class SuwayomiWebDavSync {
     String pad(int n) => n.toString().padLeft(2, '0');
     final stamp =
         '${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}';
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: '导出书架列表（${normalized.toUpperCase()}）',
+    final ctx = context ?? App.globalContext;
+    if (ctx == null || !ctx.mounted) return null;
+    final path = await saveFileAdaptive(
+      ctx,
+      title: '导出书架列表（${normalized.toUpperCase()}）',
       fileName: 'yomihime_library_$stamp.$normalized',
-      type: FileType.custom,
       allowedExtensions: [normalized],
     );
     if (path == null || path.isEmpty) return null;

@@ -83,11 +83,11 @@ abstract class StateController {
 
   void update([List<Object>? ids]) {
     if (ids == null) {
-      for (var element in stateUpdaters) {
+      for (var element in List.of(stateUpdaters)) {
         element.right();
       }
     } else {
-      for (var element in stateUpdaters) {
+      for (var element in List.of(stateUpdaters)) {
         if (ids.contains(element.left)) {
           element.right();
         }
@@ -154,30 +154,36 @@ class StateBuilder<T extends StateController> extends StatefulWidget {
 class _StateBuilderState<T extends StateController>
     extends State<StateBuilder> {
   late T controller;
+  late final Pair<Object?, VoidCallback> _updater;
+  StateControllerWrapped? _registration;
 
   @override
   void initState() {
     if (widget.init != null) {
       StateController.put(widget.init!, tag: widget.tag, autoRemove: true);
+      _registration = StateController._controllers.last;
     }
     try {
       controller = StateController.find<T>(tag: widget.tag);
     } catch (e) {
       throw "Controller Not Found";
     }
-    controller.stateUpdaters.add(Pair(widget.id, () {
+    _updater = Pair(widget.id, () {
       if (mounted) {
         setState(() {});
       }
-    }));
+    });
+    controller.stateUpdaters.add(_updater);
     widget.initStateWrapped(controller);
     super.initState();
   }
 
   @override
   void dispose() {
+    controller.stateUpdaters.remove(_updater);
     widget.disposeWrapped(controller);
-    StateController.remove<T>(widget.tag, true);
+    // Nested builders share the controller but don't own its registration.
+    if (_registration != null) StateController._controllers.remove(_registration);
     super.dispose();
   }
 

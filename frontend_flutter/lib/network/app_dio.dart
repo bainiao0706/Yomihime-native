@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/services.dart';
@@ -7,11 +9,24 @@ import 'package:pica_comic/foundation/log.dart';
 import '../base.dart';
 import '../foundation/app.dart';
 
+// Diagnostic output is metadata-only, including errors and verbose mode.
+String _networkTarget(RequestOptions options) {
+  final method = options.method.toUpperCase();
+  final verb = RegExp(r'^[A-Z]{1,16}$').hasMatch(method) ? method : 'HTTP';
+  final path = Uri.tryParse(options.path);
+  final source = path != null && path.hasAuthority
+      ? path
+      : Uri.tryParse(options.baseUrl);
+  final host = source?.host ?? '';
+  return '$verb ${host.isEmpty ? "<unknown>" : host}';
+}
+
 class MyLogInterceptor extends Interceptor {
   @override
   void onError(DioException err, ErrorInterceptorHandler handler) {
-    LogManager.addLog(LogLevel.error, "Network",
-        "${err.requestOptions.method} ${err.requestOptions.path}\n$err\n${err.response?.data.toString()}");
+    LogManager.addLog(LogLevel.error, 'Network',
+        '${_networkTarget(err.requestOptions)} ${err.type.name} '
+        '${err.response?.statusCode ?? "no response"}');
     switch(err.type) {
       case DioExceptionType.badResponse:
         var statusCode = err.response?.statusCode;
@@ -60,35 +75,19 @@ class MyLogInterceptor extends Interceptor {
       Response<dynamic> response, ResponseInterceptorHandler handler) {
     final success = response.statusCode != null && response.statusCode! < 400;
     if (!success || LogManager.verboseNetwork) {
-      var headers = response.headers.map.map((key, value) => MapEntry(
-          key.toLowerCase(),
-          value.length == 1 ? value.first : value.toString()));
-      headers.remove("cookie");
-      String content;
-      if(response.data is List<int>) {
-        try {
-          content = utf8.decode(response.data, allowMalformed: false);
-        }
-        catch(e) {
-          content = "<Bytes>\nlength:${response.data.length}";
-        }
-      } else {
-        content = response.data.toString();
-      }
       LogManager.addLog(
           success ? LogLevel.info : LogLevel.error,
-          "Network",
-          "Response ${response.realUri.toString()} ${response.statusCode}\n"
-              "headers:\n$headers\n$content");
+          'Network',
+          'Response ${_networkTarget(response.requestOptions)} ${response.statusCode}');
     }
     handler.next(response);
   }
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    options.connectTimeout = const Duration(seconds: 15);
-    options.receiveTimeout = const Duration(seconds: 15);
-    options.sendTimeout = const Duration(seconds: 15);
+    options.connectTimeout ??= const Duration(seconds: 15);
+    options.receiveTimeout ??= const Duration(seconds: 15);
+    options.sendTimeout ??= const Duration(seconds: 15);
     handler.next(options);
   }
 }
@@ -110,85 +109,396 @@ class AppHttpAdapter implements HttpClientAdapter{
   }
 
 
+  static const Set<String> _idempotentMethods = {'GET', 'HEAD', 'OPTIONS'};
+  static const int _maxRedirects = 5;
+  static const int _maxRetries = 2;
+  static const int _maxBufferedBodyBytes = 10 * 1024 * 1024;
+  static const Duration _maxRetryAfterDelay = Duration(seconds: 10);
+
+  static String? _cachedRulePath;
+  static DateTime? _cachedRuleModified;
+  static int? _cachedRuleSize;
+  static Map<String, dynamic>? _cachedRuleConfig;
+
+  static Map<String, dynamic>? _loadRuleConfig() {
+    final path = "${App.dataPath}/rule.json";
+    try {
+      final file = File(path);
+      if (!file.existsSync()) {
+        _cachedRulePath = path;
+        _cachedRuleModified = null;
+        _cachedRuleSize = null;
+        _cachedRuleConfig = null;
+        return null;
+      }
+      final modified = file.lastModifiedSync();
+      final size = file.lengthSync();
+      if (_cachedRulePath == path &&
+          _cachedRuleModified == modified &&
+          _cachedRuleSize == size &&
+          _cachedRuleConfig != null) {
+        return _cachedRuleConfig;
+      }
+      final decoded = const JsonDecoder().convert(file.readAsStringSync());
+      if (decoded is Map<String, dynamic>) {
+        _cachedRulePath = path;
+        _cachedRuleModified = modified;
+        _cachedRuleSize = size;
+        _cachedRuleConfig = decoded;
+        return decoded;
+      }
+      return null;
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.error, "Network", "Failed to read rule.json: ${e.runtimeType}");
+      return null;
+    }
+  }
+
   /// 直接使用ip访问绕过sni
-  bool changeHost(RequestOptions options){
-    var config = const JsonDecoder().convert(File("${App.dataPath}/rule.json").readAsStringSync());
-    if((config["sni"] ?? []).contains(options.uri.host) && (config["rule"] ?? {})[options.uri.host] != null) {
-      options.path = options.path.replaceFirst(
-          options.uri.host, config["rule"][options.uri.host]!);
-      return true;
+  bool changeHost(RequestOptions options) {
+    final config = _loadRuleConfig();
+    if (config == null) {
+      return false;
+    }
+    final sni = config["sni"];
+    final rule = config["rule"];
+    final host = options.uri.host.toLowerCase();
+    if (sni is List && rule is Map) {
+      final matchesSni =
+          sni.any((e) => e is String && e.toLowerCase() == host);
+      if (!matchesSni) return false;
+      String? mappedIp;
+      for (final entry in rule.entries) {
+        if (entry.key is String &&
+            (entry.key as String).toLowerCase() == host &&
+            entry.value is String) {
+          mappedIp = entry.value as String;
+          break;
+        }
+      }
+      if (mappedIp != null) {
+        final rewritten = options.uri.replace(host: mappedIp);
+        options.path = rewritten.toString();
+        options.baseUrl = '';
+        return true;
+      }
     }
     return false;
   }
 
-  @override
-  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async{
-    adapter ??= await createAdapter(http2);
-    int retry = 0;
-    while(true){
-      try{
-        var res = await fetchOnce(o, requestStream, cancelFuture);
-        return res;
+  bool _canRetry(RequestOptions o, Stream<Uint8List>? requestStream) {
+    return requestStream == null &&
+        _idempotentMethods.contains(o.method.toUpperCase());
+  }
+
+  List<String>? _findHeaderValues(
+      Map<String, List<String>> headers, String name) {
+    final lower = name.toLowerCase();
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == lower) {
+        return entry.value;
       }
-      catch(e){
-        if(e is DioException) {
-          if(e.response?.statusCode != null) {
-            var code = e.response!.statusCode!;
-            if(code >= 400 && code < 500) {
-              rethrow;
-            }
+    }
+    return null;
+  }
+
+  Duration _parseRetryAfter(List<String>? values, int retryAttempt) {
+    final fallback = Duration(seconds: 1 << retryAttempt);
+    if (values == null || values.isEmpty) {
+      return fallback > _maxRetryAfterDelay ? _maxRetryAfterDelay : fallback;
+    }
+    final raw = values.first.trim();
+    final seconds = int.tryParse(raw);
+    if (seconds != null) {
+      if (seconds <= 0) {
+        return const Duration(milliseconds: 500);
+      }
+      if (seconds >= _maxRetryAfterDelay.inSeconds) {
+        return _maxRetryAfterDelay;
+      }
+      return Duration(seconds: seconds);
+    }
+    try {
+      final target = HttpDate.parse(raw);
+      final diff = target.difference(DateTime.now().toUtc());
+      if (diff <= Duration.zero) {
+        return const Duration(milliseconds: 500);
+      }
+      return diff > _maxRetryAfterDelay ? _maxRetryAfterDelay : diff;
+    } catch (_) {
+      return fallback > _maxRetryAfterDelay ? _maxRetryAfterDelay : fallback;
+    }
+  }
+
+  void _removeHeaderCaseInsensitive(Map<String, dynamic> headers, String name) {
+    final lower = name.toLowerCase();
+    headers.removeWhere((key, _) => key.toLowerCase() == lower);
+  }
+
+  bool _hasHeaderCaseInsensitive(Map<String, dynamic> headers, String name) {
+    final lower = name.toLowerCase();
+    return headers.keys.any((key) => key.toLowerCase() == lower);
+  }
+
+  Future<bool> _delayOrCancel(Duration delay, Future<void>? cancelFuture) async {
+    if (cancelFuture == null) {
+      await Future<void>.delayed(delay);
+      return false;
+    }
+    final completer = Completer<bool>();
+    final timer = Timer(delay, () {
+      if (!completer.isCompleted) completer.complete(false);
+    });
+    unawaited(cancelFuture.then((_) {
+      timer.cancel();
+      if (!completer.isCompleted) completer.complete(true);
+    }, onError: (_) {
+      timer.cancel();
+      if (!completer.isCompleted) completer.complete(true);
+    }));
+    final cancelled = await completer.future;
+    timer.cancel();
+    return cancelled;
+  }
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? requestStream,
+      Future<void>? cancelFuture) async {
+    adapter ??= await createAdapter(http2);
+    final canRetry = _canRetry(o, requestStream);
+    int retry = 0;
+    while (true) {
+      try {
+        final res = await fetchOnce(o, requestStream, cancelFuture);
+        if (res.statusCode == 429 && canRetry && retry < _maxRetries) {
+          final delay = _parseRetryAfter(
+              _findHeaderValues(res.headers, 'retry-after'), retry);
+          unawaited(res.stream.drain<void>().catchError((_) {}));
+          LogManager.addLog(
+              LogLevel.error,
+              "Network",
+              "${_networkTarget(o)}\nHTTP 429 Too Many Requests. "
+                  "Retrying in ${delay.inMilliseconds}ms...");
+          retry++;
+          if (await _delayOrCancel(delay, cancelFuture)) {
+            throw DioException.requestCancelled(
+              requestOptions: o,
+              reason: 'Request cancelled during retry backoff',
+            );
           }
+          continue;
         }
-        LogManager.addLog(LogLevel.error, "Network",
-            "${o.method} ${o.path}\n$e\nRetrying...");
-        retry++;
-        if(retry == 2){
+        return res;
+      } catch (e) {
+        if (e is DioException && e.type == DioExceptionType.cancel) {
           rethrow;
         }
-        await Future.delayed(const Duration(seconds: 1));
+        if (!canRetry) {
+          rethrow;
+        }
+        Duration delay = Duration(seconds: 1 << retry);
+        if (e is DioException && e.response?.statusCode != null) {
+          final code = e.response!.statusCode!;
+          if (code == 429) {
+            if (retry >= _maxRetries) {
+              rethrow;
+            }
+            delay = _parseRetryAfter(
+                e.response!.headers['retry-after'], retry);
+          } else if (code >= 400 && code < 500) {
+            rethrow;
+          }
+        }
+        if (retry >= _maxRetries) {
+          rethrow;
+        }
+        LogManager.addLog(LogLevel.error, "Network",
+            "${_networkTarget(o)}\n${e.runtimeType}\nRetrying...");
+        retry++;
+        final boundedDelay =
+            delay > _maxRetryAfterDelay ? _maxRetryAfterDelay : delay;
+        if (await _delayOrCancel(boundedDelay, cancelFuture)) {
+          throw DioException.requestCancelled(
+            requestOptions: o,
+            reason: 'Request cancelled during retry backoff',
+          );
+        }
       }
     }
   }
 
-  Future<ResponseBody> fetchOnce(RequestOptions o, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async{
-    var options = o.copyWith();
+  Future<ResponseBody> fetchOnce(RequestOptions o,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    var options = o.copyWith(headers: Map<String, dynamic>.from(o.headers));
     if (LogManager.verboseNetwork) {
-      LogManager.addLog(LogLevel.info, "Network",
-          "${options.method} ${options.path}\nheaders:\n${options.headers.toString()}\ndata:${options.data}");
+      LogManager.addLog(LogLevel.info, 'Network', _networkTarget(options));
     }
-    if(appdata.settings[58] == "0"){
-      return checkCookie(await adapter!.fetch(options, requestStream, cancelFuture));
+    if (appdata.settings[58] == "0") {
+      return checkCookie(
+          await adapter!.fetch(options, requestStream, cancelFuture));
     }
-    if(!changeHost(options)){
-      return checkCookie(await adapter!.fetch(options, requestStream, cancelFuture));
+    var currentUri = options.uri;
+    if (!changeHost(options)) {
+      return checkCookie(
+          await adapter!.fetch(options, requestStream, cancelFuture));
     }
-    if(options.headers["host"] == null && options.headers["Host"] == null){
-      options.headers["host"] = options.uri.host;
+    String hostHeaderFor(Uri uri) {
+      final isDefaultPort = !uri.hasPort ||
+          (uri.scheme.toLowerCase() == 'https' && uri.port == 443) ||
+          (uri.scheme.toLowerCase() == 'http' && uri.port == 80);
+      return isDefaultPort ? uri.host : '${uri.host}:${uri.port}';
+    }
+
+    if (!_hasHeaderCaseInsensitive(options.headers, "host")) {
+      options.headers["host"] = hostHeaderFor(currentUri);
     }
     options.followRedirects = false;
-    var res = await adapter!.fetch(options, requestStream, cancelFuture);
-    while(res.statusCode < 400 && res.statusCode > 300){
-      var location = res.headers["location"]!.first;
-      if(location.contains("http") && Uri.tryParse(location) != null){
-        if(Uri.parse(location).host != o.uri.host){
-          options.path = location;
-          changeHost(options);
-          res = await adapter!.fetch(options, requestStream, cancelFuture);
-        } else {
-          location = Uri
-              .parse(location)
-              .path;
-          options.path = options.path.contains("https://")
-              ? "https://${options.uri.host}$location"
-              : "http://${options.uri.host}$location";
-          res = await adapter!.fetch(options, requestStream, cancelFuture);
-        }
+    List<int>? bufferedBody;
+    bool bodyTooLargeForReplay = false;
+    Stream<Uint8List>? activeStream = requestStream;
+    if (requestStream != null &&
+        !_idempotentMethods.contains(options.method.toUpperCase())) {
+      final rawContentLength = _findHeaderValues(
+        options.headers.map((k, v) => MapEntry(k, [v.toString()])),
+        'content-length',
+      )?.first;
+      final declaredLength =
+          rawContentLength == null ? null : int.tryParse(rawContentLength.trim());
+      if (declaredLength != null && declaredLength > _maxBufferedBodyBytes) {
+        bodyTooLargeForReplay = true;
       } else {
-        options.path = options.path.contains("https://")
-            ? "https://${options.uri.host}$location"
-            : "http://${options.uri.host}$location";
-        res = await adapter!.fetch(options, requestStream, cancelFuture);
+        final builder = BytesBuilder(copy: false);
+        final iterator = StreamIterator<Uint8List>(requestStream);
+        while (await iterator.moveNext()) {
+          final chunk = iterator.current;
+          if (builder.length + chunk.length > _maxBufferedBodyBytes) {
+            bodyTooLargeForReplay = true;
+            final prefix = builder.takeBytes();
+            final overflowChunk = chunk;
+            activeStream = (() async* {
+              if (prefix.isNotEmpty) yield prefix;
+              yield overflowChunk;
+              try {
+                while (await iterator.moveNext()) {
+                  yield iterator.current;
+                }
+              } finally {
+                await iterator.cancel();
+              }
+            })();
+            break;
+          }
+          builder.add(chunk);
+        }
+        if (!bodyTooLargeForReplay) {
+          await iterator.cancel();
+          bufferedBody = builder.takeBytes();
+          activeStream =
+              Stream<Uint8List>.value(Uint8List.fromList(bufferedBody));
+        }
       }
+    }
+    var res = await adapter!.fetch(options, activeStream, cancelFuture);
+    final visited = <String>{currentUri.removeFragment().toString()};
+    int redirectCount = 0;
+    while (res.statusCode >= 300 && res.statusCode < 400) {
+      final locationValues = _findHeaderValues(res.headers, 'location');
+      if (locationValues == null || locationValues.isEmpty) {
+        break;
+      }
+      final rawLocation = locationValues.first.trim();
+      if (rawLocation.isEmpty) {
+        break;
+      }
+      redirectCount++;
+      if (redirectCount > _maxRedirects) {
+        unawaited(res.stream.drain<void>().catchError((_) {}));
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.unknown,
+          message: 'Exceeded maximum redirect limit ($_maxRedirects)',
+        );
+      }
+      Uri nextUri;
+      try {
+        nextUri = currentUri.resolve(rawLocation);
+      } catch (_) {
+        break;
+      }
+      final scheme = nextUri.scheme.toLowerCase();
+      if (scheme != 'http' && scheme != 'https') {
+        unawaited(res.stream.drain<void>().catchError((_) {}));
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.unknown,
+          message: 'Blocked redirect to unsupported scheme: $scheme',
+        );
+      }
+      if (!visited.add(nextUri.removeFragment().toString())) {
+        unawaited(res.stream.drain<void>().catchError((_) {}));
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.unknown,
+          message: 'Redirect loop detected',
+        );
+      }
+      final isCrossOrigin = scheme != currentUri.scheme.toLowerCase() ||
+          nextUri.host.toLowerCase() != currentUri.host.toLowerCase() ||
+          nextUri.port != currentUri.port;
+      final nextHeaders = Map<String, dynamic>.from(options.headers);
+      if (isCrossOrigin) {
+        for (final name in const [
+          'authorization',
+          'proxy-authorization',
+          'cookie',
+          'x-api-key',
+          'x-auth-token',
+          'referer',
+        ]) {
+          _removeHeaderCaseInsensitive(nextHeaders, name);
+        }
+      }
+      _removeHeaderCaseInsensitive(nextHeaders, 'host');
+      final status = res.statusCode;
+      String nextMethod = options.method.toUpperCase();
+      Stream<Uint8List>? nextStream;
+      if (status == 303) {
+        if (nextMethod != 'HEAD') nextMethod = 'GET';
+        _removeHeaderCaseInsensitive(nextHeaders, 'content-type');
+        _removeHeaderCaseInsensitive(nextHeaders, 'content-length');
+      } else if (status == 307 || status == 308) {
+        if (bodyTooLargeForReplay) {
+          unawaited(res.stream.drain<void>().catchError((_) {}));
+          throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.unknown,
+            message:
+                'Request body exceeds redirect replay buffer limit (${_maxBufferedBodyBytes ~/ (1024 * 1024)} MB)',
+          );
+        }
+        if (bufferedBody != null) {
+          nextStream = Stream<Uint8List>.value(Uint8List.fromList(bufferedBody));
+        }
+      } else if ((status == 301 || status == 302) && nextMethod == 'POST') {
+        nextMethod = 'GET';
+        _removeHeaderCaseInsensitive(nextHeaders, 'content-type');
+        _removeHeaderCaseInsensitive(nextHeaders, 'content-length');
+      }
+      unawaited(res.stream.drain<void>().catchError((_) {}));
+      currentUri = nextUri;
+      options = options.copyWith(
+        method: nextMethod,
+        path: nextUri.toString(),
+        baseUrl: '',
+        headers: nextHeaders,
+        followRedirects: false,
+      );
+      if (changeHost(options) &&
+          !_hasHeaderCaseInsensitive(options.headers, 'host')) {
+        options.headers['host'] = hostHeaderFor(currentUri);
+      }
+      res = await adapter!.fetch(options, nextStream, cancelFuture);
     }
     return checkCookie(res);
   }

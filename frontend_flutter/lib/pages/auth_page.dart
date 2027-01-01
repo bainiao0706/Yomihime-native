@@ -28,6 +28,12 @@ class _AuthPageState extends State<AuthPage> with WidgetsBindingObserver {
   }
 
   @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if(state == AppLifecycleState.resumed && AuthPage.lock && mounted && !inProgress) {
       auth();
@@ -72,13 +78,19 @@ class _AuthPageState extends State<AuthPage> with WidgetsBindingObserver {
   bool inProgress = false;
 
   void auth() async {
-    if(inProgress) {
+    if (inProgress) {
       return;
     }
     inProgress = true;
-    var res =
-        await LocalAuthentication().authenticate(localizedReason: "需要身份验证".tl);
-    inProgress = false;
+    var res = false;
+    try {
+      res = await LocalAuthentication().authenticate(
+        localizedReason: "需要身份验证".tl,
+      );
+    } finally {
+      inProgress = false;
+    }
+    if (!mounted) return;
     if (res) {
       AuthPage.lock = false;
       if (AuthPage.initial) {

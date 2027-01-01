@@ -8,16 +8,68 @@ import 'package:pica_comic/utils/translations.dart';
 
 class UserCommentsPageLogic extends StateController {
   bool isLoading = true;
+  bool loadingMore = false;
   var comments = UserCommentsResponse([], 0, 0);
+  bool _disposed = false;
 
-  void change() {
-    isLoading = !isLoading;
+  bool get hasMore => comments.page < comments.pages;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  Future<void> loadInitial() async {
+    if (!isLoading) {
+      isLoading = true;
+      update();
+    }
+    final c = await network.getUserComments(1);
+    if (_disposed) return;
+    if (c.success) {
+      comments = c.data;
+    }
+    isLoading = false;
     update();
+  }
+
+  Future<void> loadMore() async {
+    if (isLoading || loadingMore || !hasMore) return;
+    loadingMore = true;
+    final t = await network.getUserComments(comments.page + 1);
+    loadingMore = false;
+    if (_disposed) return;
+    if (t.success) {
+      comments.comments.addAll(t.data.comments);
+      comments.page = t.data.page;
+      comments.pages = t.data.pages;
+      update();
+    }
   }
 }
 
-class UserCommentsPage extends StatelessWidget {
+class UserCommentsPage extends StatefulWidget {
   const UserCommentsPage({Key? key}) : super(key: key);
+
+  @override
+  State<UserCommentsPage> createState() => _UserCommentsPageState();
+}
+
+class _UserCommentsPageState extends State<UserCommentsPage> {
+  final logic = UserCommentsPageLogic();
+
+  @override
+  void initState() {
+    super.initState();
+    logic.loadInitial();
+  }
+
+  @override
+  void dispose() {
+    logic.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -26,22 +78,16 @@ class UserCommentsPage extends StatelessWidget {
         title: Text("我的评论".tl),
       ),
       body: StateBuilder<UserCommentsPageLogic>(
-        init: UserCommentsPageLogic(),
+        init: logic,
         builder: (logic) {
           if (logic.isLoading) {
-            network.getUserComments(1).then((c) {
-              if (c.success) {
-                logic.comments = c.data;
-              }
-              logic.change();
-            });
             return const Center(
               child: CircularProgressIndicator(),
             );
           } else if (logic.comments.comments.isEmpty) {
             return NetworkError(
               message: "无评论或网络错误".tl,
-              retry: () => logic.change(),
+              retry: logic.loadInitial,
               withAppbar: false,
             );
           } else {
@@ -52,12 +98,11 @@ class UserCommentsPage extends StatelessWidget {
                         childCount: logic.comments.comments.length,
                         (context, index) {
                   if (index == logic.comments.comments.length - 1 &&
-                      logic.comments.page < logic.comments.pages) {
-                    network.getUserComments(logic.comments.page + 1).then((t) {
-                      if (t.success) {
-                        logic.comments.comments.addAll(t.data.comments);
-                        logic.comments.page = t.data.page;
-                        logic.update();
+                      logic.hasMore &&
+                      !logic.loadingMore) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) {
+                        logic.loadMore();
                       }
                     });
                   }
@@ -88,13 +133,13 @@ class UserCommentsPage extends StatelessWidget {
                     },
                   );
                 })),
-                if (logic.comments.page < logic.comments.pages)
+                if (logic.hasMore)
                   const SliverToBoxAdapter(
                     child: ListLoadingIndicator(),
                   ),
                 SliverPadding(
                     padding: EdgeInsets.only(
-                        bottom: MediaQuery.of(App.globalContext!).padding.bottom))
+                        bottom: MediaQuery.paddingOf(context).bottom))
               ],
             );
           }
@@ -123,7 +168,9 @@ class UserCommentTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context).colorScheme;
-    var subInfo = "${comment.time.substring(0, 10)}  ${comment.time.substring(11, 19)}";
+    var subInfo = comment.time.length >= 19
+        ? "${comment.time.substring(0, 10)}  ${comment.time.substring(11, 19)}"
+        : comment.time;
 
     return Column(
       children: [

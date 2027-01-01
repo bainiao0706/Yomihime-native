@@ -313,14 +313,16 @@ class _WelcomePageState extends State<WelcomePage> {
         _backupMessageIsError = false;
       });
 
-      final msg = await _service.client.restoreBackupFile(path);
+      final client = _service.client;
+      final msg = await client.restoreBackupFile(path);
+      if (!identical(client, _service.client)) return;
       await Future.wait([
         _service.refreshLibrary(),
         _service.refreshHistory(),
         _service.refreshUpdates(),
         _service.refreshBrowse(),
       ]);
-      if (!mounted) return;
+      if (!mounted || !identical(client, _service.client)) return;
       setState(() {
         _backupMessage = msg.isEmpty ? '备份导入完成' : msg;
         _backupMessageIsError = false;

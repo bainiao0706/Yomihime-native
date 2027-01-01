@@ -632,7 +632,10 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
         ? Colors.white.withValues(alpha: 0.08)
         : cs.outlineVariant.withValues(alpha: 0.45);
     final visibleCats = _visibleCategories;
-    final reorderable = visibleCats.where((c) => c.id != 0).toList();
+    final hasLockedHidden = !service.showHiddenLocked &&
+        service.categories.any((c) => c.id != 0 && c.isHidden);
+    final reorderable =
+        service.categories.where((c) => c.id != 0).toList();
     return ConstrainedBox(
       constraints: BoxConstraints(
         maxWidth: widget.panelWidth,
@@ -724,12 +727,14 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
                         : () async {
                             final name = _newCatCtrl.text.trim();
                             if (name.isEmpty) return;
+                            final client = service.client;
                             try {
-                              await service.client.createCategory(name);
-                              _newCatCtrl.clear();
+                              await client.createCategory(name);
+                              if (!identical(client, service.client)) return;
+                              if (mounted) _newCatCtrl.clear();
                               await service.refreshLibrary();
                             } catch (e) {
-                              widget.onNotice('创建分类失败：$e');
+                              if (mounted) widget.onNotice('创建分类失败：$e');
                             }
                           },
                     child: const Text('添加'),
@@ -798,7 +803,9 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (cat.id != 0 && pos > 0)
+                              if (cat.id != 0 &&
+                                  !hasLockedHidden &&
+                                  pos > 0)
                                 IconButton(
                                   tooltip: '上移',
                                   visualDensity: VisualDensity.compact,
@@ -817,6 +824,7 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
                                   },
                                 ),
                               if (cat.id != 0 &&
+                                  !hasLockedHidden &&
                                   pos >= 0 &&
                                   pos < reorderable.length - 1)
                                 IconButton(
@@ -907,17 +915,43 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
                                     color: cs.error.withValues(alpha: 0.85),
                                   ),
                                   onPressed: () async {
+                                    final confirmed = await showDialog<bool>(
+                                      context: context,
+                                      builder: (ctx) => AlertDialog(
+                                        title: const Text('确认删除分类'),
+                                        content: Text(
+                                            '确定删除分类「${cat.name}」吗？该分类下的作品不会被删除。'),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx, false),
+                                            child: const Text('取消'),
+                                          ),
+                                          FilledButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx, true),
+                                            child: const Text('删除'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirmed != true || !mounted) return;
+                                    final client = service.client;
                                     try {
-                                      await service.client
-                                          .deleteCategory(cat.id);
+                                      await client.deleteCategory(cat.id);
+                                      if (!identical(client, service.client)) {
+                                        return;
+                                      }
                                       widget.config.includedCategories
                                           .remove(cat.id);
                                       widget.config.excludedCategories
                                           .remove(cat.id);
                                       await service.refreshLibrary();
-                                      widget.onChanged();
+                                      if (mounted) widget.onChanged();
                                     } catch (e) {
-                                      widget.onNotice('删除分类失败：$e');
+                                      if (mounted) {
+                                        widget.onNotice('删除分类失败：$e');
+                                      }
                                     }
                                   },
                                 ),
@@ -937,37 +971,43 @@ class _LibraryFilterPanelState extends State<_LibraryFilterPanel>
 
   Future<void> _renameCategory(SuwayomiCategory cat) async {
     final ctrl = TextEditingController(text: cat.name);
-    final next = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名分类'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '分类名称',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (next == null || next.isEmpty || next == cat.name) return;
+    String? next;
     try {
-      await service.client.updateCategory(id: cat.id, name: next);
+      next = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('重命名分类'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '分类名称',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      ctrl.dispose();
+    }
+    if (next == null || next.isEmpty || next == cat.name || !mounted) return;
+    final client = service.client;
+    try {
+      await client.updateCategory(id: cat.id, name: next);
+      if (!identical(client, service.client)) return;
       await service.refreshLibrary();
     } catch (e) {
-      widget.onNotice('重命名失败：$e');
+      if (mounted) widget.onNotice('重命名失败：$e');
     }
   }
 

@@ -31,6 +31,64 @@ Set<String> _normalized(Iterable<String> values) => values
     .where((value) => value.isNotEmpty)
     .toSet();
 
+const _noiseGenres = {
+  '日本',
+  '漫画',
+  '日本漫画',
+  '连载中',
+  '已完结',
+  '未知',
+  '其他',
+  '全彩',
+  '彩色',
+  '长条',
+  'manga',
+  'comic',
+  'unknown',
+  'ongoing',
+  'completed',
+  'jp',
+  'cn',
+  'kr',
+};
+
+const _descStopWords = {
+  'the',
+  'and',
+  'for',
+  'with',
+  'this',
+  'that',
+  'from',
+  'your',
+  '問題',
+  '问题',
+  '故事',
+  '漫畫',
+  '漫画',
+};
+
+Set<String> _filteredGenres(Iterable<String> values) => values
+    .map((value) => value.trim().toLowerCase())
+    .where((value) => value.isNotEmpty && !_noiseGenres.contains(value))
+    .toSet();
+
+Set<String> _descTokens(String? text) {
+  if (text == null || text.trim().isEmpty) return const {};
+  final lower = text.trim().toLowerCase();
+  final out = <String>{};
+  for (final m in _words.allMatches(lower)) {
+    final w = m.group(0)!;
+    if (w.length >= 3 && !_descStopWords.contains(w)) out.add(w);
+  }
+  final compact = lower.replaceAll(RegExp(r'[\s\p{P}\p{S}]+', unicode: true), '');
+  for (var i = 0; i < compact.length - 1; i++) {
+    final bg = compact.substring(i, i + 2);
+    if (!_descStopWords.contains(bg)) out.add(bg);
+  }
+  return out;
+}
+
 class _Recommendation {
   const _Recommendation(this.manga, this.source, this.score, this.reason);
 
@@ -43,7 +101,7 @@ class _Recommendation {
     final byScore = other.score.compareTo(score);
     if (byScore != 0) return byScore;
     if (manga.inLibrary != other.manga.inLibrary) {
-      return manga.inLibrary ? -1 : 1;
+      return manga.inLibrary ? 1 : -1;
     }
     final byTitle = manga.title.compareTo(other.manga.title);
     return byTitle != 0 ? byTitle : manga.id.compareTo(other.manga.id);
@@ -54,12 +112,14 @@ class _Similarity {
   _Similarity(this.original)
       : title = _normalized(_titleWords(original.title)),
         authors = _normalized((original.author ?? '').split(_creators)),
-        genres = _normalized(original.genres);
+        genres = _filteredGenres(original.genres),
+        desc = _descTokens(original.description);
 
   final SuwayomiManga original;
   final Set<String> title;
   final Set<String> authors;
   final Set<String> genres;
+  final Set<String> desc;
 
   Iterable<String> get queries {
     final candidates = [
@@ -69,7 +129,7 @@ class _Similarity {
           ),
       _titleWords(original.title).take(3).join(' '),
       original.genres.firstWhere(
-        (value) => value.trim().isNotEmpty,
+        (value) => value.trim().isNotEmpty && !_noiseGenres.contains(value.trim().toLowerCase()),
         orElse: () => '',
       ),
     ];
@@ -84,7 +144,12 @@ class _Similarity {
     final otherTitle = _normalized(_titleWords(manga.title));
     final authorMatch = authors
         .intersection(_normalized((manga.author ?? '').split(_creators)));
-    final genreMatches = genres.intersection(_normalized(manga.genres)).length;
+    final genreMatches = genres.intersection(_filteredGenres(manga.genres)).length;
+    final descOverlap =
+        (desc.length >= 3 && (manga.description ?? '').trim().isNotEmpty)
+            ? desc.intersection(_descTokens(manga.description)).length
+            : 0;
+    final descMatch = descOverlap >= 3;
     final titleMatches = title.intersection(otherTitle).length;
     // Titles in scripts without spaces can arrive as one token per phrase.
     final titlePhrase = title.join(' ');
@@ -94,19 +159,24 @@ class _Similarity {
         (titlePhrase.contains(otherPhrase) ||
             otherPhrase.contains(titlePhrase));
     final sameSource = original.sourceId == source.id;
+    final discoveryBonus = manga.inLibrary ? 0 : 3;
     final score = (authorMatch.isNotEmpty ? 12 : 0) +
         titleMatches * 4 +
         (phraseMatch ? 4 : 0) +
-        genreMatches * 2 +
+        genreMatches * 3 +
+        (descMatch ? 3 : 0) +
+        discoveryBonus +
         (sameSource ? 1 : 0);
     final reason = switch ((
       authorMatch.isNotEmpty,
       titleMatches > 0 || phraseMatch,
-      genreMatches > 0
+      genreMatches > 0,
+      descMatch,
     )) {
-      (true, _, _) => '同作者',
-      (_, true, _) => '相似标题',
-      (_, _, true) => '相关题材',
+      (true, _, _, _) => '同作者',
+      (_, true, _, _) => '相似标题',
+      (_, _, true, _) => '相关题材',
+      (_, _, _, true) => '简介相关',
       _ => '搜索相关',
     };
     return _Recommendation(manga, source, score, reason);
@@ -164,7 +234,18 @@ class _SuwayomiRecommendationsPageState
   @override
   void initState() {
     super.initState();
+    _service.addListener(_onServiceChanged);
     _refresh();
+  }
+
+  @override
+  void dispose() {
+    _service.removeListener(_onServiceChanged);
+    super.dispose();
+  }
+
+  void _onServiceChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -224,6 +305,9 @@ class _SuwayomiRecommendationsPageState
                   libraryIds.contains(manga.id) && !manga.inLibrary
                       ? manga.copyWith(inLibrary: true)
                       : manga;
+              if (_service.isMangaHiddenLocked(candidate.id, candidate)) {
+                continue;
+              }
               final match = similarity.rate(candidate, source);
               final previous = results[manga.id];
               if (previous == null || match.compareTo(previous) < 0) {
@@ -423,39 +507,50 @@ class _SuwayomiRecommendationsPageState
     }
   }
 
-  Widget _grid(BuildContext context) => LayoutBuilder(
-        builder: (context, constraints) {
-          const gap = 12.0;
-          final width = constraints.maxWidth - 32;
-          final columns = math.max(1, ((width + gap) / 160).floor());
-          final tileWidth = (width - gap * (columns - 1)) / columns;
-          final labelHeight = MediaQuery.textScalerOf(context).scale(72);
-          return GridView.builder(
-            scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-            addRepaintBoundaries: true,
-            padding: const EdgeInsets.all(16),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: columns,
-              crossAxisSpacing: gap,
-              mainAxisSpacing: gap,
-              mainAxisExtent:
-                  math.min(tileWidth * 1.35, 280) + labelHeight + 24,
-            ),
-            itemCount: _results.length,
-            itemBuilder: (context, index) {
-              final result = _results[index];
-              return _RecommendationCard(
-                tileWidth: tileWidth,
-                result: result,
-                client: _service.client,
-                onTap: () => widget.onOpenManga(result.manga),
-                onSecondaryTapUp: (pos) =>
-                    _showCardContextMenu(result.manga, pos),
-              );
-            },
-          );
-        },
-      );
+  Widget _grid(BuildContext context) {
+    final visibleResults = _results
+        .where((r) => !_service.isMangaHiddenLocked(r.manga.id, r.manga))
+        .toList();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 12.0;
+        final width = constraints.maxWidth - 32;
+        final columns = math.max(1, ((width + gap) / 160).floor());
+        final tileWidth = (width - gap * (columns - 1)) / columns;
+        final labelHeight = MediaQuery.textScalerOf(context).scale(72);
+        return GridView.builder(
+          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+          addRepaintBoundaries: true,
+          padding: const EdgeInsets.all(16),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            crossAxisSpacing: gap,
+            mainAxisSpacing: gap,
+            mainAxisExtent:
+                math.min(tileWidth * 1.35, 280) + labelHeight + 24,
+          ),
+          itemCount: visibleResults.length,
+          itemBuilder: (context, index) {
+            final result = visibleResults[index];
+            return _RecommendationCard(
+              tileWidth: tileWidth,
+              result: result,
+              client: _service.client,
+              onTap: () {
+                if (_service.isMangaHiddenLocked(
+                    result.manga.id, result.manga)) {
+                  return;
+                }
+                widget.onOpenManga(result.manga);
+              },
+              onSecondaryTapUp: (pos) =>
+                  _showCardContextMenu(result.manga, pos),
+            );
+          },
+        );
+      },
+    );
+  }
 }
 
 class _RecommendationCard extends StatelessWidget {

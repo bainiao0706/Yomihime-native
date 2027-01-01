@@ -131,7 +131,7 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
 
   void delete(ComicSource source) {
     showConfirmDialog(
-      context: App.globalContext!,
+      context: context,
       title: "删除".tl,
       content: "要删除漫画源 '${source.name}' 吗?".tl,
       btnColor: context.colorScheme.error,
@@ -169,8 +169,10 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
       showToast(message: "Invalid url config");
       return;
     }
+    final ctx = App.globalContext;
+    if (ctx == null) return;
     bool cancel = false;
-    var controller = showLoadingDialog(App.globalContext!,
+    var controller = showLoadingDialog(ctx,
         onCancel: () => cancel = true, barrierDismissible: false);
     try {
       var res = await logDio().get<String>(downloadUrl,
@@ -275,7 +277,7 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
         }
       }
       if (result == null || result.files.isEmpty) return;
-      final file = result.files.single;
+      final file = result.files.first;
       final lowerName = file.name.toLowerCase();
       if (!lowerName.endsWith('.js')) {
         showToast(message: "仅支持 .js 文件".tl);
@@ -320,9 +322,14 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
     }
     var splits = url.split("/");
     splits.removeWhere((element) => element == "");
+    if (splits.isEmpty) {
+      showToast(message: "Invalid url config");
+      return;
+    }
     var fileName = splits.last;
+    if (!mounted) return;
     bool cancel = false;
-    var controller = showLoadingDialog(App.globalContext!,
+    var controller = showLoadingDialog(context,
         onCancel: () => cancel = true, barrierDismissible: false);
     try {
       var res = await logDio()
@@ -413,13 +420,14 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
   }
 
   void showUpdateDialog() async {
+    if (!mounted) return;
     var text = ComicSource.updates.entries.map((e) {
       return "${ComicSource.find(e.key)?.name}: ${e.value}";
     }).join("\n");
     bool doUpdate = false;
     await showDialog(
-      context: App.globalContext!,
-      builder: (context) {
+      context: context,
+      builder: (dialogCtx) {
         return ContentDialog(
           title: "有可用更新".tl,
           content: Text(text).paddingHorizontal(16).paddingVertical(8),
@@ -427,7 +435,7 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
             Button.filled(
               onPressed: () {
                 doUpdate = true;
-                Navigator.pop(context);
+                Navigator.pop(dialogCtx);
               },
               child: Text("更新".tl),
             ),
@@ -435,21 +443,20 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
         );
       },
     );
-    if (doUpdate) {
-      var loadingController = showLoadingDialog(App.globalContext!,
-          message: "更新中".tl, barrierDismissible: false);
-      try {
-        var shouldUpdate = ComicSource.updates.keys.toList();
-        for (var key in shouldUpdate) {
-          var source = ComicSource.find(key);
-          if (source == null) continue;
-          await _ComicSourceSettingsState.update(source);
-        }
-      } catch (e) {
-        showToast(message: e.toString());
-      } finally {
-        loadingController.close();
+    if (!mounted || !doUpdate) return;
+    var loadingController = showLoadingDialog(context,
+        message: "更新中".tl, barrierDismissible: false);
+    try {
+      var shouldUpdate = ComicSource.updates.keys.toList();
+      for (var key in shouldUpdate) {
+        var source = ComicSource.find(key);
+        if (source == null) continue;
+        await _ComicSourceSettingsState.update(source);
       }
+    } catch (e) {
+      showToast(message: e.toString());
+    } finally {
+      loadingController.close();
     }
   }
 
@@ -527,6 +534,7 @@ class _ComicSourceListState extends State<_ComicSourceList> {
 
   @override
   void dispose() {
+    controller.dispose();
     super.dispose();
   }
 
@@ -537,7 +545,7 @@ class _ComicSourceListState extends State<_ComicSourceList> {
         title: Text("漫画源".tl),
         actions: [
           IconButton(
-              onPressed: widget.onClose ?? App.globalBack,
+              onPressed: widget.onClose ?? () => Navigator.pop(context),
               icon: const Icon(Icons.close)),
         ],
       ),
@@ -624,14 +632,20 @@ class _ComicSourceListState extends State<_ComicSourceList> {
 
         index--;
 
-        var key = json![index]["key"];
+        final item = json![index];
+        if (item is! Map) return const SizedBox.shrink();
+        var key = item["key"];
         var action = currentKey.contains(key)
             ? const Icon(Icons.check, size: 20).paddingRight(8)
             : FilledButton(
                 onPressed: () async {
-                  var fileName = json![index]["fileName"];
-                  var url = json![index]["url"];
+                  var fileName = item["fileName"]?.toString() ?? "";
+                  var url = item["url"];
                   if (url == null || !(url.toString()).isURL) {
+                    if (fileName.isEmpty) {
+                      showToast(message: "Invalid url config");
+                      return;
+                    }
                     var listUrl = controller.text;
                     if (listUrl
                         .replaceFirst("https://", "")
@@ -643,19 +657,19 @@ class _ComicSourceListState extends State<_ComicSourceList> {
                       url = '$listUrl/$fileName';
                     }
                   }
-                  await widget.onAdd(url);
-                  setState(() {});
+                  await widget.onAdd(url.toString());
+                  if (mounted) setState(() {});
                 },
                 child: Text("添加".tl),
               ).fixHeight(32);
 
-        var description = json![index]["version"];
-        if (json![index]["description"] != null) {
-          description = "$description\n${json![index]["description"]}";
+        var description = item["version"]?.toString() ?? "";
+        if (item["description"] != null) {
+          description = "$description\n${item["description"]}";
         }
 
         return ListTile(
-          title: Text(json![index]["name"]),
+          title: Text(item["name"]?.toString() ?? ""),
           subtitle: Text(description),
           trailing: action,
         );
@@ -1777,26 +1791,30 @@ class _SliverCopySettingsState extends State<SliverCopySettings> {
         'version': version,
       },
     ));
-    final resp = await dio.get(
-      'https://$_autoFillApiHost/api/v3/system/network2',
-      queryParameters: {'platform': 3},
-      options: Options(responseType: ResponseType.plain),
-    );
-    final data = _decodeJson(resp.data);
-    if (data is Map && data['code']?.toString() == '200') {
-      final results = data['results'];
-      if (results is Map) {
-        final api = results['api'];
-        if (api is List && api.isNotEmpty) {
-          final firstRoute = api.first;
-          if (firstRoute is List && firstRoute.isNotEmpty) {
-            final host = firstRoute.first?.toString().trim() ?? '';
-            if (host.isNotEmpty) return host;
+    try {
+      final resp = await dio.get(
+        'https://$_autoFillApiHost/api/v3/system/network2',
+        queryParameters: {'platform': 3},
+        options: Options(responseType: ResponseType.plain),
+      );
+      final data = _decodeJson(resp.data);
+      if (data is Map && data['code']?.toString() == '200') {
+        final results = data['results'];
+        if (results is Map) {
+          final api = results['api'];
+          if (api is List && api.isNotEmpty) {
+            final firstRoute = api.first;
+            if (firstRoute is List && firstRoute.isNotEmpty) {
+              final host = firstRoute.first?.toString().trim() ?? '';
+              if (host.isNotEmpty) return host;
+            }
           }
         }
       }
+      return null;
+    } finally {
+      dio.close();
     }
-    return null;
   }
 
   Future<String?> _fetchCopyLatestVersion() async {
@@ -1814,31 +1832,35 @@ class _SliverCopySettingsState extends State<SliverCopySettings> {
         'version': version,
       },
     ));
-    final resp = await dio.get(
-      'https://$_autoFillApiHost/api/v3/system/appVersion/last',
-      queryParameters: {'platform': 3},
-      options: Options(responseType: ResponseType.plain),
-    );
-    final data = _decodeJson(resp.data);
-    if (data is Map && data['code']?.toString() == '200') {
-      final results = data['results'];
-      if (results is Map) {
-        final android = results['android'];
-        if (android is Map) {
-          final v = android['version']?.toString().trim() ?? '';
-          if (v.isNotEmpty) return v;
-        }
-        final direct = results['version']?.toString().trim() ?? '';
-        if (direct.isNotEmpty) return direct;
-        for (final value in results.values) {
-          if (value is Map) {
-            final v = value['version']?.toString().trim() ?? '';
+    try {
+      final resp = await dio.get(
+        'https://$_autoFillApiHost/api/v3/system/appVersion/last',
+        queryParameters: {'platform': 3},
+        options: Options(responseType: ResponseType.plain),
+      );
+      final data = _decodeJson(resp.data);
+      if (data is Map && data['code']?.toString() == '200') {
+        final results = data['results'];
+        if (results is Map) {
+          final android = results['android'];
+          if (android is Map) {
+            final v = android['version']?.toString().trim() ?? '';
             if (v.isNotEmpty) return v;
+          }
+          final direct = results['version']?.toString().trim() ?? '';
+          if (direct.isNotEmpty) return direct;
+          for (final value in results.values) {
+            if (value is Map) {
+              final v = value['version']?.toString().trim() ?? '';
+              if (v.isNotEmpty) return v;
+            }
           }
         }
       }
+      return null;
+    } finally {
+      dio.close();
     }
-    return null;
   }
 
   void _selectLoginHost(String host) {
@@ -1988,6 +2010,8 @@ class _SliverCopySettingsState extends State<SliverCopySettings> {
       return sw.elapsedMilliseconds;
     } catch (_) {
       return null;
+    } finally {
+      dio.close();
     }
   }
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' as io;
 
 import 'package:dio/dio.dart';
@@ -62,9 +63,20 @@ class CloudflareException implements DioException {
 class CloudflareInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    if (options.headers['cookie'].toString().contains('cf_clearance')) {
+    String? cookieValue;
+    String? uaKey;
+    for (final entry in options.headers.entries) {
+      final lower = entry.key.toLowerCase();
+      if (lower == 'cookie') {
+        cookieValue = entry.value?.toString();
+      } else if (lower == 'user-agent') {
+        uaKey = entry.key;
+      }
+    }
+    if (cookieValue != null && cookieValue.contains('cf_clearance')) {
       final savedAgent = appdata.implicitData[3].trim();
-      options.headers['user-agent'] = savedAgent.isEmpty ? effectiveWebUA : savedAgent;
+      options.headers[uaKey ?? 'user-agent'] =
+          savedAgent.isEmpty ? effectiveWebUA : savedAgent;
     }
     handler.next(options);
   }
@@ -100,63 +112,111 @@ class CloudflareInterceptor extends Interceptor {
 
 void passCloudflare(CloudflareException e, void Function() onFinished) async {
   var url = e.url;
-  var uri = Uri.parse(url);
+  var uri = Uri.tryParse(url);
+  if (uri == null ||
+      uri.host.isEmpty ||
+      (uri.scheme.toLowerCase() != 'http' &&
+          uri.scheme.toLowerCase() != 'https')) {
+    Log.error("Cloudflare", "Invalid Cloudflare challenge URL: $url");
+    onFinished();
+    return;
+  }
 
   Future<void> saveCookies(Map<String, String> cookies) async {
-    var domain = uri.host;
-    var splits = domain.split('.');
-    if (splits.length > 1) {
-      domain = ".${splits[splits.length - 2]}.${splits[splits.length - 1]}";
+    final jar = SingleInstanceCookieJar.instance;
+    if (jar == null) {
+      Log.error("Cloudflare", "Cookie jar is not initialized");
+      return;
     }
-    await SingleInstanceCookieJar.instance!.saveFromResponse(
+    final isHttps = uri.scheme.toLowerCase() == 'https';
+    await jar.saveFromResponse(
       uri,
-      List<io.Cookie>.generate(cookies.length, (index) {
-        var cookie = io.Cookie(
-            cookies.keys.elementAt(index), cookies.values.elementAt(index));
-        cookie.domain = domain;
+      cookies.entries.map((entry) {
+        final cookie = io.Cookie(entry.key, entry.value)
+          ..path = '/'
+          ..secure = isHttps;
+        if (entry.key == 'cf_clearance') {
+          cookie.httpOnly = true;
+        }
         return cookie;
-      }),
+      }).toList(),
     );
   }
 
   // windows version of package `flutter_inappwebview` cannot get some cookies
   // Using DesktopWebview instead
   if (App.isLinux) {
+    bool finished = false;
+    bool checking = false;
     var webview = DesktopWebview(
       initialUrl: url,
       onTitleChange: (title, controller) async {
-        var head =
-            await controller.evaluateJavascript("document.head.innerHTML") ??
-                "";
-        var body =
-            await controller.evaluateJavascript("document.body.innerHTML") ??
-                "";
-        Log.info("Cloudflare", "Checking head: $head");
-        var isChallenging = head.contains('#challenge-success-text') ||
-            head.contains("#challenge-error-text") ||
-            head.contains("#challenge-form") ||
-            body.contains("challenge-platform") ||
-            body.contains("window._cf_chl_opt");
-        if (!isChallenging) {
-          Log.info(
-            "Cloudflare",
-            "Cloudflare is passed due to there is no challenge css",
-          );
-          var ua = controller.userAgent;
-          if (ua != null) {
-            appdata.implicitData[3] = ua;
-            appdata.writeImplicitData();
+        if (finished || checking) return;
+        checking = true;
+        try {
+          final currentHref = await controller
+              .evaluateJavascript("window.location ? window.location.href : ''");
+          String cleanedHref = '';
+          if (currentHref != null) {
+            final trimmed = currentHref.trim();
+            if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+              try {
+                cleanedHref = jsonDecode(trimmed).toString();
+              } catch (_) {
+                cleanedHref = trimmed.substring(1, trimmed.length - 1);
+              }
+            } else {
+              cleanedHref = trimmed;
+            }
           }
-          var cookiesMap = await controller.getCookies(url);
-          if (cookiesMap['cf_clearance'] == null) {
+          final currentUri = Uri.tryParse(cleanedHref);
+          final scheme = currentUri?.scheme.toLowerCase();
+          if (currentUri == null ||
+              (scheme != 'http' && scheme != 'https') ||
+              currentUri.origin != uri.origin) {
             return;
           }
-          await saveCookies(cookiesMap);
-          controller.close();
+          var head =
+              await controller.evaluateJavascript("document.head.innerHTML") ??
+                  "";
+          var body =
+              await controller.evaluateJavascript("document.body.innerHTML") ??
+                  "";
+          var isChallenging = head.contains('#challenge-success-text') ||
+              head.contains("#challenge-error-text") ||
+              head.contains("#challenge-form") ||
+              body.contains("challenge-platform") ||
+              body.contains("window._cf_chl_opt");
+          if (!isChallenging && !finished) {
+            Log.info(
+              "Cloudflare",
+              "Cloudflare is passed due to there is no challenge css",
+            );
+            var ua = controller.userAgent;
+            if (ua != null && ua.trim().isNotEmpty) {
+              appdata.implicitData[3] = ua;
+              appdata.writeImplicitData();
+            }
+            var cookiesMap = await controller.getCookies(url);
+            final cfValue = cookiesMap['cf_clearance'];
+            if (cfValue == null || cfValue.isEmpty) {
+              return;
+            }
+            finished = true;
+            await saveCookies(cookiesMap);
+            controller.close();
+            onFinished();
+          }
+        } finally {
+          checking = false;
+        }
+      },
+      onClose: () {
+        if (!finished) {
+          finished = true;
           onFinished();
         }
       },
-      onClose: onFinished,
     );
     webview.open();
   } else {
@@ -169,8 +229,12 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
       checking = true;
       try {
         final currentUrl = await controller.getUrl();
-        if (currentUrl == null ||
-            Uri.parse(currentUrl.toString()).origin != uri.origin) {
+        final currentUri =
+            currentUrl == null ? null : Uri.tryParse(currentUrl.toString());
+        final currentScheme = currentUri?.scheme.toLowerCase();
+        if (currentUri == null ||
+            (currentScheme != 'http' && currentScheme != 'https') ||
+            currentUri.origin != uri.origin) {
           return;
         }
         // Background challenge scripts can remain on the normal website.
@@ -211,6 +275,7 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
           onTitleChange: (title, controller) => unawaited(check(controller)),
           onLoadStop: (controller) => unawaited(check(controller)),
           onStarted: (controller) {
+            timer?.cancel();
             timer = Timer.periodic(const Duration(milliseconds: 750),
                 (_) => unawaited(check(controller)));
           },

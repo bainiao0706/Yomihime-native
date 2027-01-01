@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -40,6 +41,25 @@ class BadRequestException {
 class ImageManager {
   static ImageManager? cache;
 
+  static final Map<String, String> _modifiedImageCacheKeys = {};
+
+  /// Returns the actual disk cache key used by [ImageManager] for [baseKey],
+  /// including `:modifyImage:<md5>` when a custom source transformed the image.
+  static String resolveCustomCacheKey(String baseKey) =>
+      _modifiedImageCacheKeys[baseKey] ?? baseKey;
+
+  static void _recordModifiedImageCacheKey(String baseKey, String fullKey) {
+    if (baseKey == fullKey) {
+      _modifiedImageCacheKeys.remove(baseKey);
+      return;
+    }
+    _modifiedImageCacheKeys.remove(baseKey);
+    while (_modifiedImageCacheKeys.length >= 512) {
+      _modifiedImageCacheKeys.remove(_modifiedImageCacheKeys.keys.first);
+    }
+    _modifiedImageCacheKeys[baseKey] = fullKey;
+  }
+
   ///用于标记正在加载的项目, 避免出现多个异步函数加载同一张图片
   static Map<String, DownloadProgress> loadingItems = {};
 
@@ -61,6 +81,48 @@ class ImageManager {
     ]);
 
   int ehgtLoading = 0;
+  final List<Completer<void>> _ehgtWaiters = [];
+
+  Future<void> _acquireEhgtSlot() async {
+    if (ehgtLoading < 3) {
+      ehgtLoading++;
+      await Future.delayed(const Duration(milliseconds: 10));
+      return;
+    }
+    final completer = Completer<void>();
+    _ehgtWaiters.add(completer);
+    await completer.future;
+  }
+
+  void _releaseEhgtSlot() {
+    if (_ehgtWaiters.isNotEmpty) {
+      final next = _ehgtWaiters.removeAt(0);
+      if (!next.isCompleted) {
+        next.complete();
+        return;
+      }
+    }
+    if (ehgtLoading > 0) {
+      ehgtLoading--;
+    }
+  }
+
+  String? _readHeaderValue(Map<String, List<String>> headers, String name) {
+    final target = name.toLowerCase();
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == target && entry.value.isNotEmpty) {
+        return entry.value.first;
+      }
+    }
+    return null;
+  }
+
+  int? _readContentLength(Map<String, List<String>> headers) {
+    final raw = _readHeaderValue(headers, 'content-length');
+    if (raw == null) return null;
+    final parsed = int.tryParse(raw.trim());
+    return parsed != null && parsed >= 0 ? parsed : null;
+  }
 
   /// 获取图片, 适用于没有任何限制的图片链接
   Stream<DownloadProgress> getImage(final String url,
@@ -93,17 +155,8 @@ class ImageManager {
         realUrl = url.replaceFirst("s.exhentai.org", "ehgt.org");
       }
       if (realUrl.contains("ehgt.org")) {
-        if (ehgtLoading < 3) {
-          ehgtLoading++;
-          countedEhgt = true;
-          await Future.delayed(const Duration(milliseconds: 10));
-        } else {
-          while (ehgtLoading > 2) {
-            await Future.delayed(const Duration(milliseconds: 200));
-          }
-          ehgtLoading++;
-          countedEhgt = true;
-        }
+        await _acquireEhgtSlot();
+        countedEhgt = true;
       }
       var dioRes = await dio.get<ResponseBody>(realUrl,
           options:
@@ -112,13 +165,8 @@ class ImageManager {
         throw Exception("Empty Data");
       }
       final imageData = BytesBuilder();
-      int? expectedBytes;
-      try {
-        expectedBytes =
-            int.parse(dioRes.data!.headers["Content-Length"]![0]) + 1;
-      } catch (e) {
-        //忽略
-      }
+      final contentLength = _readContentLength(dioRes.data!.headers);
+      final expectedBytes = contentLength != null ? contentLength + 1 : null;
       await for (var res in dioRes.data!.stream) {
         imageData.add(res);
         await cachingFile.writeBytes(res);
@@ -151,7 +199,7 @@ class ImageManager {
       rethrow;
     } finally {
       if (countedEhgt) {
-        ehgtLoading--;
+        _releaseEhgtSlot();
       }
       // Also runs when the listener cancels: drop the partial file.
       caching?.cancel();
@@ -199,14 +247,17 @@ class ImageManager {
           (await EhNetwork().getReaderLink(galleryLink, page)).data;
 
       Future<void> getShowKey() async {
-        while (gallery.auth!["showKey"] == "loading") {
+        final auth = gallery.auth;
+        if (auth == null) {
+          throw Exception("Missing gallery auth state");
+        }
+        while (auth["showKey"] == "loading") {
           await Future.delayed(const Duration(milliseconds: 100));
         }
-        if (gallery.auth!["showKey"] != null ||
-            gallery.auth!["mpvKey"] != null) {
+        if (auth["showKey"] != null || auth["mpvKey"] != null) {
           return;
         }
-        gallery.auth!["showKey"] = "loading";
+        auth["showKey"] = "loading";
         try {
           var res = await EhNetwork().request(readerLink);
 
@@ -214,35 +265,46 @@ class ImageManager {
           var script = html
               .querySelectorAll("script")
               .firstWhereOrNull((element) => element.text.contains("showkey"));
-          if (script != null) {
-            var match = RegExp(r'showkey="(.*?)"').firstMatch(script.text);
-            final showKey = match!.group(1)!;
-            gallery.auth!["showKey"] = showKey;
+          final showKeyMatch = script != null
+              ? RegExp(r'showkey="(.*?)"').firstMatch(script.text)
+              : null;
+          final showKey = showKeyMatch?.group(1);
+          if (showKey != null && showKey.isNotEmpty) {
+            auth["showKey"] = showKey;
           } else {
-            final script = html
+            final mpvScript = html
                 .querySelectorAll("script")
                 .firstWhereOrNull((element) => element.text.contains("mpvkey"))
                 ?.text;
-            if (script == null) {
+            if (mpvScript == null) {
               throw Exception("Failed to get showKey or mpvkey");
             }
-            var mpvKey = script
-                .split(";")
-                .firstWhere((element) => element.contains("mpvkey"));
-            gallery.auth!["mpvKey"] = mpvKey.removeAllBlank
+            final statements = mpvScript.split(";");
+            final mpvKeyStmt = statements
+                .firstWhereOrNull((element) => element.contains("mpvkey"));
+            final imageListStmt = statements
+                .firstWhereOrNull((element) => element.contains("imagelist"));
+            if (mpvKeyStmt == null || imageListStmt == null) {
+              throw Exception("Failed to parse mpvkey or imagelist");
+            }
+            auth["mpvKey"] = mpvKeyStmt.removeAllBlank
                 .replaceFirst("varmpvkey=", "")
                 .replaceAll('"', "");
-            var imageListScript = script
-                .split(";")
-                .firstWhere((element) => element.contains("imagelist"))
-                .removeAllBlank
+            final imageListJson = imageListStmt.removeAllBlank
                 .replaceFirst("varimagelist=", "");
-            gallery.auth!["imgKey"] =
-                jsonDecode(imageListScript).map((e) => e["k"]).join(",");
-            gallery.auth!.remove("showKey");
+            final decoded = jsonDecode(imageListJson);
+            if (decoded is! List) {
+              throw Exception("Invalid mpv imagelist payload");
+            }
+            auth["imgKey"] = decoded
+                .whereType<Map>()
+                .map((e) => e["k"])
+                .where((k) => k != null)
+                .join(",");
+            auth.remove("showKey");
           }
         } catch (e) {
-          gallery.auth!.remove("showKey");
+          auth.remove("showKey");
           rethrow;
         }
       }
@@ -262,33 +324,62 @@ class ImageManager {
 
       if (gallery.auth?["mpvKey"] != null) {
         Future<(String image, String nl)> getImageFromApi([String? nl]) async {
-          Res<String>? apiRes = await EhNetwork().apiRequest({
+          final rawKeys = gallery.auth?["imgKey"];
+          final keys = rawKeys == null || rawKeys.isEmpty
+              ? const <String>[]
+              : rawKeys.split(',');
+          if (page < 1 || page > keys.length) {
+            throw Exception("Missing imgkey for page $page");
+          }
+          Res<String> apiRes = await EhNetwork().apiRequest({
             "gid": int.parse(gid),
-            "imgkey": gallery.auth!["imgKey"]!.split(',')[page - 1],
+            "imgkey": keys[page - 1],
             "method": "imagedispatch",
             "page": page,
-            "mpvkey": gallery.auth!["mpvKey"],
+            "mpvkey": gallery.auth?["mpvKey"],
             if (nl != null) "nl": nl
           });
+          if (apiRes.error) {
+            throw Exception(apiRes.errorMessage ?? "MPV API request failed");
+          }
           var apiJson = const JsonDecoder().convert(apiRes.data);
           return (apiJson["i"].toString(), apiJson["s"].toString());
         }
 
         var (image, nl) = await getImageFromApi();
         int retryTimes = 0;
-        while (res == null) {
+        var currentBytes = 0;
+        while (true) {
           try {
+            data.clear();
+            cachingFile.reset();
+            currentBytes = 0;
             if (image == "") {
               throw "empty url";
             }
             res = await dio.get<ResponseBody>(image,
                 options: Options(responseType: ResponseType.stream));
-            if (res.data!.headers["Content-Type"]?[0] ==
-                    "text/html; charset=UTF-8" ||
-                res.data!.headers["content-type"]?[0] ==
-                    "text/html; charset=UTF-8") {
+            final contentType =
+                _readHeaderValue(res.data!.headers, "content-type");
+            if (contentType == "text/html; charset=UTF-8") {
               throw ImageExceedError();
             }
+            final expectedBytes = _readContentLength(res.data!.headers);
+            await for (var b in res.data!.stream) {
+              await cachingFile.writeBytes(b);
+              currentBytes += b.length;
+              data.add(b);
+              var progress = DownloadProgress(
+                currentBytes,
+                (expectedBytes ?? currentBytes) + 1,
+                cacheKey,
+                savePath,
+              );
+              yield progress;
+              loadingItems[cacheKey] = progress;
+            }
+            totalBytes = currentBytes;
+            break;
           } catch (e) {
             retryTimes++;
             if (retryTimes == 4) {
@@ -324,9 +415,13 @@ class ImageManager {
           var originImage = i6.split("<a href=\"").last.split("\">").first;
 
           var image = apiJson["i3"] as String;
-
-          image = image.substring(
-              image.indexOf("src=\"") + 5, image.indexOf("\" style"));
+          final srcMarker = image.indexOf("src=\"");
+          final styleMarker =
+              srcMarker >= 0 ? image.indexOf("\" style", srcMarker + 5) : -1;
+          if (srcMarker < 0 || styleMarker < 0) {
+            throw const FormatException("Failed to parse EH image src");
+          }
+          image = image.substring(srcMarker + 5, styleMarker);
 
           return (image, originImage, nl);
         }
@@ -378,28 +473,19 @@ class ImageManager {
           try {
             data.clear();
             cachingFile.reset();
+            currentBytes = 0;
             if (image == "") {
               throw "empty url";
             }
             res = await dio.get<ResponseBody>(image,
                 options: Options(responseType: ResponseType.stream));
-            if (res.data!.headers["Content-Type"]?[0] ==
-                    "text/html; charset=UTF-8" ||
-                res.data!.headers["content-type"]?[0] ==
-                    "text/html; charset=UTF-8") {
+            final contentType =
+                _readHeaderValue(res.data!.headers, "content-type");
+            if (contentType == "text/html; charset=UTF-8") {
               throw ImageExceedError();
             }
             var stream = res.data!.stream;
-            int? expectedBytes;
-            try {
-              expectedBytes =
-                  int.parse(res.data!.headers["Content-Length"]![0]);
-            } catch (e) {
-              try {
-                expectedBytes =
-                    int.parse(res.data!.headers["content-length"]![0]);
-              } finally {}
-            }
+            final expectedBytes = _readContentLength(res.data!.headers);
 
             await for (var b in stream) {
               await cachingFile.writeBytes(b);
@@ -407,7 +493,7 @@ class ImageManager {
               data.add(b);
               var progress = DownloadProgress(
                 currentBytes,
-                expectedBytes + 1,
+                (expectedBytes ?? currentBytes) + 1,
                 cacheKey,
                 savePath,
               );
@@ -507,16 +593,7 @@ class ImageManager {
       var res = await dio.get<ResponseBody>(url,
           options: Options(responseType: ResponseType.stream));
       var stream = res.data!.stream;
-      int? expectedBytes;
-      try {
-        expectedBytes = int.parse(res.data!.headers["Content-Length"]![0]);
-      } catch (e) {
-        try {
-          expectedBytes = int.parse(res.data!.headers["content-length"]![0]);
-        } catch (e) {
-          //忽视
-        }
-      }
+      final expectedBytes = _readContentLength(res.data!.headers);
       var currentBytes = 0;
       final data = BytesBuilder();
       await for (var b in stream) {
@@ -564,8 +641,8 @@ class ImageManager {
       final key = urlWithoutParam;
       var cache = await CacheManager().findCache(key);
       if (cache != null) {
-        yield DownloadProgress(1, 1, url, cache);
-        loadingItems.remove(url);
+        yield DownloadProgress(
+            1, 1, url, cache, null, CacheManager().getType(key));
         return;
       }
 
@@ -605,7 +682,8 @@ class ImageManager {
       );
       yield progress;
       loadingItems[urlWithoutParam] = progress;
-      if (url.split('.').last != "gif") {
+      if (url.split('#').first.split('?').first.split('.').last.toLowerCase() !=
+          "gif") {
         bytes = await startRecombineAndWriteImage(
             bytes, epsId, scrambleId, bookId, savePath);
       }
@@ -644,20 +722,27 @@ class ImageManager {
     final config = source.getImageLoadingConfig == null
         ? <String, dynamic>{}
         : await source.getImageLoadingConfig!(url, comicId, epId);
-    final script = config['modifyImage'];
-    if (script != null && script is! String) {
-      throw 'Invalid Config: onImageLoad.modifyImage must be a string';
-    }
-    var cacheKey = "$sourceKey$comicId$epId$url";
-    if (script != null) {
-      // Do not reuse images cached before script processing was supported.
-      cacheKey += ':modifyImage:${md5.convert(utf8.encode(script as String))}';
-    }
     CachingFile? caching;
+    String? cacheKey;
+    var registeredLoading = false;
 
     try {
+      final script = config['modifyImage'];
+      if (script != null && script is! String) {
+        throw 'Invalid Config: onImageLoad.modifyImage must be a string';
+      }
+      var baseCacheKey = "$sourceKey$comicId$epId$url";
+      var resolvedCacheKey = baseCacheKey;
+      if (script != null) {
+        // Do not reuse images cached before script processing was supported.
+        resolvedCacheKey +=
+            ':modifyImage:${md5.convert(utf8.encode(script as String))}';
+      }
+      _recordModifiedImageCacheKey(baseCacheKey, resolvedCacheKey);
+      cacheKey = resolvedCacheKey;
       await wait(cacheKey);
       loadingItems[cacheKey] = DownloadProgress(0, 1, cacheKey, "");
+      registeredLoading = true;
       var cache = await CacheManager().findCache(cacheKey);
       if (cache != null) {
         yield DownloadProgress(
@@ -748,17 +833,21 @@ class ImageManager {
       // Also runs when the listener cancels: drop the partial file.
       caching?.cancel();
       (config['onResponse'] as JSInvokable?)?.free();
-      loadingItems.remove(cacheKey);
+      if (registeredLoading && cacheKey != null) {
+        loadingItems.remove(cacheKey);
+      }
     }
   }
 
   Future<void> wait(String cacheKey) {
+    if (loadingItems[cacheKey] == null) {
+      return Future.value();
+    }
     int timeout = 50;
     return Future.doWhile(() async {
       await Future.delayed(const Duration(milliseconds: 300));
       timeout--;
       if (timeout == 0) {
-        loadingItems.remove(cacheKey);
         return false;
       }
       return loadingItems[cacheKey] != null;
@@ -767,25 +856,22 @@ class ImageManager {
 
   Stream<DownloadProgress> getCustomThumbnail(String url, String sourceKey,
       [Map<String, String>? headers]) async* {
+    var source = ComicSource.find(sourceKey) ??
+        (throw "Unknown Comic Source $sourceKey");
     var cacheKey = "$sourceKey$url";
     await wait(cacheKey);
     loadingItems[cacheKey] = DownloadProgress(0, 1, cacheKey, "");
 
-    var cache = await CacheManager().findCache(cacheKey);
-    if (cache != null) {
-      yield DownloadProgress(1, 1, cacheKey, cache);
-      loadingItems.remove(cacheKey);
-      return;
-    }
-
     CachingFile? caching;
 
-    var source = ComicSource.find(sourceKey) ??
-        (throw "Unknown Comic Source $sourceKey");
+    Map<String, dynamic> config = {};
 
     try {
-      Map<String, dynamic> config;
-
+      var cache = await CacheManager().findCache(cacheKey);
+      if (cache != null) {
+        yield DownloadProgress(1, 1, cacheKey, cache);
+        return;
+      }
       if (source.getThumbnailLoadingConfig == null) {
         config = {};
       } else {
@@ -827,7 +913,9 @@ class ImageManager {
       Uint8List? result;
 
       if (shouldModifyData) {
-        var data = (config['onResponse'] as JSInvokable)(imageData.toBytes());
+        final callback = config['onResponse'] as JSInvokable;
+        dynamic data = callback([imageData.toBytes()]);
+        if (data is Future) data = await data;
         imageData.clear();
         if (data is! Uint8List) {
           throw "Invalid Config: onImageLoad.onResponse return invalid type\n"
@@ -854,6 +942,7 @@ class ImageManager {
     } finally {
       // Also runs when the listener cancels: drop the partial file.
       caching?.cancel();
+      (config['onResponse'] as JSInvokable?)?.free();
       loadingItems.remove(cacheKey);
     }
   }
@@ -882,7 +971,11 @@ class ImageManager {
     String? ext;
     var url = res.realUri.toString();
     var contentType =
-        (res.headers["Content-Type"] ?? res.headers["content-type"])?[0];
+        (res.headers["Content-Type"] ?? res.headers["content-type"])?[0]
+            .split(';')
+            .first
+            .trim()
+            .toLowerCase();
     if (contentType != null) {
       ext = switch (contentType) {
         "image/jpeg" => "jpg",
@@ -892,7 +985,8 @@ class ImageManager {
         _ => null
       };
     }
-    ext ??= url.split('.').last;
+    final cleanUrl = url.split('#').first.split('?').first;
+    ext ??= cleanUrl.split('.').last.toLowerCase();
     if (!["jpg", "jpeg", "png", "gif", "webp"].contains(ext)) {
       ext = "jpg";
       LogManager.addLog(

@@ -134,17 +134,8 @@ class SelectSettingWithAppdata extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 安全地解析设置值，处理无效的字符串
-    int initialValue;
-    try {
-      initialValue = int.parse(appdata.settings[settingsIndex]);
-    } catch (e) {
-      // 如果解析失败，使用默认值 0
-      initialValue = 0;
-      // 同时修复设置值
-      appdata.settings[settingsIndex] = "0";
-      appdata.updateSettings();
-    }
+    // 安全地解析设置值，处理无效的字符串（build 内保持纯函数，不修改状态）
+    final initialValue = int.tryParse(appdata.settings[settingsIndex]) ?? 0;
     
     return SelectSetting(
       leading: icon,
@@ -254,11 +245,20 @@ class _SelectTileState extends State<_SelectTile> {
   }
 
   @override
+  void didUpdateWidget(covariant _SelectTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialValue != widget.initialValue) {
+      value = widget.initialValue;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final valid = value >= 0 && value < widget.options.length;
     return ListTile(
       leading: widget.icon,
       title: Text(widget.title),
-      subtitle: Text(value == -1 ? "无".tl : widget.options[value]),
+      subtitle: Text(valid ? widget.options[value] : "无".tl),
       onTap: showOptions,
       trailing: const Icon(Icons.arrow_drop_down),
     );
@@ -267,9 +267,10 @@ class _SelectTileState extends State<_SelectTile> {
   void showOptions() {
     final renderBox = context.findRenderObject() as RenderBox;
     var offset = renderBox.localToGlobal(Offset.zero);
+    final valid = value >= 0 && value < widget.options.length;
     showMenu<int>(
-      context: App.globalContext!,
-      initialValue: value == -1 ? null : value,
+      context: context,
+      initialValue: valid ? value : null,
       position: RelativeRect.fromLTRB(
         offset.dx + renderBox.size.width,
         offset.dy,

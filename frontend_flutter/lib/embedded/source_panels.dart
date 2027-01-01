@@ -143,45 +143,48 @@ extension _SourceControls on _Shelf {
     return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
   }
 
-  Widget _entryAvatar(JsonMap entry) {
+  Widget _entryAvatar(JsonMap entry, {double size = 32}) {
+    final radius = (size * 0.1875).clamp(5.0, 10.0);
+    final iconSize = (size * 0.56).clamp(16.0, 24.0);
     Widget fallback() => Container(
-          width: 32,
-          height: 32,
+          width: size,
+          height: size,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(radius),
             color: Colors.grey.withValues(alpha: 0.16),
           ),
           alignment: Alignment.center,
-          child: const Icon(Icons.extension_outlined, size: 18),
+          child: Icon(Icons.extension_outlined, size: iconSize),
         );
     final iconPath = (entry['iconPath'] ?? '').toString().trim();
-    if (iconPath.isNotEmpty) {
-      final iconFile = File(iconPath);
-      if (iconFile.existsSync()) {
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: Image.file(
-            iconFile,
-            width: 32,
-            height: 32,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => fallback(),
-          ),
-        );
-      }
-    }
     final url = _entryIconUrl(entry);
-    if (url.isEmpty) return fallback();
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: Image.network(
-        url,
-        width: 32,
-        height: 32,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => fallback(),
-      ),
-    );
+    Widget networkOrFallback() {
+      if (url.isEmpty) return fallback();
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: Image.network(
+          url,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback(),
+        ),
+      );
+    }
+
+    if (iconPath.isNotEmpty) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: Image.file(
+          File(iconPath),
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => networkOrFallback(),
+        ),
+      );
+    }
+    return networkOrFallback();
   }
 
   Future<void> repositories() => panel('图源仓库', _repositoryContent());
@@ -190,23 +193,29 @@ extension _SourceControls on _Shelf {
     String term = '';
     String? selected;
     var items = <JsonMap>[];
-    String langFilter = '全部';
+    final langFilters = <String>{};
     String statusFilter = '全部';
     int limit = 40;
     return (s) {
-      final langSet = <String>{};
+      final langCounts = <String, int>{};
       for (final entry in items) {
         if (!lib.showNsfw && _isNsfwEntry(entry)) continue;
-        langSet.addAll(_entryLanguages(entry));
+        final langs = _entryLanguages(entry).map(normalizeLangCode).toSet();
+        for (final code in langs) {
+          langCounts[code] = (langCounts[code] ?? 0) + 1;
+        }
       }
-      final languages = ['全部', ...(langSet.toList()..sort())];
-      if (!languages.contains(langFilter)) langFilter = '全部';
+      final availableLangs = sortLangCodes(langCounts.keys);
+      langFilters.removeWhere((code) => !langCounts.containsKey(code));
 
       final lowerTerm = term.trim().toLowerCase();
       final filtered = items.where((e) {
         if (!lib.showNsfw && _isNsfwEntry(e)) return false;
-        if (langFilter != '全部' && !_entryLanguages(e).contains(langFilter)) {
-          return false;
+        if (langFilters.isNotEmpty) {
+          final entryLangs = _entryLanguages(e).map(normalizeLangCode).toSet();
+          if (!entryLangs.any(langFilters.contains)) {
+            return false;
+          }
         }
         final isInstalled = lib.package(e) != null;
         final hasUpgrade = lib.upgrade(e);
@@ -227,7 +236,7 @@ extension _SourceControls on _Shelf {
         final list = await lib.catalog(url);
         selected = url;
         items = list;
-        langFilter = '全部';
+        langFilters.clear();
         statusFilter = '全部';
         term = '';
         limit = 40;
@@ -235,63 +244,243 @@ extension _SourceControls on _Shelf {
       }
 
       final errorScheme = Theme.of(context).colorScheme;
+      final isConsole = XboxGamepadService.instance.console.value;
+      final repoDisplayNames = buildExtensionRepoDisplayNames(
+        lib.repos.map((r) => r['url'] as String),
+      );
+      void doAddRepo() => s.work(() async {
+            final url = await prompt('仓库索引地址',
+                help: 'HTTPS 目录、index.min.json 或 repo.json');
+            if (url == null || url.isEmpty) return null;
+            return open(lib.addRepo(url));
+          });
+      void doCheckUpdates() => s.work(() async {
+            final result = await lib.checkAllRepoUpdates();
+            if (result.errors.isEmpty) {
+              return result.available == 0
+                  ? '已检查 ${result.checked} 个仓库，暂无可用更新'
+                  : '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新插件';
+            }
+            return '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新，失败 ${result.errors.length} 个：${result.errors.first}';
+          });
+      void doUpdateAll() => s.work(() async {
+            final result = await lib.updateAllRepos();
+            if (result.errors.isEmpty) {
+              return '已检查 ${result.checked} 个，更新 ${result.updated} 个';
+            }
+            return '已检查 ${result.checked} 个，更新 ${result.updated} 个，失败 ${result.errors.length} 个：${result.errors.first}';
+          });
       return [
-        SwitchListTile(
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          value: lib.showNsfw,
-          title: const Text('显示 NSFW 图源'),
-          onChanged: (v) {
-            lib.setShowNsfw(v);
-            limit = 40;
-            s.update();
-          },
-        ),
-        ListTile(
-            leading: const Icon(Icons.add),
-            title: const Text('添加仓库'),
-            onTap: () => s.work(() async {
-                  final url = await prompt('仓库索引地址',
-                      help: 'HTTPS 目录、index.min.json 或 repo.json');
-                  if (url == null || url.isEmpty) return null;
-                  return open(lib.addRepo(url));
-                })),
-        ListTile(
-            leading: const Icon(Icons.manage_search_outlined),
-            title: const Text('仅检查更新'),
-            subtitle: const Text('检查全部已添加仓库中的可用更新，不自动下载或安装'),
-            onTap: () => s.work(() async {
-                  final result = await lib.checkAllRepoUpdates();
-                  if (result.errors.isEmpty) {
-                    return result.available == 0
-                        ? '已检查 ${result.checked} 个仓库，暂无可用更新'
-                        : '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新插件';
-                  }
-                  return '已检查 ${result.checked} 个仓库，发现 ${result.available} 个可更新，失败 ${result.errors.length} 个：${result.errors.first}';
-                })),
-        ListTile(
-            leading: const Icon(Icons.system_update_alt),
-            title: const Text('检查并更新全部'),
-            subtitle: const Text('下载并安装全部可更新插件'),
-            onTap: () => s.work(() async {
-                  final result = await lib.updateAllRepos();
-                  if (result.errors.isEmpty) {
-                    return '已检查 ${result.checked} 个，更新 ${result.updated} 个';
-                  }
-                  return '已检查 ${result.checked} 个，更新 ${result.updated} 个，失败 ${result.errors.length} 个：${result.errors.first}';
-                })),
+        if (isConsole) ...[
+          PadSwitchRow(
+            title: '显示 NSFW 图源',
+            icon: Icons.visibility_outlined,
+            value: lib.showNsfw,
+            onChanged: (v) {
+              lib.setShowNsfw(v);
+              limit = 40;
+              s.update();
+            },
+          ),
+          PadActionRow(
+            icon: Icons.add,
+            title: '添加仓库',
+            onTap: doAddRepo,
+          ),
+          PadActionRow(
+            icon: Icons.manage_search_outlined,
+            title: '仅检查更新',
+            subtitle: '检查全部已添加仓库中的可用更新，不自动下载或安装',
+            onTap: doCheckUpdates,
+          ),
+          PadActionRow(
+            icon: Icons.system_update_alt,
+            title: '检查并更新全部',
+            subtitle: '下载并安装全部可更新插件',
+            onTap: doUpdateAll,
+          ),
+        ] else ...[
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            value: lib.showNsfw,
+            title: const Text('显示 NSFW 图源'),
+            onChanged: (v) {
+              lib.setShowNsfw(v);
+              limit = 40;
+              s.update();
+            },
+          ),
+          ListTile(
+              leading: const Icon(Icons.add),
+              title: const Text('添加仓库'),
+              onTap: doAddRepo),
+          ListTile(
+              leading: const Icon(Icons.manage_search_outlined),
+              title: const Text('仅检查更新'),
+              subtitle: const Text('检查全部已添加仓库中的可用更新，不自动下载或安装'),
+              onTap: doCheckUpdates),
+          ListTile(
+              leading: const Icon(Icons.system_update_alt),
+              title: const Text('检查并更新全部'),
+              subtitle: const Text('下载并安装全部可更新插件'),
+              onTap: doUpdateAll),
+        ],
         for (final r in lib.repos) ...[
           () {
             final repoUrl = r['url'] as String;
+            final repoTitle =
+                repoDisplayNames[repoUrl] ?? extractExtensionRepoName(repoUrl);
             final pinnedCount = lib.repoPinnedSigners(repoUrl).length;
-            final baseSubtitle = r['automatic'] == 1 ? '允许自动更新' : '手动更新';
+            final isAuto = r['automatic'] == 1;
+            final baseSubtitle = isAuto ? '允许自动更新' : '手动更新';
+            final statusLine = pinnedCount > 0
+                ? '$baseSubtitle · 已固定 $pinnedCount 个签名'
+                : baseSubtitle;
+            if (isConsole) {
+              final isSelected = selected == repoUrl;
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: PadTile(
+                  onTap: () async {
+                    final picked = await showPadMenu(
+                      context,
+                      [
+                        (
+                          label: '浏览插件列表',
+                          icon: Icons.extension_outlined,
+                          run: () => s.work(() => open(repoUrl)),
+                        ),
+                        (
+                          label: '管理签名固定',
+                          icon: Icons.verified_user_outlined,
+                          run: () async {
+                            final changed =
+                                await _showRepoSignerPinDialog(repoUrl);
+                            if (changed && s.mounted) s.update();
+                          },
+                        ),
+                        (
+                          label: isAuto ? '关闭自动更新' : '开启自动更新',
+                          icon: isAuto
+                              ? Icons.update_disabled_rounded
+                              : Icons.update_rounded,
+                          run: () => s.work(() async {
+                                lib.autoUpdate(repoUrl, !isAuto);
+                                return null;
+                              }),
+                        ),
+                        (
+                          label: '移除仓库',
+                          icon: Icons.remove_circle_outline,
+                          run: () => s.work(() async {
+                                final label =
+                                    repoTitle.isEmpty ? repoUrl : repoTitle;
+                                if (!await confirm('移除仓库？',
+                                    '确定要移除「$label」吗？已安装的插件不会被卸载。')) {
+                                  return null;
+                                }
+                                if (selected == repoUrl) {
+                                  items = [];
+                                  selected = null;
+                                  langFilters.clear();
+                                }
+                                lib.removeRepo(repoUrl);
+                                return null;
+                              }),
+                        ),
+                      ],
+                      active: '浏览插件列表',
+                    );
+                    picked?.run();
+                  },
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 68),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? errorScheme.primaryContainer.withValues(alpha: 0.55)
+                          : errorScheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          pinnedCount > 0
+                              ? Icons.verified_user_outlined
+                              : Icons.inventory_2_outlined,
+                          color: errorScheme.primary,
+                          size: 24,
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                repoTitle.isEmpty ? repoUrl : repoTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(
+                                      fontSize: 16.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '$statusLine · $repoUrl',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: errorScheme.onSurfaceVariant,
+                                      fontSize: 13,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Icon(Icons.more_horiz_rounded,
+                            color: errorScheme.onSurfaceVariant),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
             return ListTile(
                 selected: selected == repoUrl,
-                title: Text(repoUrl,
-                    maxLines: 2, overflow: TextOverflow.ellipsis),
-                subtitle: Text(pinnedCount > 0
-                    ? '$baseSubtitle · 已固定 $pinnedCount 个签名'
-                    : baseSubtitle),
+                title: Tooltip(
+                  message: repoUrl,
+                  child: Text(
+                    repoTitle.isEmpty ? repoUrl : repoTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      repoUrl,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: errorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                    Text(statusLine),
+                  ],
+                ),
                 onTap: () => s.work(() => open(repoUrl)),
                 trailing: Wrap(
                     crossAxisAlignment: WrapCrossAlignment.center,
@@ -309,7 +498,7 @@ extension _SourceControls on _Shelf {
                             if (changed && s.mounted) s.update();
                           }),
                       Switch(
-                          value: r['automatic'] == 1,
+                          value: isAuto,
                           onChanged: (v) => s.work(() async {
                                 lib.autoUpdate(repoUrl, v);
                                 return null;
@@ -317,14 +506,21 @@ extension _SourceControls on _Shelf {
                       IconButton(
                           tooltip: '移除仓库',
                           icon: const Icon(Icons.remove_circle_outline),
-                          onPressed: () {
-                            if (selected == repoUrl) {
-                              items = [];
-                              selected = null;
-                              langFilter = '全部';
-                            }
-                            lib.removeRepo(repoUrl);
-                          })
+                          onPressed: () => s.work(() async {
+                                final label =
+                                    repoTitle.isEmpty ? repoUrl : repoTitle;
+                                if (!await confirm('移除仓库？',
+                                    '确定要移除「$label」吗？已安装的插件不会被卸载。')) {
+                                  return null;
+                                }
+                                if (selected == repoUrl) {
+                                  items = [];
+                                  selected = null;
+                                  langFilters.clear();
+                                }
+                                lib.removeRepo(repoUrl);
+                                return null;
+                              }))
                     ]));
           }(),
         ],
@@ -340,24 +536,64 @@ extension _SourceControls on _Shelf {
                 s.update();
               }),
           const SizedBox(height: 8),
-          DropdownButtonFormField<String>(
-              key: ValueKey(('repo-lang', selected, langFilter)),
-              isExpanded: true,
-              initialValue: langFilter,
-              decoration:
-                  const InputDecoration(labelText: '语言筛选', isDense: true),
-              items: [
-                for (final lang in languages)
-                  DropdownMenuItem(
-                      value: lang,
-                      child: Text(lang, overflow: TextOverflow.ellipsis))
-              ],
-              onChanged: (v) {
-                if (v == null) return;
-                langFilter = v;
-                limit = 40;
-                s.update();
-              }),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              ActionChip(
+                avatar: langFilters.isEmpty
+                    ? const Icon(Icons.translate_rounded, size: 16)
+                    : null,
+                label: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (langFilters.isNotEmpty) ...[
+                      for (final code in sortLangCodes(langFilters).take(3)) ...[
+                        LanguageFlagIcon(lang: code, width: 15, height: 10),
+                        const SizedBox(width: 4),
+                      ],
+                    ],
+                    Text(
+                      langFilters.isEmpty
+                          ? '全部语言'
+                          : '语言 (${langFilters.length})',
+                    ),
+                    const SizedBox(width: 2),
+                    const Icon(Icons.arrow_drop_down, size: 18),
+                  ],
+                ),
+                onPressed: availableLangs.isEmpty
+                    ? null
+                    : () async {
+                        final picked = await showMultiSelectLangDialog(
+                          context: context,
+                          title: '筛选语言',
+                          availableLangs: availableLangs,
+                          initialSelected: langFilters,
+                          counts: langCounts,
+                        );
+                        if (picked == null) return;
+                        langFilters
+                          ..clear()
+                          ..addAll(picked);
+                        limit = 40;
+                        s.update();
+                      },
+              ),
+              for (final code in sortLangCodes(langFilters))
+                InputChip(
+                  visualDensity: VisualDensity.compact,
+                  avatar: LanguageFlagIcon(lang: code, width: 16, height: 11),
+                  label: Text(langShortLabel(code)),
+                  onDeleted: () {
+                    langFilters.remove(code);
+                    limit = 40;
+                    s.update();
+                  },
+                ),
+            ],
+          ),
           const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 4, children: [
             for (final status in const ['全部', '已安装', '有更新', '未安装'])
@@ -375,29 +611,44 @@ extension _SourceControls on _Shelf {
             TextButton.icon(
                 icon: const Icon(Icons.system_update_alt),
                 label: Text('全部更新 (${filtered.where(lib.upgrade).length})'),
-                onPressed: () => s.work(() async {
-                      final updates = filtered.where(lib.upgrade).toList();
-                      final skipped = <JsonMap>[];
-                      var count = 0;
-                      final failures = <String>[];
-                      for (final e in updates) {
-                        if (!mounted ||
-                            !s.mounted ||
-                            (prefs.appLockEnabled && !prefs.appUnlocked)) {
-                          break;
-                        }
-                        try {
-                          final report = await lib.installEntry(e);
-                          skipped.addAll(report["skipped"] as List<JsonMap>);
-                          count++;
-                        } catch (error) {
-                          failures.add('${e["name"]}：$error');
-                        }
+                onPressed: () {
+                  final updates = filtered.where(lib.upgrade).toList();
+                  if (updates.isEmpty) return;
+                  s.message = '已将 ${updates.length} 个插件加入更新队列';
+                  s.update();
+                  unawaited(() async {
+                    final skipped = <JsonMap>[];
+                    var count = 0;
+                    final failures = <String>[];
+                    final futures = <Future<void>>[];
+                    for (final e in updates) {
+                      if (!mounted ||
+                          (prefs.appLockEnabled && !prefs.appUnlocked)) {
+                        break;
                       }
-                      return formatInstallResultNotice(
-                          '已更新 $count 个插件，失败 ${failures.length} 个 ${failures.firstOrNull ?? ""}',
-                          {'skipped': skipped});
-                    })),
+                      futures.add(
+                        lib
+                            .enqueueInstallEntry(e, isUpdate: true)
+                            .then((report) {
+                          final rawSkipped = report['skipped'];
+                          if (rawSkipped is List) {
+                            skipped.addAll(rawSkipped.whereType<JsonMap>());
+                          }
+                          count++;
+                        }).catchError((Object error) {
+                          failures.add('${e["name"]}：$error');
+                        }),
+                      );
+                    }
+                    await Future.wait(futures);
+                    if (!s.mounted) return;
+                    s.message = formatInstallResultNotice(
+                      '已更新 $count 个插件，失败 ${failures.length} 个 ${failures.firstOrNull ?? ""}',
+                      {'skipped': skipped},
+                    );
+                    s.update();
+                  }());
+                }),
           Text('匹配 ${filtered.length} / ${items.length} 个插件',
               style: Theme.of(context).textTheme.bodySmall),
           if (filtered.isEmpty)
@@ -405,44 +656,118 @@ extension _SourceControls on _Shelf {
                 padding: EdgeInsets.symmetric(vertical: 16),
                 child: Text('当前筛选条件下没有匹配的插件')),
           for (final e in filtered.take(limit))
-            ListTile(
-                leading: _entryAvatar(e),
-                title: Row(children: [
-                  Flexible(
-                      child: Text(e['name'].toString(),
-                          overflow: TextOverflow.ellipsis)),
-                  if (_isNsfwEntry(e)) ...[
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 5, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: errorScheme.errorContainer,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text('NSFW',
-                          style: TextStyle(
-                            color: errorScheme.onErrorContainer,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                          )),
-                    ),
-                  ],
-                ]),
-                subtitle: Text('${e["lang"] ?? ""} · ${e["version"] ?? ""}'),
-                trailing: OutlinedButton(
-                    onPressed: lib.package(e) != null && !lib.upgrade(e)
-                        ? null
-                        : () => s.work(() async {
-                              final report = await lib.installEntry(e);
-                              return formatInstallResultNotice(
-                                  '已安装 ${e["name"]}', report);
+            () {
+              final opState = lib.pluginOpState(
+                Library.pluginOpKey(
+                  pkg: e['pkg']?.toString(),
+                  jar: e['apk']?.toString(),
+                ),
+              );
+              final isUpgrade = lib.upgrade(e);
+              final isInstalled = lib.package(e) != null;
+              final entryLangs = _entryLanguages(e);
+              final firstLang = entryLangs.isNotEmpty
+                  ? entryLangs.first
+                  : (e['lang'] ?? '').toString().trim();
+              final version = (e['version'] ?? '').toString().trim();
+              final Widget trailing;
+              if (opState != null) {
+                trailing = OutlinedButton(
+                  onPressed: null,
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (opState.phase == PluginOpPhase.running)
+                        const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      else
+                        const Icon(Icons.schedule_rounded, size: 14),
+                      const SizedBox(width: 6),
+                      Text(opState.label),
+                    ],
+                  ),
+                );
+              } else {
+                trailing = OutlinedButton(
+                  onPressed: isInstalled && !isUpgrade
+                      ? null
+                      : () {
+                          unawaited(
+                            lib
+                                .enqueueInstallEntry(e, isUpdate: isUpgrade)
+                                .then((report) {
+                              if (!s.mounted) return;
+                              s.message = formatInstallResultNotice(
+                                isUpgrade
+                                    ? '已更新 ${e["name"]}'
+                                    : '已安装 ${e["name"]}',
+                                report,
+                              );
+                              s.update();
+                            }).catchError((Object error) {
+                              if (!s.mounted) return;
+                              s.message = '${e["name"]}：$error';
+                              s.update();
                             }),
-                    child: Text(lib.upgrade(e)
-                        ? '更新'
-                        : lib.package(e) == null
-                            ? '安装'
-                            : '已安装'))),
+                          );
+                        },
+                  child: Text(isUpgrade
+                      ? '更新'
+                      : !isInstalled
+                          ? '安装'
+                          : '已安装'),
+                );
+              }
+              return ListTile(
+                  leading: _entryAvatar(e),
+                  title: Row(children: [
+                    Flexible(
+                        child: Text(e['name'].toString(),
+                            overflow: TextOverflow.ellipsis)),
+                    if (_isNsfwEntry(e)) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: errorScheme.errorContainer,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text('NSFW',
+                            style: TextStyle(
+                              color: errorScheme.onErrorContainer,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                            )),
+                      ),
+                    ],
+                  ]),
+                  subtitle: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (firstLang.isNotEmpty) ...[
+                        LanguageFlagIcon(
+                            lang: firstLang, width: 15, height: 10),
+                        const SizedBox(width: 5),
+                      ],
+                      Flexible(
+                        child: Text(
+                          '${e["lang"] ?? ""} · $version',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                  trailing: trailing);
+            }(),
           if (filtered.length > limit)
             TextButton(
                 onPressed: () {
@@ -468,7 +793,7 @@ extension _SourceControls on _Shelf {
     if (hideEcho &&
         (item['type'] == 'choice' || item['type'] == 'text')) {
       // Static summaries may still echo the saved value while editing a draft.
-      final echoes = <String>{'%s'};
+      final echoes = <String>{'%s', '%1\$s'};
       for (final current in [value, item['value']]) {
         if (current == null) continue;
         if (item['type'] == 'choice') {
@@ -488,7 +813,9 @@ extension _SourceControls on _Shelf {
       if (filtered.isEmpty) return null;
       raw = filtered;
     }
-    if (!raw.contains('%s') && !raw.contains('%%')) return raw;
+    if (!raw.contains('%s') && !raw.contains('%1\$s') && !raw.contains('%%')) {
+      return raw;
+    }
     String display = '';
     switch (item['type']) {
       case 'choice':
@@ -512,6 +839,7 @@ extension _SourceControls on _Shelf {
     const sentinel = '\u0000PCT\u0000';
     final formatted = raw
         .replaceAll('%%', sentinel)
+        .replaceAll('%1\$s', display)
         .replaceAll('%s', display)
         .replaceAll(sentinel, '%')
         .trim();
@@ -676,7 +1004,15 @@ extension _SourceControls on _Shelf {
             reason,
         ],
         if (summary != null) summary,
-        if (valueText.isNotEmpty && valueText != summary) valueText,
+        if (valueText.isNotEmpty &&
+            !(summary == null
+                    ? const <String>{}
+                    : const LineSplitter()
+                        .convert(summary)
+                        .map((l) => l.trim())
+                        .toSet())
+                .contains(valueText))
+          valueText,
       ];
       if (isUnsupported) {
         final cs = Theme.of(context).colorScheme;
@@ -813,7 +1149,9 @@ extension _SourceControls on _Shelf {
               children: [
                 IconButton(
                   tooltip: '减少',
-                  visualDensity: VisualDensity.compact,
+                  visualDensity: XboxGamepadService.instance.console.value
+                      ? null
+                      : VisualDensity.compact,
                   icon: const Icon(Icons.remove_circle_outline),
                   onPressed: canSlide && current > min
                       ? () => change(nextDown == current ? min : nextDown)
@@ -847,7 +1185,9 @@ extension _SourceControls on _Shelf {
                 ),
                 IconButton(
                   tooltip: '增加',
-                  visualDensity: VisualDensity.compact,
+                  visualDensity: XboxGamepadService.instance.console.value
+                      ? null
+                      : VisualDensity.compact,
                   icon: const Icon(Icons.add_circle_outline),
                   onPressed: canSlide && current < max
                       ? () => change(nextUp == current ? max : nextUp)
@@ -904,7 +1244,7 @@ extension _SourceControls on _Shelf {
           mainAxisSize: MainAxisSize.min,
           children: [
             DropdownButtonFormField<int>(
-              key: ValueKey((item['key'], value)),
+              key: ValueKey(item['key']),
               isExpanded: true,
               initialValue: n >= 0 && n < labels.length ? n : null,
               decoration: InputDecoration(
@@ -1050,30 +1390,81 @@ extension _SourceControls on _Shelf {
     final draft = JsonMap.from(criteria);
     bool apply = false;
     await panel(
-        '图源筛选',
-        (s) => [
-              Row(children: [
-                TextButton(
-                    onPressed: () {
-                      criteria = {};
+      '图源筛选',
+      (s) => [
+        if (fields.isEmpty) const Text('没有可用的筛选项'),
+        ..._buildFilterWidgets(fields, draft, s),
+      ],
+      footer: (s) {
+        final console = XboxGamepadService.instance.console.value;
+        final cs = Theme.of(context).colorScheme;
+        void onReset() {
+          criteria = {};
+          apply = true;
+          s.close();
+        }
 
-                      apply = true;
-                      s.close();
-                    },
-                    child: const Text('重置')),
-                const Spacer(),
-                FilledButton(
-                    onPressed: () {
-                      criteria = draft;
+        void onApply() {
+          criteria = draft;
+          apply = true;
+          s.close();
+        }
 
-                      apply = true;
-                      s.close();
-                    },
-                    child: const Text('应用筛选'))
-              ]),
-              if (fields.isEmpty) const Text('没有可用的筛选项'),
-              ..._buildFilterWidgets(fields, draft, s),
-            ]);
+        if (console) {
+          return Row(children: [
+            PadTile(
+              onTap: onReset,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 46, minWidth: 96),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '重置',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            ),
+            const Spacer(),
+            PadTile(
+              preferred: true,
+              onTap: onApply,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 46, minWidth: 120),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: cs.primary,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '应用筛选',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onPrimary,
+                  ),
+                ),
+              ),
+            ),
+          ]);
+        }
+        return Row(children: [
+          TextButton(onPressed: onReset, child: const Text('重置')),
+          const Spacer(),
+          FilledButton(onPressed: onApply, child: const Text('应用筛选')),
+        ]);
+      },
+    );
     return apply && mounted && id == source;
   }
 
@@ -1095,7 +1486,7 @@ extension _SourceControls on _Shelf {
                   child: _isReadOnlyPreference(item)
                       ? optionControl(item, item['value'], (_) {})
                       : AbsorbPointer(
-                          absorbing: item['enabled'] != true,
+                          absorbing: item['enabled'] == false,
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
@@ -1275,6 +1666,13 @@ extension _SourceControls on _Shelf {
     Future<bool> saveCookies({bool announce = false}) async {
       final sid = activeSourceId;
       if (sid == null) return false;
+      if (!mounted || (prefs.appLockEnabled && !prefs.appUnlocked)) {
+        if (announce) {
+          statusText = '应用已锁定，未保存会话';
+          refreshDialog?.call();
+        }
+        return false;
+      }
       if (cookies.isEmpty) {
         if (announce) {
           statusText = '尚未捕获到此站点的有效 Cookie';
@@ -1450,12 +1848,19 @@ extension _SourceControls on _Shelf {
           await window.onClose.timeout(const Duration(seconds: 3));
         } catch (_) {}
       }
-      if (activeSourceId != null &&
+      if (mounted &&
+          !(prefs.appLockEnabled && !prefs.appUnlocked) &&
+          activeSourceId != null &&
           cookies.isNotEmpty &&
           (!saved || cookieSignature(cookies) != lastSavedSignature)) {
         final ok = await saveCookies();
-        if (ok) notice('已保存此站点的会话 ($savedCount 个 Cookie)');
-      } else if (activeSourceId != null && saved) {
+        if (ok && mounted && !(prefs.appLockEnabled && !prefs.appUnlocked)) {
+          notice('已保存此站点的会话 ($savedCount 个 Cookie)');
+        }
+      } else if (mounted &&
+          !(prefs.appLockEnabled && !prefs.appUnlocked) &&
+          activeSourceId != null &&
+          saved) {
         notice('已保存此站点的会话 ($savedCount 个 Cookie)');
       }
     }
@@ -1467,15 +1872,26 @@ extension _SourceControls on _Shelf {
         : null;
     bool onlySelectedSource = initialFilter != null;
 
-    await panel('Cookie 管理', (s) {
-      final sourceNames = <String, String>{
+    var sourceNames = <String, String>{};
+    var entries = <({
+      String id,
+      String name,
+      String url,
+      List<JsonMap> cookies,
+      JsonMap? raw,
+      bool corrupt
+    })>[];
+    var totalCookies = 0;
+
+    void loadEntries() {
+      sourceNames = <String, String>{
         for (final src in lib.sources)
           src['id'].toString(): src['name'].toString()
       };
       final sessionRows = lib.rows(
-        "SELECT key FROM options WHERE key LIKE 'secret.session.%' ORDER BY key",
+        "SELECT key FROM options WHERE substr(key, 1, 15) = 'secret.session.' ORDER BY key",
       );
-      final entries = <({
+      final nextEntries = <({
         String id,
         String name,
         String url,
@@ -1503,7 +1919,7 @@ extension _SourceControls on _Shelf {
           final cookies = rawCookies is List
               ? rawCookies.whereType<JsonMap>().toList()
               : <JsonMap>[];
-          entries.add((
+          nextEntries.add((
             id: id,
             name: name,
             url: (decoded['url'] ?? '').toString(),
@@ -1512,7 +1928,7 @@ extension _SourceControls on _Shelf {
             corrupt: false,
           ));
         } catch (_) {
-          entries.add((
+          nextEntries.add((
             id: id,
             name: name,
             url: '会话数据已损坏',
@@ -1522,89 +1938,127 @@ extension _SourceControls on _Shelf {
           ));
         }
       }
+      entries = nextEntries;
+      totalCookies = entries.fold<int>(0, (sum, e) => sum + e.cookies.length);
+    }
 
-      Future<String?> importCookieForSource(String targetId) async {
-        final raw = await prompt('粘贴站点 Cookie 头',
-            help: '格式：name1=value1; name2=value2');
-        if (raw == null || raw.isEmpty) return null;
-        final cookies = lib.parseCookieHeader(raw);
-        if (cookies.isEmpty) return '未解析到有效的 Cookie';
-        final site = await lib.site(targetId);
-        await lib
-            .setSession(targetId, {'url': site['url'], 'cookies': cookies});
-        return '已为 ${sourceNames[targetId] ?? targetId} 导入 ${cookies.length} 个 Cookie';
-      }
+    Future<String?> importCookieForSource(String targetId) async {
+      final raw = await prompt('粘贴站点 Cookie 头',
+          help: '格式：name1=value1; name2=value2');
+      if (raw == null || raw.isEmpty) return null;
+      final cookies = lib.parseCookieHeader(raw);
+      if (cookies.isEmpty) return '未解析到有效的 Cookie';
+      final site = await lib.site(targetId);
+      await lib
+          .setSession(targetId, {'url': site['url'], 'cookies': cookies});
+      loadEntries();
+      return '已为 ${sourceNames[targetId] ?? targetId} 导入 ${cookies.length} 个 Cookie';
+    }
 
-      Future<void> clearSessionAndProfile(String targetId) async {
-        final oldProfile = lib.option('profile.$targetId', '0');
-        await lib.setSession(targetId, null);
-        lib.setOption('profile.$targetId',
-            DateTime.now().microsecondsSinceEpoch.toString());
-        final oldDir = Directory(
-            p.join(lib.home.path, 'webview', '$targetId-$oldProfile'));
-        if (await oldDir.exists()) {
-          try {
-            await oldDir.delete(recursive: true);
-          } catch (_) {
-            // File lock if still closing; profile rotation isolates next login.
-          }
+    Future<void> clearSessionAndProfile(String targetId) async {
+      final oldProfile = lib.option('profile.$targetId', '0');
+      await lib.setSession(targetId, null);
+      lib.setOption('profile.$targetId',
+          DateTime.now().microsecondsSinceEpoch.toString());
+      final oldDir = Directory(
+          p.join(lib.home.path, 'webview', '$targetId-$oldProfile'));
+      if (await oldDir.exists()) {
+        try {
+          await oldDir.delete(recursive: true);
+        } catch (_) {
+          // File lock if still closing; profile rotation isolates next login.
         }
       }
+    }
 
-      Future<String?> deleteSourceSession(String targetId, String label) async {
-        if (!await confirm(
-            '清除 $label 的 Cookie？', '将移除此图源保存的会话，并在下次登录时使用新的浏览器配置。')) {
-          return null;
-        }
-        await clearSessionAndProfile(targetId);
-        return '已清除 $label 的会话';
+    Future<String?> deleteSourceSession(String targetId, String label) async {
+      if (!await confirm(
+          '清除 $label 的 Cookie？', '将移除此图源保存的会话，并在下次登录时使用新的浏览器配置。')) {
+        return null;
       }
+      await clearSessionAndProfile(targetId);
+      loadEntries();
+      return '已清除 $label 的会话';
+    }
 
+    loadEntries();
+    final expandedSources = <String>{};
+
+    await panel('Cookie 管理', (s) {
       final activeTargetId = initialFilter ?? source;
       final errorScheme = Theme.of(context).colorScheme;
-      final totalCookies =
-          entries.fold<int>(0, (sum, e) => sum + e.cookies.length);
+      final isConsole = XboxGamepadService.instance.console.value;
+
+      void doClearAll() => s.work(() async {
+            if (!await confirm('清除全部图源 Cookie？',
+                '将删除所有图源保存的会话与 Cookie，并轮换全部图源的浏览器配置。此操作无法撤销。')) {
+              return null;
+            }
+            final count = await lib.clearAllSessions();
+            loadEntries();
+            return '已清除 $count 个图源的 Cookie/会话';
+          });
 
       return [
-        Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (initialFilter != null)
-                FilterChip(
-                  label: Text(onlySelectedSource ? '仅当前图源' : '全部图源'),
-                  selected: onlySelectedSource,
-                  onSelected: (v) {
-                    onlySelectedSource = v;
-                    s.update();
-                  },
+        if (isConsole) ...[
+          if (initialFilter != null)
+            PadSwitchRow(
+              title: '仅显示当前图源',
+              subtitle: onlySelectedSource ? '当前仅筛选所选图源' : '当前显示全部图源',
+              icon: Icons.filter_alt_outlined,
+              value: onlySelectedSource,
+              onChanged: (v) {
+                onlySelectedSource = v;
+                loadEntries();
+                s.update();
+              },
+            ),
+          if (activeTargetId != null && sourceNames.containsKey(activeTargetId))
+            PadActionRow(
+              icon: Icons.add_box_outlined,
+              title: '手动粘贴 Cookie',
+              onTap: () => s.work(() => importCookieForSource(activeTargetId)),
+            ),
+          PadActionRow(
+            icon: Icons.delete_sweep_outlined,
+            title: '清除全部图源 Cookie',
+            destructive: true,
+            onTap: doClearAll,
+          ),
+        ] else
+          Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (initialFilter != null)
+                  FilterChip(
+                    label: Text(onlySelectedSource ? '仅当前图源' : '全部图源'),
+                    selected: onlySelectedSource,
+                    onSelected: (v) {
+                      onlySelectedSource = v;
+                      loadEntries();
+                      s.update();
+                    },
+                  ),
+                if (activeTargetId != null &&
+                    sourceNames.containsKey(activeTargetId))
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.add_box_outlined, size: 18),
+                    label: const Text('手动粘贴 Cookie'),
+                    onPressed: () =>
+                        s.work(() => importCookieForSource(activeTargetId)),
+                  ),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: errorScheme.error,
+                    foregroundColor: errorScheme.onError,
+                  ),
+                  icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                  label: const Text('清除全部图源 Cookie'),
+                  onPressed: doClearAll,
                 ),
-              if (activeTargetId != null &&
-                  sourceNames.containsKey(activeTargetId))
-                OutlinedButton.icon(
-                  icon: const Icon(Icons.add_box_outlined, size: 18),
-                  label: const Text('手动粘贴 Cookie'),
-                  onPressed: () =>
-                      s.work(() => importCookieForSource(activeTargetId)),
-                ),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: errorScheme.error,
-                  foregroundColor: errorScheme.onError,
-                ),
-                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                label: const Text('清除全部图源 Cookie'),
-                onPressed: () => s.work(() async {
-                  if (!await confirm('清除全部图源 Cookie？',
-                      '将删除所有图源保存的会话与 Cookie，并轮换全部图源的浏览器配置。此操作无法撤销。')) {
-                    return null;
-                  }
-                  final count = await lib.clearAllSessions();
-                  return '已清除 $count 个图源的 Cookie/会话';
-                }),
-              ),
-            ]),
+              ]),
         const SizedBox(height: 8),
         Text('共 ${entries.length} 个图源会话 · $totalCookies 条 Cookie',
             style: Theme.of(context).textTheme.bodySmall),
@@ -1615,77 +2069,286 @@ extension _SourceControls on _Shelf {
             child: Text('当前没有已保存的图源 Cookie 或会话'),
           ),
         for (final entry in entries)
-          ExpansionTile(
-            key: ValueKey(('cookie-source', entry.id)),
-            tilePadding: EdgeInsets.zero,
-            title: Text(entry.name),
-            subtitle: Text(
-              entry.corrupt
-                  ? entry.url
-                  : '${entry.url} · ${entry.cookies.length} 条 Cookie',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            trailing: IconButton(
-              tooltip: '清除此图源会话',
-              icon: const Icon(Icons.delete_outline),
-              onPressed: () =>
-                  s.work(() => deleteSourceSession(entry.id, entry.name)),
-            ),
-            children: [
-              if (entry.corrupt)
-                const ListTile(
-                  dense: true,
-                  title: Text('无法解析此会话内容，可点击右侧垃圾桶清除。'),
-                )
-              else if (entry.cookies.isEmpty)
-                const ListTile(
-                  dense: true,
-                  title: Text('此会话不包含 Cookie 条目'),
-                )
-              else
-                for (var idx = 0; idx < entry.cookies.length; idx++)
-                  Builder(builder: (_) {
-                    final cookie = entry.cookies[idx];
-                    final cName = (cookie['name'] ?? '').toString();
-                    final cValue = (cookie['value'] ?? '').toString();
-                    final cPath = (cookie['path'] ?? '/').toString();
-                    final expires = _formatCookieExpiry(cookie['expires']);
-                    final sub = [
-                      '值：${_maskCookieValue(cValue)}',
-                      '路径：$cPath',
-                      if (expires != null) '过期：$expires',
-                    ].join(' · ');
-                    return ListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.only(left: 16, right: 4),
-                      title: Text(cName.isEmpty ? '(未命名)' : cName),
-                      subtitle: Text(sub,
-                          maxLines: 2, overflow: TextOverflow.ellipsis),
-                      trailing: IconButton(
-                        tooltip: '删除此 Cookie',
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () => s.work(() async {
-                          final remaining = List<JsonMap>.of(entry.cookies)
-                            ..removeAt(idx);
-                          if (remaining.isEmpty) {
-                            await clearSessionAndProfile(entry.id);
-                            return '已删除最后一条 Cookie 并清除会话';
-                          }
-                          final raw = entry.raw;
-                          if (raw == null ||
-                              !sourceNames.containsKey(entry.id)) {
-                            return '原图源已卸载，请点击右侧垃圾桶清除整个会话';
-                          }
-                          await lib.setSession(
-                              entry.id, {...raw, 'cookies': remaining});
-                          return '已删除 Cookie：$cName';
-                        }),
+          if (isConsole) ...[
+            Builder(builder: (_) {
+              final expanded = expandedSources.contains(entry.id);
+              final hasCookies = !entry.corrupt && entry.cookies.isNotEmpty;
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: PadTile(
+                  onTap: () async {
+                    final actions = <PadMenuItem>[
+                      if (hasCookies)
+                        (
+                          label: expanded ? '收起 Cookie 列表' : '展开 Cookie 列表',
+                          icon: expanded
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          run: () {
+                            if (expanded) {
+                              expandedSources.remove(entry.id);
+                            } else {
+                              expandedSources.add(entry.id);
+                            }
+                            s.update();
+                          },
+                        ),
+                      if (sourceNames.containsKey(entry.id))
+                        (
+                          label: '手动粘贴 Cookie',
+                          icon: Icons.add_box_outlined,
+                          run: () =>
+                              s.work(() => importCookieForSource(entry.id)),
+                        ),
+                      (
+                        label: '清除此图源会话',
+                        icon: Icons.delete_outline,
+                        run: () => s.work(
+                            () => deleteSourceSession(entry.id, entry.name)),
                       ),
+                    ];
+                    final picked = await showPadMenu(
+                      context,
+                      actions,
+                      active: actions.first.label,
                     );
-                  }),
-            ],
-          ),
+                    picked?.run();
+                  },
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 68),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: expanded
+                          ? errorScheme.primaryContainer.withValues(alpha: 0.45)
+                          : errorScheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          entry.corrupt
+                              ? Icons.error_outline_rounded
+                              : Icons.cookie_outlined,
+                          color: entry.corrupt
+                              ? errorScheme.error
+                              : errorScheme.primary,
+                          size: 24,
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                entry.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(
+                                      fontSize: 16.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                entry.corrupt
+                                    ? entry.url
+                                    : '${entry.url} · ${entry.cookies.length} 条 Cookie',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: errorScheme.onSurfaceVariant,
+                                      fontSize: 13,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Icon(
+                          expanded
+                              ? Icons.expand_less_rounded
+                              : Icons.more_horiz_rounded,
+                          color: errorScheme.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }),
+            if (expandedSources.contains(entry.id) &&
+                !entry.corrupt &&
+                entry.cookies.isNotEmpty)
+              for (var idx = 0; idx < entry.cookies.length; idx++)
+                Builder(builder: (_) {
+                  final cookie = entry.cookies[idx];
+                  final cName = (cookie['name'] ?? '').toString();
+                  final cValue = (cookie['value'] ?? '').toString();
+                  final cPath = (cookie['path'] ?? '/').toString();
+                  final expires = _formatCookieExpiry(cookie['expires']);
+                  final sub = [
+                    '值：${_maskCookieValue(cValue)}',
+                    '路径：$cPath',
+                    if (expires != null) '过期：$expires',
+                  ].join(' · ');
+                  return Padding(
+                    padding: const EdgeInsets.only(left: 20, top: 3, bottom: 3),
+                    child: PadTile(
+                      onTap: () => s.work(() async {
+                        final label = cName.isEmpty ? '(未命名)' : cName;
+                        if (!await confirm(
+                            '删除 Cookie「$label」？', '删除后可能需要重新登录该图源。')) {
+                          return null;
+                        }
+                        final remaining = List<JsonMap>.of(entry.cookies)
+                          ..removeAt(idx);
+                        if (remaining.isEmpty) {
+                          await clearSessionAndProfile(entry.id);
+                          expandedSources.remove(entry.id);
+                          loadEntries();
+                          return '已删除最后一条 Cookie 并清除会话';
+                        }
+                        final raw = entry.raw;
+                        if (raw == null ||
+                            !sourceNames.containsKey(entry.id)) {
+                          return '原图源已卸载，请清除整个会话';
+                        }
+                        await lib.setSession(
+                            entry.id, {...raw, 'cookies': remaining});
+                        loadEntries();
+                        return '已删除 Cookie：$cName';
+                      }),
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 58),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: errorScheme.surfaceContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    cName.isEmpty ? '(未命名)' : cName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleSmall
+                                        ?.copyWith(fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    sub,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(
+                                          color: errorScheme.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Icon(Icons.delete_outline,
+                                size: 20, color: errorScheme.error),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+          ] else
+            ExpansionTile(
+              key: ValueKey(('cookie-source', entry.id)),
+              tilePadding: EdgeInsets.zero,
+              title: Text(entry.name),
+              subtitle: Text(
+                entry.corrupt
+                    ? entry.url
+                    : '${entry.url} · ${entry.cookies.length} 条 Cookie',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: IconButton(
+                tooltip: '清除此图源会话',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () =>
+                    s.work(() => deleteSourceSession(entry.id, entry.name)),
+              ),
+              children: [
+                if (entry.corrupt)
+                  const ListTile(
+                    dense: true,
+                    title: Text('无法解析此会话内容，可点击右侧垃圾桶清除。'),
+                  )
+                else if (entry.cookies.isEmpty)
+                  const ListTile(
+                    dense: true,
+                    title: Text('此会话不包含 Cookie 条目'),
+                  )
+                else
+                  for (var idx = 0; idx < entry.cookies.length; idx++)
+                    Builder(builder: (_) {
+                      final cookie = entry.cookies[idx];
+                      final cName = (cookie['name'] ?? '').toString();
+                      final cValue = (cookie['value'] ?? '').toString();
+                      final cPath = (cookie['path'] ?? '/').toString();
+                      final expires = _formatCookieExpiry(cookie['expires']);
+                      final sub = [
+                        '值：${_maskCookieValue(cValue)}',
+                        '路径：$cPath',
+                        if (expires != null) '过期：$expires',
+                      ].join(' · ');
+                      return ListTile(
+                        dense: true,
+                        contentPadding:
+                            const EdgeInsets.only(left: 16, right: 4),
+                        title: Text(cName.isEmpty ? '(未命名)' : cName),
+                        subtitle: Text(sub,
+                            maxLines: 2, overflow: TextOverflow.ellipsis),
+                        trailing: IconButton(
+                          tooltip: '删除此 Cookie',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () => s.work(() async {
+                            final remaining = List<JsonMap>.of(entry.cookies)
+                              ..removeAt(idx);
+                            if (remaining.isEmpty) {
+                              await clearSessionAndProfile(entry.id);
+                              loadEntries();
+                              return '已删除最后一条 Cookie 并清除会话';
+                            }
+                            final raw = entry.raw;
+                            if (raw == null ||
+                                !sourceNames.containsKey(entry.id)) {
+                              return '原图源已卸载，请点击右侧垃圾桶清除整个会话';
+                            }
+                            await lib.setSession(
+                                entry.id, {...raw, 'cookies': remaining});
+                            loadEntries();
+                            return '已删除 Cookie：$cName';
+                          }),
+                        ),
+                      );
+                    }),
+              ],
+            ),
       ];
     });
   }
@@ -1724,169 +2387,471 @@ extension _SourceControls on _Shelf {
       }
     }
 
-    await panel('全局搜索图源', (s) {
-      final selectedCount = order.where(enabled.contains).length;
-      return [
-        const Text('勾选参与全局搜索的图源，并使用上下箭头调整搜索优先级。'),
-        const SizedBox(height: 6),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: Theme.of(context)
-                .colorScheme
-                .surfaceContainerHighest
-                .withValues(alpha: 0.6),
-            borderRadius: BorderRadius.circular(8),
+    void saveConfig(_PanelState s) {
+      if (order.isEmpty) return;
+      final selectedIds = [
+        for (final id in order)
+          if (enabled.contains(id)) id
+      ];
+      if (selectedIds.isEmpty) {
+        s.message = '请至少选择一个搜索图源';
+        s.update();
+        return;
+      }
+      final persistedIds = configured.isEmpty
+          ? selectedIds
+          : () {
+              final selectedSet = selectedIds.toSet();
+              final seenHidden = <String>{};
+              final merged = <String>[];
+              var nextSelected = 0;
+              for (final id in configured) {
+                if ((hidden.contains(id) || !byId.containsKey(id)) &&
+                    !selectedSet.contains(id) &&
+                    seenHidden.add(id)) {
+                  merged.add(id);
+                } else if (selectedSet.contains(id) &&
+                    nextSelected < selectedIds.length) {
+                  merged.add(selectedIds[nextSelected++]);
+                }
+              }
+              while (nextSelected < selectedIds.length) {
+                merged.add(selectedIds[nextSelected++]);
+              }
+              return merged;
+            }();
+      lib.setSearchSourceConfig(persistedIds);
+      notice('已保存 ${selectedIds.length} 个搜索图源的优先级');
+      s.close();
+    }
+
+    await panel(
+      '全局搜索图源',
+      (s) {
+        final console = XboxGamepadService.instance.console.value;
+        final cs = Theme.of(context).colorScheme;
+        final selectedCount = order.where(enabled.contains).length;
+        return [
+          Text(
+            console
+                ? '按 A 启用或停用图源，按 X 调整搜索优先级（上移 / 下移 / 置顶）。'
+                : '勾选参与全局搜索的图源，并使用上下箭头调整搜索优先级。',
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(
-                Icons.info_outline,
-                size: 16,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '已隐藏的图源会被默认聚合搜索自动排除（不影响此处保留的优先级顺序）。',
-                  style: Theme.of(context).textTheme.bodySmall,
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.info_outline,
+                  size: 16,
+                  color: cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '已隐藏的图源会被默认聚合搜索自动排除（不影响此处保留的优先级顺序）。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (console)
+            Wrap(spacing: 10, runSpacing: 8, children: [
+              PadTile(
+                onTap: order.isEmpty
+                    ? () {}
+                    : () {
+                        enabled = order.toSet();
+                        s.update();
+                      },
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '全选',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
                 ),
               ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 8),
-        Wrap(spacing: 8, runSpacing: 6, children: [
-          TextButton(
-            onPressed: order.isEmpty
-                ? null
-                : () {
-                    enabled = order.toSet();
-                    s.update();
-                  },
-            child: const Text('全选'),
-          ),
-          TextButton(
-            onPressed: order.isEmpty
-                ? null
-                : () {
-                    order = List<String>.of(defaultOrder);
-                    enabled = order.toSet();
-                    lib.setSearchSourceConfig(const []);
-                    s.update();
-                    notice('已重置为默认搜索图源顺序');
-                  },
-            child: const Text('重置默认'),
-          ),
-          FilledButton(
-            onPressed: order.isEmpty
-                ? null
-                : () {
-                    final selectedIds = [
-                      for (final id in order)
-                        if (enabled.contains(id)) id
-                    ];
-                    if (selectedIds.isEmpty) {
-                      s.message = '请至少选择一个搜索图源';
-                      s.update();
-                      return;
-                    }
-                    final persistedIds = configured.isEmpty
-                        ? selectedIds
-                        : () {
-                            final selectedSet = selectedIds.toSet();
-                            final seenHidden = <String>{};
-                            final merged = <String>[];
-                            var nextSelected = 0;
-                            for (final id in configured) {
-                              if (hidden.contains(id) &&
-                                  !selectedSet.contains(id) &&
-                                  seenHidden.add(id)) {
-                                merged.add(id);
-                              } else if (selectedSet.contains(id) &&
-                                  nextSelected < selectedIds.length) {
-                                merged.add(selectedIds[nextSelected++]);
-                              }
-                            }
-                            while (nextSelected < selectedIds.length) {
-                              merged.add(selectedIds[nextSelected++]);
-                            }
-                            return merged;
-                          }();
-                    lib.setSearchSourceConfig(persistedIds);
-                    notice('已保存 ${selectedIds.length} 个搜索图源的优先级');
-                    s.close();
-                  },
-            child: Text('保存 ($selectedCount)'),
-          ),
-        ]),
-        const Divider(),
-        if (order.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 20),
-            child: Text('当前没有可用的已安装图源'),
-          ),
-        for (var i = 0; i < order.length; i++)
-          Builder(builder: (_) {
-            final id = order[i];
-            final src = byId[id]!;
-            final isEnabled = enabled.contains(id);
-            final lang = (src['lang'] ?? '').toString();
-            return ListTile(
-              key: ValueKey(('search-src', id)),
-              contentPadding: EdgeInsets.zero,
-              leading: Checkbox(
-                value: isEnabled,
-                onChanged: (v) {
-                  if (v == true) {
-                    enabled.add(id);
-                  } else {
-                    enabled.remove(id);
-                  }
-                  s.update();
-                },
-              ),
-              title: Text(src['name'].toString()),
-              subtitle: Text(
-                isEnabled
-                    ? '优先级 #${order.take(i + 1).where(enabled.contains).length}${lang.isEmpty ? "" : " · $lang"}'
-                    : (lang.isEmpty ? '已禁用' : '已禁用 · $lang'),
-              ),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: '上移',
-                    icon: const Icon(Icons.arrow_upward),
-                    onPressed: i == 0
-                        ? null
-                        : () {
-                            final prev = order[i - 1];
-                            order[i - 1] = id;
-                            order[i] = prev;
-                            s.update();
-                          },
+              PadTile(
+                onTap: order.isEmpty
+                    ? () {}
+                    : () {
+                        order = List<String>.of(defaultOrder);
+                        enabled = order.toSet();
+                        lib.setSearchSourceConfig(const []);
+                        s.update();
+                        notice('已重置为默认搜索图源顺序');
+                      },
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(12),
                   ),
-                  IconButton(
-                    tooltip: '下移',
-                    icon: const Icon(Icons.arrow_downward),
-                    onPressed: i == order.length - 1
-                        ? null
-                        : () {
-                            final next = order[i + 1];
-                            order[i + 1] = id;
-                            order[i] = next;
-                            s.update();
-                          },
+                  child: Text(
+                    '重置默认',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ])
+          else
+            Wrap(spacing: 8, runSpacing: 6, children: [
+              TextButton(
+                onPressed: order.isEmpty
+                    ? null
+                    : () {
+                        enabled = order.toSet();
+                        s.update();
+                      },
+                child: const Text('全选'),
+              ),
+              TextButton(
+                onPressed: order.isEmpty
+                    ? null
+                    : () {
+                        order = List<String>.of(defaultOrder);
+                        enabled = order.toSet();
+                        lib.setSearchSourceConfig(const []);
+                        s.update();
+                        notice('已重置为默认搜索图源顺序');
+                      },
+                child: const Text('重置默认'),
+              ),
+              FilledButton(
+                onPressed: order.isEmpty ? null : () => saveConfig(s),
+                child: Text('保存 ($selectedCount)'),
+              ),
+            ]),
+          const Divider(),
+          if (order.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Text('当前没有可用的已安装图源'),
+            ),
+          for (var i = 0; i < order.length; i++)
+            Builder(builder: (_) {
+              final id = order[i];
+              final src = byId[id]!;
+              final isEnabled = enabled.contains(id);
+              final lang = (src['lang'] ?? '').toString();
+              final priorityLabel = isEnabled
+                  ? '优先级 #${order.take(i + 1).where(enabled.contains).length}'
+                  : '已禁用';
+              if (console) {
+                Future<void> openOrderMenu() async {
+                  final actions = <PadMenuItem>[
+                    if (i > 0)
+                      (
+                        label: '上移',
+                        icon: Icons.arrow_upward_rounded,
+                        run: () {
+                          final prev = order[i - 1];
+                          order[i - 1] = id;
+                          order[i] = prev;
+                          s.update();
+                        },
+                      ),
+                    if (i < order.length - 1)
+                      (
+                        label: '下移',
+                        icon: Icons.arrow_downward_rounded,
+                        run: () {
+                          final next = order[i + 1];
+                          order[i + 1] = id;
+                          order[i] = next;
+                          s.update();
+                        },
+                      ),
+                    if (i > 0)
+                      (
+                        label: '置顶',
+                        icon: Icons.vertical_align_top_rounded,
+                        run: () {
+                          order.removeAt(i);
+                          order.insert(0, id);
+                          s.update();
+                        },
+                      ),
+                  ];
+                  if (actions.isEmpty) return;
+                  final picked =
+                      await showPadMenu(context, actions, active: '');
+                  picked?.run();
+                }
+
+                return Padding(
+                  key: ValueKey(('search-src', id)),
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: PadTile(
+                    preferred: i == 0,
+                    onTap: () {
+                      if (isEnabled) {
+                        enabled.remove(id);
+                      } else {
+                        enabled.add(id);
+                      }
+                      s.update();
+                    },
+                    onHold: openOrderMenu,
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 56),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isEnabled
+                            ? cs.primaryContainer.withValues(alpha: 0.4)
+                            : cs.surfaceContainerHigh,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            isEnabled
+                                ? Icons.check_circle_rounded
+                                : Icons.radio_button_unchecked_rounded,
+                            color:
+                                isEnabled ? cs.primary : cs.onSurfaceVariant,
+                            size: 24,
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  src['name'].toString(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                ),
+                                const SizedBox(height: 2),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      priorityLabel,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                    ),
+                                    if (lang.isNotEmpty) ...[
+                                      const Text(' · '),
+                                      LanguageFlagIcon(
+                                        lang: lang,
+                                        width: 16,
+                                        height: 11,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Flexible(
+                                        child: Text(
+                                          lang,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall
+                                              ?.copyWith(
+                                                color: cs.onSurfaceVariant,
+                                              ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (order.length > 1) ...[
+                            const SizedBox(width: 10),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                'X 排序',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelSmall
+                                    ?.copyWith(color: cs.onSurfaceVariant),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }
+              return ListTile(
+                key: ValueKey(('search-src', id)),
+                contentPadding: EdgeInsets.zero,
+                leading: Checkbox(
+                  value: isEnabled,
+                  onChanged: (v) {
+                    if (v == true) {
+                      enabled.add(id);
+                    } else {
+                      enabled.remove(id);
+                    }
+                    s.update();
+                  },
+                ),
+                title: Text(src['name'].toString()),
+                subtitle: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(priorityLabel),
+                    if (lang.isNotEmpty) ...[
+                      const Text(' · '),
+                      LanguageFlagIcon(lang: lang, width: 15, height: 10),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          lang,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: '上移',
+                      icon: const Icon(Icons.arrow_upward),
+                      onPressed: i == 0
+                          ? null
+                          : () {
+                              final prev = order[i - 1];
+                              order[i - 1] = id;
+                              order[i] = prev;
+                              s.update();
+                            },
+                    ),
+                    IconButton(
+                      tooltip: '下移',
+                      icon: const Icon(Icons.arrow_downward),
+                      onPressed: i == order.length - 1
+                          ? null
+                          : () {
+                              final next = order[i + 1];
+                              order[i + 1] = id;
+                              order[i] = next;
+                              s.update();
+                            },
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ];
+      },
+      footer: XboxGamepadService.instance.console.value
+          ? (s) {
+              final cs = Theme.of(context).colorScheme;
+              final selectedCount = order.where(enabled.contains).length;
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  PadTile(
+                    onTap: s.close,
+                    child: Container(
+                      constraints:
+                          const BoxConstraints(minHeight: 46, minWidth: 96),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 18, vertical: 10),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerHigh,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        '取消',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  PadTile(
+                    preferred: true,
+                    onTap: order.isEmpty ? () {} : () => saveConfig(s),
+                    child: Opacity(
+                      opacity: order.isEmpty ? 0.45 : 1.0,
+                      child: Container(
+                        constraints:
+                            const BoxConstraints(minHeight: 46, minWidth: 132),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 22, vertical: 10),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: cs.primary,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          '保存 ($selectedCount)',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ],
-              ),
-            );
-          }),
-      ];
-    });
+              );
+            }
+          : null,
+    );
   }
 
   Future<void> login() => run(() async {
@@ -1952,9 +2917,12 @@ extension _SourceControls on _Shelf {
             Future<void>.delayed(const Duration(seconds: 1))
           ]);
         }
+        if (!mounted || (prefs.appLockEnabled && !prefs.appUnlocked)) return;
         if (cookies.isEmpty) throw StateError('未读取到此站点的有效会话');
         await lib.setSession(id, {'url': url.toString(), 'cookies': cookies});
-        notice('已保存此站点的会话，请重试原请求');
+        if (mounted && !(prefs.appLockEnabled && !prefs.appUnlocked)) {
+          notice('已保存此站点的会话，请重试原请求');
+        }
       });
 
   String _sanitizeCookieDomain(String? domain) {
@@ -2074,26 +3042,134 @@ extension _SourceControls on _Shelf {
                                             lib.serviceTrack(bookId, svc) !=
                                             null)
                                         .length;
+                                    final cover = SizedBox(
+                                      width: 36,
+                                      height: 50,
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(4),
+                                        child: IgnorePointer(
+                                          child: _Cover(
+                                            key: ValueKey(
+                                                'mc|$bookId|${b['cover']}'),
+                                            library: lib,
+                                            book: b,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                    final trackerBadge = Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 7, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: trackerCount > 0
+                                            ? cs.primaryContainer
+                                            : cs.surfaceContainerHighest,
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.sync,
+                                            size: 13,
+                                            color: trackerCount > 0
+                                                ? cs.onPrimaryContainer
+                                                : cs.onSurfaceVariant,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            '$trackerCount 追踪',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: trackerCount > 0
+                                                  ? cs.onPrimaryContainer
+                                                  : cs.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (XboxGamepadService
+                                        .instance.console.value) {
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            vertical: 4),
+                                        child: PadTile(
+                                          onTap: () =>
+                                              _migrationCandidatesDialog(b),
+                                          child: Container(
+                                            constraints: const BoxConstraints(
+                                                minHeight: 68),
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 14, vertical: 10),
+                                            decoration: BoxDecoration(
+                                              color: cs.surfaceContainerHigh,
+                                              borderRadius:
+                                                  BorderRadius.circular(14),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                cover,
+                                                const SizedBox(width: 14),
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      Text(
+                                                        (b['title'] ?? '')
+                                                            .toString(),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: Theme.of(ctx)
+                                                            .textTheme
+                                                            .titleMedium
+                                                            ?.copyWith(
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                            ),
+                                                      ),
+                                                      const SizedBox(height: 2),
+                                                      Text(
+                                                        '$sName · $chapterCount 章',
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: Theme.of(ctx)
+                                                            .textTheme
+                                                            .bodySmall
+                                                            ?.copyWith(
+                                                              color: cs
+                                                                  .onSurfaceVariant,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 10),
+                                                trackerBadge,
+                                                const SizedBox(width: 6),
+                                                Icon(
+                                                  Icons.chevron_right_rounded,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    }
                                     return ListTile(
                                       contentPadding:
                                           const EdgeInsets.symmetric(
                                               horizontal: 4, vertical: 2),
-                                      leading: SizedBox(
-                                        width: 36,
-                                        height: 50,
-                                        child: ClipRRect(
-                                          borderRadius:
-                                              BorderRadius.circular(4),
-                                          child: IgnorePointer(
-                                            child: _Cover(
-                                              key: ValueKey(
-                                                  'mc|$bookId|${b['cover']}'),
-                                              library: lib,
-                                              book: b,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
+                                      leading: cover,
                                       title: Text(
                                         (b['title'] ?? '').toString(),
                                         maxLines: 1,
@@ -2107,40 +3183,7 @@ extension _SourceControls on _Shelf {
                                       trailing: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 7, vertical: 3),
-                                            decoration: BoxDecoration(
-                                              color: trackerCount > 0
-                                                  ? cs.primaryContainer
-                                                  : cs.surfaceContainerHighest,
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(
-                                                  Icons.sync,
-                                                  size: 13,
-                                                  color: trackerCount > 0
-                                                      ? cs.onPrimaryContainer
-                                                      : cs.onSurfaceVariant,
-                                                ),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  '$trackerCount 追踪',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: trackerCount > 0
-                                                        ? cs.onPrimaryContainer
-                                                        : cs.onSurfaceVariant,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
+                                          trackerBadge,
                                           const SizedBox(width: 6),
                                           const Icon(Icons.chevron_right),
                                         ],
@@ -2156,12 +3199,20 @@ extension _SourceControls on _Shelf {
                   },
                 ),
               ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('关闭'),
-                ),
-              ],
+              actions: XboxGamepadService.instance.console.value
+                  ? [
+                      _padDialogBtn(
+                        ctx,
+                        label: '关闭',
+                        onTap: () => Navigator.of(ctx).pop(),
+                      ),
+                    ]
+                  : [
+                      TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text('关闭'),
+                      ),
+                    ],
             );
           },
         ),
@@ -2176,7 +3227,8 @@ extension _SourceControls on _Shelf {
       for (final src in lib.sources)
         if (src['id'] is String &&
             src['id'] != currentSourceId &&
-            !hidden.contains(src['id']))
+            !hidden.contains(src['id']) &&
+            classicSourceEnabled(lib, src))
           src['id'] as String,
     ];
     var searching = false;
@@ -2281,13 +3333,24 @@ extension _SourceControls on _Shelf {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        FilledButton.icon(
-                          onPressed: searching || otherSourceIds.isEmpty
-                              ? null
-                              : () => unawaited(runSearch()),
-                          icon: const Icon(Icons.search, size: 18),
-                          label: const Text('搜索'),
-                        ),
+                        if (XboxGamepadService.instance.console.value)
+                          _padDialogBtn(
+                            ctx,
+                            label: '搜索',
+                            icon: Icons.search,
+                            primary: true,
+                            onTap: searching || otherSourceIds.isEmpty
+                                ? null
+                                : () => unawaited(runSearch()),
+                          )
+                        else
+                          FilledButton.icon(
+                            onPressed: searching || otherSourceIds.isEmpty
+                                ? null
+                                : () => unawaited(runSearch()),
+                            icon: const Icon(Icons.search, size: 18),
+                            label: const Text('搜索'),
+                          ),
                       ],
                     ),
                     if (searching) ...[
@@ -2358,11 +3421,8 @@ extension _SourceControls on _Shelf {
                                                 )
                                               else
                                                 for (final item in entry.items)
-                                                  ListTile(
-                                                    dense: true,
-                                                    contentPadding:
-                                                        EdgeInsets.zero,
-                                                    leading: SizedBox(
+                                                  () {
+                                                    final candCover = SizedBox(
                                                       width: 36,
                                                       height: 50,
                                                       child: ClipRRect(
@@ -2387,19 +3447,10 @@ extension _SourceControls on _Shelf {
                                                           ),
                                                         ),
                                                       ),
-                                                    ),
-                                                    title: Text(
-                                                      (item['title'] ?? '')
-                                                          .toString(),
-                                                      maxLines: 2,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                    ),
-                                                    subtitle: Text(
-                                                        '${src['name']} · 点击配置迁移选项'),
-                                                    trailing: const Icon(
-                                                        Icons.swap_horiz),
-                                                    onTap: () async {
+                                                    );
+                                                    Future<void>
+                                                        pickCandidate() async {
+                                                      cancelled = true;
                                                       final candidate =
                                                           <String, dynamic>{
                                                         ...item,
@@ -2412,13 +3463,132 @@ extension _SourceControls on _Shelf {
                                                       );
                                                       if (newId != null &&
                                                           ctx.mounted) {
-                                                        cancelled = true;
                                                         Navigator.of(ctx).pop();
                                                         notice(
                                                             '已迁移「${oldBook['title'] ?? ''}」到「${src['name']}」');
                                                       }
-                                                    },
-                                                  ),
+                                                    }
+
+                                                    if (XboxGamepadService
+                                                        .instance
+                                                        .console
+                                                        .value) {
+                                                      final cs =
+                                                          Theme.of(ctx)
+                                                              .colorScheme;
+                                                      return Padding(
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                                vertical: 4),
+                                                        child: PadTile(
+                                                          onTap: pickCandidate,
+                                                          child: Container(
+                                                            constraints:
+                                                                const BoxConstraints(
+                                                                    minHeight:
+                                                                        68),
+                                                            padding:
+                                                                const EdgeInsets
+                                                                    .symmetric(
+                                                                    horizontal:
+                                                                        14,
+                                                                    vertical:
+                                                                        10),
+                                                            decoration:
+                                                                BoxDecoration(
+                                                              color: cs
+                                                                  .surfaceContainerHigh,
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          14),
+                                                            ),
+                                                            child: Row(
+                                                              children: [
+                                                                candCover,
+                                                                const SizedBox(
+                                                                    width: 14),
+                                                                Expanded(
+                                                                  child: Column(
+                                                                    crossAxisAlignment:
+                                                                        CrossAxisAlignment
+                                                                            .start,
+                                                                    mainAxisSize:
+                                                                        MainAxisSize
+                                                                            .min,
+                                                                    children: [
+                                                                      Text(
+                                                                        (item['title'] ??
+                                                                                '')
+                                                                            .toString(),
+                                                                        maxLines:
+                                                                            2,
+                                                                        overflow:
+                                                                            TextOverflow
+                                                                                .ellipsis,
+                                                                        style: Theme.of(
+                                                                                ctx)
+                                                                            .textTheme
+                                                                            .titleSmall
+                                                                            ?.copyWith(
+                                                                              fontWeight: FontWeight.w600,
+                                                                            ),
+                                                                      ),
+                                                                      const SizedBox(
+                                                                          height:
+                                                                              2),
+                                                                      Text(
+                                                                        '${src['name']} · 点击配置迁移选项',
+                                                                        maxLines:
+                                                                            1,
+                                                                        overflow:
+                                                                            TextOverflow
+                                                                                .ellipsis,
+                                                                        style: Theme.of(
+                                                                                ctx)
+                                                                            .textTheme
+                                                                            .bodySmall
+                                                                            ?.copyWith(
+                                                                              color: cs.onSurfaceVariant,
+                                                                            ),
+                                                                      ),
+                                                                    ],
+                                                                  ),
+                                                                ),
+                                                                const SizedBox(
+                                                                    width: 10),
+                                                                Icon(
+                                                                  Icons
+                                                                      .swap_horiz,
+                                                                  color: cs
+                                                                      .primary,
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      );
+                                                    }
+                                                    return ListTile(
+                                                      dense: true,
+                                                      contentPadding:
+                                                          EdgeInsets.zero,
+                                                      leading: candCover,
+                                                      title: Text(
+                                                        (item['title'] ?? '')
+                                                            .toString(),
+                                                        maxLines: 2,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                      ),
+                                                      subtitle: Text(
+                                                          '${src['name']} · 点击配置迁移选项'),
+                                                      trailing: const Icon(
+                                                          Icons.swap_horiz),
+                                                      onTap: pickCandidate,
+                                                    );
+                                                  }(),
                                             ],
                                           ),
                                         );
@@ -2428,15 +3598,26 @@ extension _SourceControls on _Shelf {
                   ],
                 ),
               ),
-              actions: [
-                TextButton(
-                  onPressed: () {
-                    cancelled = true;
-                    Navigator.of(ctx).pop();
-                  },
-                  child: const Text('返回'),
-                ),
-              ],
+              actions: XboxGamepadService.instance.console.value
+                  ? [
+                      _padDialogBtn(
+                        ctx,
+                        label: '返回',
+                        onTap: () {
+                          cancelled = true;
+                          Navigator.of(ctx).pop();
+                        },
+                      ),
+                    ]
+                  : [
+                      TextButton(
+                        onPressed: () {
+                          cancelled = true;
+                          Navigator.of(ctx).pop();
+                        },
+                        child: const Text('返回'),
+                      ),
+                    ],
             );
             },
           ),
@@ -2472,11 +3653,45 @@ extension _SourceControls on _Shelf {
 
     return showDialog<int?>(
       context: context,
-      barrierDismissible: false,
+      barrierDismissible: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
-          return AlertDialog(
+          final console = XboxGamepadService.instance.console.value;
+          Future<void> startMigration() async {
+            if (migrating) return;
+            setDialogState(() {
+              migrating = true;
+              errorText = null;
+            });
+            try {
+              final newBookId = await lib.migrateBook(
+                oldBook['id'] as int,
+                candidate,
+                migrateCategories: migrateCategories,
+                migrateProgress: migrateProgress,
+                migrateBookmarks: migrateBookmarks,
+                migrateNotes: migrateNotes,
+                migrateTrackers: migrateTrackers,
+                removeOriginal: !keepOriginal,
+                keepTargetProgressOnConflict: keepTargetProgressOnConflict,
+              );
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop(newBookId);
+              }
+            } catch (e) {
+              if (ctx.mounted) {
+                setDialogState(() {
+                  migrating = false;
+                  errorText = '迁移失败，已自动回滚并保留原书及追踪器绑定：$e';
+                });
+              }
+            }
+          }
+
+          return PopScope(
+            canPop: !migrating,
+            child: AlertDialog(
             title: const Text('迁移选项'),
             content: SizedBox(
               width: 500,
@@ -2617,47 +3832,74 @@ extension _SourceControls on _Shelf {
                 ),
               ),
             ),
-            actions: [
-              TextButton(
-                onPressed: migrating ? null : () => Navigator.of(ctx).pop(null),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: migrating
-                    ? null
-                    : () async {
-                        setDialogState(() {
-                          migrating = true;
-                          errorText = null;
-                        });
-                        try {
-                          final newBookId = await lib.migrateBook(
-                            oldBook['id'] as int,
-                            candidate,
-                            migrateCategories: migrateCategories,
-                            migrateProgress: migrateProgress,
-                            migrateBookmarks: migrateBookmarks,
-                            migrateNotes: migrateNotes,
-                            migrateTrackers: migrateTrackers,
-                            removeOriginal: !keepOriginal,
-                            keepTargetProgressOnConflict:
-                                keepTargetProgressOnConflict,
-                          );
-                          if (ctx.mounted) {
-                            Navigator.of(ctx).pop(newBookId);
-                          }
-                        } catch (e) {
-                          if (ctx.mounted) {
-                            setDialogState(() {
-                              migrating = false;
-                              errorText = '迁移失败，已自动回滚并保留原书及追踪器绑定：$e';
-                            });
-                          }
-                        }
-                      },
-                child: Text(migrating ? '迁移中…' : '开始迁移'),
-              ),
-            ],
+            actions: console
+                ? [
+                    PadTile(
+                      preferred: true,
+                      onTap: migrating
+                          ? () {}
+                          : () => Navigator.of(ctx).pop(null),
+                      child: Opacity(
+                        opacity: migrating ? 0.45 : 1.0,
+                        child: Container(
+                          constraints: const BoxConstraints(
+                              minHeight: 46, minWidth: 96),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 18, vertical: 10),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerHigh,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            '取消',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    PadTile(
+                      onTap: migrating ? () {} : startMigration,
+                      child: Opacity(
+                        opacity: migrating ? 0.55 : 1.0,
+                        child: Container(
+                          constraints: const BoxConstraints(
+                              minHeight: 46, minWidth: 120),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 20, vertical: 10),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: cs.primary,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            migrating ? '迁移中…' : '开始迁移',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ]
+                : [
+                    TextButton(
+                      onPressed:
+                          migrating ? null : () => Navigator.of(ctx).pop(null),
+                      child: const Text('取消'),
+                    ),
+                    FilledButton(
+                      onPressed: migrating ? null : startMigration,
+                      child: Text(migrating ? '迁移中…' : '开始迁移'),
+                    ),
+                  ],
+          ),
           );
         },
       ),

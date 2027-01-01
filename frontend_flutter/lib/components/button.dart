@@ -147,9 +147,9 @@ class Button extends StatefulWidget {
 }
 
 class _ButtonState extends State<Button> {
-  bool isHover = false;
 
-  bool isLoading = false;
+
+  late bool isLoading = widget.isLoading;
 
   @override
   void didUpdateWidget(covariant Button oldWidget) {
@@ -196,20 +196,25 @@ class _ButtonState extends State<Button> {
         return;
       }
       if (isLoading) return;
-      widget.onPressed();
+      Offset? pressedOffset;
       if (widget.onPressedAt != null) {
-        var renderBox = context.findRenderObject() as RenderBox;
-        var offset = renderBox.localToGlobal(Offset.zero);
-        widget.onPressedAt!(offset);
+        final renderObject = context.findRenderObject();
+        if (renderObject is RenderBox && renderObject.hasSize) {
+          pressedOffset = renderObject.localToGlobal(Offset.zero);
+        }
+      }
+      widget.onPressed();
+      if (pressedOffset != null) {
+        widget.onPressedAt!(pressedOffset);
       }
     }
 
     Widget buildButtonBody() {
       return AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: InteractionTheme.duration(context),
         padding: padding,
         decoration: BoxDecoration(
-          color: enableLiquidGlassUi ? glassOverlayColor : buttonColor,
+          color: buttonColor,
           borderRadius: BorderRadius.circular(16),
           border: widget.type == ButtonType.outlined
               ? Border.all(
@@ -231,40 +236,16 @@ class _ButtonState extends State<Button> {
       );
     }
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => isHover = true),
-      onExit: (_) => setState(() => isHover = false),
-      cursor: !widget.disabled ? SystemMouseCursors.click : MouseCursor.defer,
-      child: enableLiquidGlassUi
-          ? GlassSurface(
-              borderRadius: 16,
-              onTap: handlePressed,
-              child: buildButtonBody(),
-            )
-          : GestureDetector(
-              onTap: handlePressed,
-              child: buildButtonBody(),
-            ),
+    return AppInteractiveButton(
+      radius: 16,
+      onPressed: widget.disabled || isLoading ? null : handlePressed,
+      child: buildButtonBody(),
     );
   }
 
-  Color get buttonColor {
-    if (widget.type == ButtonType.filled) {
-      if (widget.disabled) {
-        return context.colorScheme.primaryContainer.withValues(alpha: 0.6);
-      }
-      var color = widget.color ?? context.colorScheme.primary;
-      if (isHover) {
-        return color.withValues(alpha: 0.9);
-      } else {
-        return color;
-      }
-    }
-    if (isHover && !widget.disabled) {
-      return context.colorScheme.outline.withValues(alpha: 0.2);
-    }
-    return Colors.transparent;
-  }
+  Color get buttonColor => widget.type == ButtonType.filled
+      ? (widget.color ?? context.colorScheme.primary)
+      : Colors.transparent;
 
   Color get textColor {
     if (widget.disabled) {
@@ -280,17 +261,6 @@ class _ButtonState extends State<Button> {
             : context.colorScheme.onSurface);
   }
 
-  Color get glassOverlayColor {
-    if (widget.type == ButtonType.filled) {
-      final color = widget.color ?? context.colorScheme.primary;
-      return color.withValues(
-        alpha: widget.disabled ? 0.28 : (isHover ? 0.70 : 0.99),
-      );
-    }
-
- 
-    return context.colorScheme.outline.withValues(alpha: isHover ? 0.14 : 0.08);
-  }
 }
 
 class _IconButton extends StatefulWidget {
@@ -324,8 +294,6 @@ class _IconButton extends StatefulWidget {
 }
 
 class _IconButtonState extends State<_IconButton> {
-  bool isHover = false;
-
   @override
   Widget build(BuildContext context) {
     if (App.isFluent) {
@@ -358,81 +326,24 @@ class _IconButtonState extends State<_IconButton> {
         strokeWidth: 1.5,
       ).paddingAll(2).fixWidth(iconSize).fixHeight(iconSize);
     }
-    final glassChild = Tooltip(
-      message: widget.tooltip ?? "",
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        decoration: BoxDecoration(
-          color: (widget.color ?? context.colorScheme.primary).withValues(
-            alpha: isHover ? 0.16 : 0.10,
-          ),
-          borderRadius: BorderRadius.circular((iconSize + 12) / 2),
+    final radius = (iconSize + 12) / 2;
+    return Tooltip(
+      message: widget.tooltip ?? '',
+      child: AppInteractiveButton(
+        radius: radius,
+        onPressed: widget.isLoading ? null : widget.onPressed,
+        child: Container(
+          padding: const EdgeInsets.all(6),
+          decoration: enableLiquidGlassUi
+              ? BoxDecoration(
+                  color: context.colorScheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(radius),
+                  border: Border.all(color: context.colorScheme.outlineVariant),
+                )
+              : null,
+          child: icon,
         ),
-        padding: const EdgeInsets.all(6),
-        child: icon,
       ),
-    );
-    return MouseRegion(
-      onEnter: (_) => setState(() => isHover = true),
-      onExit: (_) => setState(() => isHover = false),
-      cursor: SystemMouseCursors.click,
-      child: enableLiquidGlassUi
-          ? DecoratedBox(
-              decoration: BoxDecoration(
-                color: Theme.of(context).brightness == Brightness.dark
-                    ? Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.55)
-                    : Colors.white.withValues(alpha: 0.5),
-                borderRadius: BorderRadius.circular((iconSize + 12) / 2),
-                border: Border.all(
-                  color: Theme.of(context).brightness == Brightness.dark
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : Colors.white.withValues(alpha: 0.25),
-                  width: 0.5,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(
-                        alpha: Theme.of(context).brightness == Brightness.dark ? 0.3 : 0.08),
-                    blurRadius: 10,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  borderRadius: BorderRadius.circular((iconSize + 12) / 2),
-                  onTap: () {
-                    if (widget.isLoading) return;
-                    widget.onPressed();
-                  },
-                  child: glassChild,
-                ),
-              ),
-            )
-          : GestureDetector(
-              behavior: widget.behavior,
-              onTap: () {
-                if (widget.isLoading) return;
-                widget.onPressed();
-              },
-              child: Tooltip(
-                message: widget.tooltip ?? "",
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: isHover
-                        ? Theme.of(context)
-                            .colorScheme
-                            .outlineVariant
-                            .withValues(alpha: 0.4)
-                        : null,
-                    borderRadius: BorderRadius.circular((iconSize + 12) / 2),
-                  ),
-                  padding: const EdgeInsets.all(6),
-                  child: icon,
-                ),
-              ),
-            ),
     );
   }
 }
@@ -447,6 +358,8 @@ class AdaptiveSwitch extends StatelessWidget {
   final bool value;
   final ValueChanged<bool>? onChanged;
 
+  static void _noopSwitchChanged(bool _) {}
+
   @override
   Widget build(BuildContext context) {
     if (App.isFluent) {
@@ -455,11 +368,25 @@ class AdaptiveSwitch extends StatelessWidget {
         onChanged: onChanged,
       );
     }
-    if (enableLiquidGlassUi && onChanged != null) {
-      return GlassSwitch(
+    if (enableLiquidGlassUi) {
+      final glassSwitch = GlassSwitch(
         value: value,
-        onChanged: onChanged!,
+        onChanged: onChanged ?? _noopSwitchChanged,
       );
+      if (onChanged == null) {
+        return Semantics(
+          enabled: false,
+          toggled: value,
+          excludeSemantics: true,
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: 0.45,
+              child: glassSwitch,
+            ),
+          ),
+        );
+      }
+      return glassSwitch;
     }
     return Switch(
       value: value,
@@ -576,8 +503,9 @@ class MenuButton extends StatelessWidget {
       child: Button.icon(
         icon: icon ?? const Icon(Icons.more_horiz),
         onPressed: () {
-          final renderBox = context.findRenderObject() as RenderBox;
-          final offset = renderBox.localToGlobal(Offset.zero);
+          final renderObject = context.findRenderObject();
+          if (renderObject is! RenderBox || !renderObject.hasSize) return;
+          final offset = renderObject.localToGlobal(Offset.zero);
           showMenuX(context, offset, entries);
         },
       ),

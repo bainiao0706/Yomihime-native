@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' as io;
 
 import 'package:app_links/app_links.dart';
@@ -5,11 +6,14 @@ import 'package:cookie_jar/cookie_jar.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/foundation/history.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
 import 'package:pica_comic/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/foundation/js_engine.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
+import 'package:pica_comic/foundation/image_translation/translation_service.dart';
 import 'package:pica_comic/network/cookie_jar.dart';
 import 'package:pica_comic/network/http_proxy.dart';
 import 'package:pica_comic/utils/app_links.dart';
@@ -38,7 +42,7 @@ Future<void> init() async {
     configureOhosSqlite();
     await App.init();
     await OhosDeviceInfoBridge.initialize();
-    if (PlatformUtils.isOhos) {
+    if (PlatformUtils.isOhos || App.isPortable) {
       SharedPreferencesStorePlatform.instance =
           OhosSharedPreferencesStore("${App.dataPath}/shared_prefs.json");
     }
@@ -122,6 +126,19 @@ Future<void> init() async {
       OpenCC.init(),
     ]);
     CacheManager().setLimitSize(appdata.appSettings.cacheLimit);
+    try {
+      await LabsConfig.instance.load();
+      await McpTranslation.load();
+      var allowed = LabsConfig.instance.translationDelegation;
+      LabsConfig.instance.addListener(() {
+        if (allowed == LabsConfig.instance.translationDelegation) return;
+        allowed = LabsConfig.instance.translationDelegation;
+        if (!allowed) unawaited(McpTranslation.select(''));
+        ImageTranslationService.instance.translationEngineChanged();
+      });
+    } catch (e) {
+      LogManager.addLog(LogLevel.error, 'MCP', 'Local preferences unavailable: $e');
+    }
     PreTranslationTaskManager.instance.resumePendingTasks();
   } catch (e, s) {
     LogManager.addLog(

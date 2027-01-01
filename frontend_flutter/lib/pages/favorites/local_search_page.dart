@@ -34,8 +34,17 @@ class _LocalSearchPageState extends StateWithController<LocalSearchPage> {
 
   @override
   void initState() {
-    Future.delayed(const Duration(milliseconds: 200), _focusNode.requestFocus);
+    Future.delayed(const Duration(milliseconds: 200), () {
+      if (mounted) _focusNode.requestFocus();
+    });
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
   }
 
   @override

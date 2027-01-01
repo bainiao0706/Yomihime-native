@@ -85,6 +85,26 @@ install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
 install(TARGETS yomihime_wic RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/prepare-extensions.ps1" PREPARE_EXTENSIONS_SCRIPT)
+string(REPLACE "\"" "\\\"" PREPARE_EXTENSIONS_SCRIPT "${PREPARE_EXTENSIONS_SCRIPT}")
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/prepare-onnx-directml.ps1" PREPARE_ONNX_DIRECTML_SCRIPT)
+string(REPLACE "\"" "\\\"" PREPARE_ONNX_DIRECTML_SCRIPT "${PREPARE_ONNX_DIRECTML_SCRIPT}")
+file(TO_CMAKE_PATH "${INSTALL_BUNDLE_LIB_DIR}" INSTALL_BUNDLE_LIB_DIR_ESCAPED)
+string(REPLACE "\"" "\\\"" INSTALL_BUNDLE_LIB_DIR_ESCAPED "${INSTALL_BUNDLE_LIB_DIR_ESCAPED}")
+
+# Flutter runs INSTALL for debug, profile and release. A successful build
+# must include the worker next to the executable in that same configuration.
+install(CODE "
+  execute_process(
+    COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File
+      \"${PREPARE_EXTENSIONS_SCRIPT}\"
+      -RunnerDir \"${INSTALL_BUNDLE_LIB_DIR_ESCAPED}\"
+    RESULT_VARIABLE worker_status)
+  if(NOT worker_status EQUAL 0)
+    message(FATAL_ERROR \"Unable to prepare plugins-jvm. Check JAVA_HOME and the reader-runtime build.\")
+  endif()
+" COMPONENT Runtime)
+
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 
@@ -96,6 +116,19 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Upgrade bundled ONNX Runtime DLLs to DirectML for Windows GPU OCR acceleration
+# (falls back gracefully to the bundled CPU DLL when offline).
+install(CODE "
+  execute_process(
+    COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File
+      \"${PREPARE_ONNX_DIRECTML_SCRIPT}\"
+      -RunnerDir \"${INSTALL_BUNDLE_LIB_DIR_ESCAPED}\"
+    RESULT_VARIABLE ort_dml_status)
+  if(NOT ort_dml_status EQUAL 0)
+    message(WARNING \"DirectML ONNX Runtime setup returned \${ort_dml_status}; continuing with CPU runtime.\")
+  endif()
+" COMPONENT Runtime)
 
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.

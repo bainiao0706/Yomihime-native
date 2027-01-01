@@ -1,23 +1,32 @@
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
+import 'gamepad_console.dart';
+import 'gamepad_file_browser.dart';
+import 'gamepad_focus.dart';
 import 'suwayomi_client.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_settings_sections.dart'
     show EmbeddedSettingsBridge, invokeEmbeddedSettingsBridge;
 import 'suwayomi_webdav_sync.dart';
+import 'xbox_gamepad_service.dart';
 
-Future<String?> _pickDirectory(String title, String current) async {
-  final picker = FilePicker.platform;
-  final path = current.isNotEmpty && await Directory(current).exists()
-      ? await picker.getDirectoryPath(
-          dialogTitle: title,
-          initialDirectory: current,
-        )
-      : await picker.getDirectoryPath(dialogTitle: title);
+Future<String?> _pickDirectory(
+  BuildContext context,
+  String title,
+  String current,
+) async {
+  final initial = current.isNotEmpty && await Directory(current).exists()
+      ? current
+      : null;
+  if (!context.mounted) return null;
+  final path = await pickDirectoryAdaptive(
+    context,
+    title: title,
+    initialDirectory: initial,
+  );
   final trimmed = path?.trim() ?? '';
   if (trimmed.isEmpty || p.equals(trimmed, current)) return null;
   return p.normalize(trimmed);
@@ -48,8 +57,11 @@ Future<void> pickSuwayomiDownloadsDirectory(
   const offline = '后端未连接，请连接后再修改下载目录';
   if (!service.status.connected) return notify(offline);
   final client = service.client;
-  final selected =
-      await _pickDirectory('选择下载目录', service.effectiveDownloadsPath);
+  final selected = await _pickDirectory(
+    context,
+    '选择下载目录',
+    service.effectiveDownloadsPath,
+  );
   if (!context.mounted || selected == null) return;
   if (!await _prepareDirectory(selected, notify) || !context.mounted) return;
   if (!service.status.connected) return notify(offline);
@@ -176,7 +188,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   String get _appDataPath => _service.effectiveAppDataDir;
 
   Future<void> _changeDataDirectory() => _runAction('修改数据目录失败', () async {
-        final selected = await _pickDirectory('选择数据目录', _appDataPath);
+        final selected = await _pickDirectory(context, '选择数据目录', _appDataPath);
         if (!mounted || selected == null) return;
         final confirmed = await showBlurredDialog<bool>(
           context: context,
@@ -351,16 +363,21 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         if (!_service.status.connected) {
           throw StateError('请先连接 Suwayomi 后端');
         }
-        final url = await _service.client.createBackupUrl();
-        if (!mounted) return;
-        final path = await FilePicker.platform.saveFile(
-          dialogTitle: '创建 Yomihime 备份',
+        final client = _service.client;
+        final url = await client.createBackupUrl();
+        if (!mounted || !identical(client, _service.client)) return;
+        final path = await saveFileAdaptive(
+          context,
+          title: '创建 Yomihime 备份',
           fileName: 'yomihime_${DateTime.now().millisecondsSinceEpoch}.tachibk',
-          type: FileType.custom,
-          allowedExtensions: ['tachibk', 'gz'],
+          allowedExtensions: const ['tachibk', 'gz'],
         );
-        if (path == null || path.isEmpty) return;
-        await _service.client.downloadBackupFile(url, path);
+        if (path == null || path.isEmpty || !mounted) return;
+        if (!identical(client, _service.client)) {
+          throw StateError('服务器连接已切换，请重试创建备份');
+        }
+        await client.downloadBackupFile(url, path);
+        if (!mounted) return;
         _showNotice('备份已保存到：$path');
       });
 
@@ -368,13 +385,16 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         if (!_service.status.connected) {
           throw StateError('请先连接 Suwayomi 后端');
         }
-        final result = await FilePicker.platform.pickFiles(
-          dialogTitle: '选择要还原的备份文件',
-          type: FileType.custom,
-          allowedExtensions: ['tachibk', 'gz'],
+        final client = _service.client;
+        final path = await pickFileAdaptive(
+          context,
+          title: '选择要还原的备份文件',
+          allowedExtensions: const ['tachibk', 'gz'],
         );
-        final path = result?.files.single.path;
         if (path == null || path.isEmpty || !mounted) return;
+        if (!identical(client, _service.client)) {
+          throw StateError('服务器连接已切换，请重新选择备份');
+        }
 
         final confirmed = await showBlurredDialog<bool>(
           context: context,
@@ -393,15 +413,20 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
             ],
           ),
         );
-        if (confirmed != true) return;
+        if (!mounted || confirmed != true) return;
+        if (!identical(client, _service.client)) {
+          throw StateError('服务器连接已切换，请重新选择备份');
+        }
 
-        final msg = await _service.client.restoreBackupFile(path);
+        final msg = await client.restoreBackupFile(path);
+        if (!identical(client, _service.client)) return;
         await Future.wait([
           _service.refreshLibrary(),
           _service.refreshHistory(),
           _service.refreshUpdates(),
           _service.refreshBrowse(),
         ]);
+        if (!mounted || !identical(client, _service.client)) return;
         _showNotice(msg);
       });
 
@@ -426,11 +451,20 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         if (!_service.status.connected) {
           throw StateError('请先连接 Suwayomi 后端');
         }
-        await _service.client.execute(
+        final client = _service.client;
+        final data = await client.execute(
           'mutation { clearCachedImages(input: { cachedPages: false, cachedThumbnails: true }) { cachedThumbnails } }',
         );
+        if (!identical(client, _service.client)) return;
+        final cleared = (data['clearCachedImages']
+                as Map<String, dynamic>?)?['cachedThumbnails'] ==
+            true;
+        if (!cleared) {
+          throw StateError('后端未确认清除缩略图缓存');
+        }
         PaintingBinding.instance.imageCache.clear();
         PaintingBinding.instance.imageCache.clearLiveImages();
+        if (!mounted) return;
         _showNotice('已清除封面与缩略图缓存');
         await _scanStorageSizes();
       });
@@ -457,7 +491,10 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
                       ]));
           if (!mounted || confirmed != true) return;
         }
-        final path = await SuwayomiWebDavSync.exportLibraryList(format: format);
+        final path = await SuwayomiWebDavSync.exportLibraryList(
+          format: format,
+          context: context,
+        );
         if (path != null && path.isNotEmpty) {
           _showNotice('已导出书架列表：$path');
         }
@@ -511,7 +548,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
             ],
           ),
         );
-        if (confirmed != true) return;
+        if (!mounted || confirmed != true) return;
 
         await _saveWebDavConfig(showToast: false);
         final msg = await SuwayomiWebDavSync.downloadAndRestoreBackup();
@@ -698,30 +735,50 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         ),
         if (isEmbedded) ...[
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.tonalIcon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.openDataStorage,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.storage_outlined, size: 18),
-                label: const Text('打开数据与存储面板'),
+          if (XboxGamepadService.instance.console.value) ...[
+            PadActionRow(
+              icon: Icons.storage_outlined,
+              title: '打开数据与存储面板',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openDataStorage,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.openDownloadSettings,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.folder_outlined, size: 18),
-                label: const Text('打开下载设置'),
+            ),
+            PadActionRow(
+              icon: Icons.folder_outlined,
+              title: '打开下载设置',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openDownloadSettings,
+                notify: _showNotice,
               ),
-            ],
-          ),
+            ),
+          ] else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openDataStorage,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.storage_outlined, size: 18),
+                  label: const Text('打开数据与存储面板'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openDownloadSettings,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.folder_outlined, size: 18),
+                  label: const Text('打开下载设置'),
+                ),
+              ],
+            ),
         ],
         const SizedBox(height: 10),
         _PathRow(
@@ -746,36 +803,79 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       (168, '每周'),
     ];
 
+    final isConsole = XboxGamepadService.instance.console.value;
+    final backupLabel = backupOptions
+            .where((o) => o.$1 == _service.autoBackupHours)
+            .map((o) => o.$2)
+            .firstOrNull ??
+        '关闭';
+
     return _SectionCard(
       title: '备份与还原',
       icon: Icons.backup_outlined,
       children: [
         if (isEmbedded)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.openSyncAndBackup,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.sync_outlined, size: 18),
-                label: const Text('打开同步与备份'),
+          if (isConsole) ...[
+            PadActionRow(
+              icon: Icons.sync_outlined,
+              title: '打开同步与备份',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openSyncAndBackup,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.openDataStorage,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.storage_outlined, size: 18),
-                label: const Text('管理本地数据'),
+            ),
+            PadActionRow(
+              icon: Icons.storage_outlined,
+              title: '管理本地数据',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openDataStorage,
+                notify: _showNotice,
               ),
-            ],
-          )
-        else
+            ),
+          ] else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openSyncAndBackup,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.sync_outlined, size: 18),
+                  label: const Text('打开同步与备份'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openDataStorage,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.storage_outlined, size: 18),
+                  label: const Text('管理本地数据'),
+                ),
+              ],
+            )
+        else if (isConsole) ...[
+          PadActionRow(
+            icon: Icons.download_outlined,
+            title: '创建备份',
+            onTap: canAct ? _createManualBackup : null,
+          ),
+          PadActionRow(
+            icon: Icons.restore_outlined,
+            title: '还原备份',
+            onTap: canAct ? _restoreLocalBackup : null,
+          ),
+          PadActionRow(
+            icon: Icons.backup_outlined,
+            title: '立即自动备份',
+            onTap: canAct ? _runAutoBackupNow : null,
+          ),
+        ] else
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -798,21 +898,45 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
             ],
           ),
         const SizedBox(height: 14),
-        Text('自动备份频率', style: textTheme.labelLarge),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          children: [
-            for (final (hours, label) in backupOptions)
-              ChoiceChip(
-                label: Text(label),
-                selected: _service.autoBackupHours == hours,
-                onSelected:
-                    _busy ? null : (_) => _service.setAutoBackupHours(hours),
-              ),
-          ],
-        ),
+        if (isConsole)
+          PadActionRow(
+            icon: Icons.schedule_outlined,
+            title: '自动备份频率',
+            trailingText: backupLabel,
+            onTap: _busy
+                ? null
+                : () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: '自动备份频率',
+                      current: _service.autoBackupHours,
+                      options: [
+                        for (final (hours, label) in backupOptions)
+                          (value: hours, label: label, subtitle: null),
+                      ],
+                    );
+                    if (chosen != null && mounted) {
+                      _service.setAutoBackupHours(chosen);
+                    }
+                  },
+          )
+        else ...[
+          Text('自动备份频率', style: textTheme.labelLarge),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final (hours, label) in backupOptions)
+                ChoiceChip(
+                  label: Text(label),
+                  selected: _service.autoBackupHours == hours,
+                  onSelected:
+                      _busy ? null : (_) => _service.setAutoBackupHours(hours),
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 8),
         Text(
           '上次自动备份：${_formatTimestamp(_service.lastAutoBackupMs, emptyLabel: '尚未自动备份')}',
@@ -825,64 +949,129 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   Widget _buildCacheCard() {
     final isEmbedded = _service.isEmbeddedMode;
     final canAct = _service.status.connected && !_busy;
+    final isConsole = XboxGamepadService.instance.console.value;
+    final clearOnStartSubtitle = isEmbedded
+        ? '每次启动后仅清理内置书架的章节页面缓存（保留封面与下载）'
+        : '每次启动并连接后端时自动清理已缓存的章节页面图片';
 
     return _SectionCard(
       title: '缓存管理',
       icon: Icons.cleaning_services_outlined,
       children: [
         if (isEmbedded)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.clearChapterImageCache,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.cleaning_services_outlined, size: 18),
-                label: const Text('清除章节页面缓存'),
+          if (isConsole) ...[
+            PadActionRow(
+              icon: Icons.cleaning_services_outlined,
+              title: '清除章节页面缓存',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearChapterImageCache,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.clearCoverCache,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.image_not_supported_outlined, size: 18),
-                label: const Text('清除封面与缩略图缓存'),
+            ),
+            PadActionRow(
+              icon: Icons.image_not_supported_outlined,
+              title: '清除封面与缩略图缓存',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearCoverCache,
+                notify: _showNotice,
               ),
-              FilledButton.tonalIcon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.clearImageCache,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                label: const Text('一键清理全部缓存'),
+            ),
+            PadActionRow(
+              icon: Icons.delete_sweep_outlined,
+              title: '一键清理全部缓存',
+              destructive: true,
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearImageCache,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.cleanupUnusedJars,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.folder_delete_outlined, size: 18),
-                label: const Text('清理未使用扩展 JAR'),
+            ),
+            PadActionRow(
+              icon: Icons.folder_delete_outlined,
+              title: '清理未使用扩展 JAR',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.cleanupUnusedJars,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.clearAllSessions,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.logout_outlined, size: 18),
-                label: const Text('清除全部会话'),
+            ),
+            PadActionRow(
+              icon: Icons.logout_outlined,
+              title: '清除全部会话',
+              destructive: true,
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.clearAllSessions,
+                notify: _showNotice,
               ),
-            ],
-          )
-        else
+            ),
+          ] else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.clearChapterImageCache,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                  label: const Text('清除章节页面缓存'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.clearCoverCache,
+                    notify: _showNotice,
+                  ),
+                  icon:
+                      const Icon(Icons.image_not_supported_outlined, size: 18),
+                  label: const Text('清除封面与缩略图缓存'),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.clearImageCache,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                  label: const Text('一键清理全部缓存'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.cleanupUnusedJars,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.folder_delete_outlined, size: 18),
+                  label: const Text('清理未使用扩展 JAR'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.clearAllSessions,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.logout_outlined, size: 18),
+                  label: const Text('清除全部会话'),
+                ),
+              ],
+            )
+        else if (isConsole) ...[
+          PadActionRow(
+            icon: Icons.cleaning_services_outlined,
+            title: '清除章节页面缓存',
+            onTap: canAct ? _clearChapterPageCache : null,
+          ),
+          PadActionRow(
+            icon: Icons.image_not_supported_outlined,
+            title: '清除封面与缩略图缓存',
+            onTap: canAct ? _clearThumbnailCache : null,
+          ),
+        ] else
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -900,21 +1089,29 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
             ],
           ),
         const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('启动时清除章节缓存'),
-          subtitle: Text(
-            isEmbedded ? '每次启动后仅清理内置书架的章节页面缓存（保留封面与下载）' : '每次启动并连接后端时自动清理已缓存的章节页面图片',
+        if (isConsole)
+          PadSwitchRow(
+            icon: Icons.auto_delete_outlined,
+            title: '启动时清除章节缓存',
+            subtitle: clearOnStartSubtitle,
+            value: _service.clearChapterCacheOnStart,
+            onChanged: _busy ? null : _service.setClearChapterCacheOnStart,
+          )
+        else
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('启动时清除章节缓存'),
+            subtitle: Text(clearOnStartSubtitle),
+            value: _service.clearChapterCacheOnStart,
+            onChanged: _busy ? null : _service.setClearChapterCacheOnStart,
           ),
-          value: _service.clearChapterCacheOnStart,
-          onChanged: _busy ? null : _service.setClearChapterCacheOnStart,
-        ),
       ],
     );
   }
 
   Widget _buildExportCard(BuildContext context) {
     final isEmbedded = _service.isEmbeddedMode;
+    final isConsole = XboxGamepadService.instance.console.value;
     return _SectionCard(
       title: '导出书架列表',
       icon: Icons.file_download_outlined,
@@ -925,40 +1122,80 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         ),
         const SizedBox(height: 10),
         if (isEmbedded)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.exportLibraryCsv,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.table_chart_outlined, size: 18),
-                label: const Text('导出 CSV'),
+          if (isConsole) ...[
+            PadActionRow(
+              icon: Icons.table_chart_outlined,
+              title: '导出 CSV',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.exportLibraryCsv,
+                notify: _showNotice,
               ),
-              OutlinedButton.icon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.exportLibraryJson,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.data_object_outlined, size: 18),
-                label: const Text('导出 JSON'),
+            ),
+            PadActionRow(
+              icon: Icons.data_object_outlined,
+              title: '导出 JSON',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.exportLibraryJson,
+                notify: _showNotice,
               ),
-              FilledButton.tonalIcon(
-                onPressed: () => invokeEmbeddedSettingsBridge(
-                  context,
-                  EmbeddedSettingsBridge.openSyncAndBackup,
-                  notify: _showNotice,
-                ),
-                icon: const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('打开同步与备份'),
+            ),
+            PadActionRow(
+              icon: Icons.file_download_outlined,
+              title: '打开同步与备份',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openSyncAndBackup,
+                notify: _showNotice,
               ),
-            ],
-          )
-        else
+            ),
+          ] else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.exportLibraryCsv,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.table_chart_outlined, size: 18),
+                  label: const Text('导出 CSV'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.exportLibraryJson,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.data_object_outlined, size: 18),
+                  label: const Text('导出 JSON'),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () => invokeEmbeddedSettingsBridge(
+                    context,
+                    EmbeddedSettingsBridge.openSyncAndBackup,
+                    notify: _showNotice,
+                  ),
+                  icon: const Icon(Icons.file_download_outlined, size: 18),
+                  label: const Text('打开同步与备份'),
+                ),
+              ],
+            )
+        else if (isConsole) ...[
+          PadActionRow(
+            icon: Icons.table_chart_outlined,
+            title: '导出 CSV',
+            onTap: _busy ? null : () => _exportLibrary('csv'),
+          ),
+          PadActionRow(
+            icon: Icons.data_object_outlined,
+            title: '导出 JSON',
+            onTap: _busy ? null : () => _exportLibrary('json'),
+          ),
+        ] else
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -981,6 +1218,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
 
   Widget _buildWebDavCard(BuildContext context) {
     final isEmbedded = _service.isEmbeddedMode;
+    final isConsole = XboxGamepadService.instance.console.value;
     if (isEmbedded) {
       return _SectionCard(
         title: '云同步与备份',
@@ -993,15 +1231,26 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
                 ),
           ),
           const SizedBox(height: 10),
-          FilledButton.tonalIcon(
-            onPressed: () => invokeEmbeddedSettingsBridge(
-              context,
-              EmbeddedSettingsBridge.openSyncAndBackup,
-              notify: _showNotice,
+          if (isConsole)
+            PadActionRow(
+              icon: Icons.cloud_sync_outlined,
+              title: '打开同步与备份面板',
+              onTap: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openSyncAndBackup,
+                notify: _showNotice,
+              ),
+            )
+          else
+            FilledButton.tonalIcon(
+              onPressed: () => invokeEmbeddedSettingsBridge(
+                context,
+                EmbeddedSettingsBridge.openSyncAndBackup,
+                notify: _showNotice,
+              ),
+              icon: const Icon(Icons.cloud_sync_outlined, size: 18),
+              label: const Text('打开同步与备份面板'),
             ),
-            icon: const Icon(Icons.cloud_sync_outlined, size: 18),
-            label: const Text('打开同步与备份面板'),
-          ),
         ],
       );
     }
@@ -1091,75 +1340,148 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
           ),
         ),
         const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            FilledButton.tonalIcon(
-              onPressed: controlsDisabled ? null : () => _saveWebDavConfig(),
-              icon: const Icon(Icons.save_outlined, size: 18),
-              label: const Text('保存配置'),
-            ),
-            OutlinedButton.icon(
-              onPressed: controlsDisabled ? null : _testWebDav,
-              icon: const Icon(Icons.wifi_tethering_outlined, size: 18),
-              label: const Text('测试连接'),
-            ),
-            FilledButton.icon(
-              onPressed: canSync ? _uploadWebDav : null,
-              icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-              label: const Text('上传同步'),
-            ),
-            OutlinedButton.icon(
-              onPressed: canSync ? _restoreWebDav : null,
-              icon: const Icon(Icons.cloud_download_outlined, size: 18),
-              label: const Text('从云端恢复'),
-            ),
-          ],
-        ),
+        if (isConsole) ...[
+          PadActionRow(
+            icon: Icons.save_outlined,
+            title: '保存配置',
+            onTap: controlsDisabled ? null : () => _saveWebDavConfig(),
+          ),
+          PadActionRow(
+            icon: Icons.wifi_tethering_outlined,
+            title: '测试连接',
+            onTap: controlsDisabled ? null : _testWebDav,
+          ),
+          PadActionRow(
+            icon: Icons.cloud_upload_outlined,
+            title: '上传同步',
+            onTap: canSync ? _uploadWebDav : null,
+          ),
+          PadActionRow(
+            icon: Icons.cloud_download_outlined,
+            title: '从云端恢复',
+            onTap: canSync ? _restoreWebDav : null,
+          ),
+        ] else
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: controlsDisabled ? null : () => _saveWebDavConfig(),
+                icon: const Icon(Icons.save_outlined, size: 18),
+                label: const Text('保存配置'),
+              ),
+              OutlinedButton.icon(
+                onPressed: controlsDisabled ? null : _testWebDav,
+                icon: const Icon(Icons.wifi_tethering_outlined, size: 18),
+                label: const Text('测试连接'),
+              ),
+              FilledButton.icon(
+                onPressed: canSync ? _uploadWebDav : null,
+                icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                label: const Text('上传同步'),
+              ),
+              OutlinedButton.icon(
+                onPressed: canSync ? _restoreWebDav : null,
+                icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                label: const Text('从云端恢复'),
+              ),
+            ],
+          ),
         if (syncing && _service.webdavShowProgress) ...[
           const SizedBox(height: 12),
           const LinearProgressIndicator(),
         ],
         const SizedBox(height: 14),
-        Text('自动同步频率', style: textTheme.labelLarge),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          children: [
-            for (final (hours, label) in syncOptions)
-              ChoiceChip(
-                label: Text(label),
-                selected: _service.webdavAutoSyncHours == hours,
-                onSelected: controlsDisabled
-                    ? null
-                    : (_) => _service.saveWebDavConfig(
-                          url: _webdavUrl.text,
-                          username: _webdavUser.text,
-                          password: _webdavPass.text,
-                          folder: _webdavFolder.text,
-                          autoSyncHours: hours,
-                        ),
-              ),
-          ],
-        ),
+        if (isConsole)
+          PadActionRow(
+            icon: Icons.schedule_outlined,
+            title: '自动同步频率',
+            trailingText: syncOptions
+                    .where((o) => o.$1 == _service.webdavAutoSyncHours)
+                    .map((o) => o.$2)
+                    .firstOrNull ??
+                '手动',
+            onTap: controlsDisabled
+                ? null
+                : () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: '自动同步频率',
+                      current: _service.webdavAutoSyncHours,
+                      options: [
+                        for (final (hours, label) in syncOptions)
+                          (value: hours, label: label, subtitle: null),
+                      ],
+                    );
+                    if (chosen != null && mounted) {
+                      _service.saveWebDavConfig(
+                        url: _webdavUrl.text,
+                        username: _webdavUser.text,
+                        password: _webdavPass.text,
+                        folder: _webdavFolder.text,
+                        autoSyncHours: chosen,
+                      );
+                    }
+                  },
+          )
+        else ...[
+          Text('自动同步频率', style: textTheme.labelLarge),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final (hours, label) in syncOptions)
+                ChoiceChip(
+                  label: Text(label),
+                  selected: _service.webdavAutoSyncHours == hours,
+                  onSelected: controlsDisabled
+                      ? null
+                      : (_) => _service.saveWebDavConfig(
+                            url: _webdavUrl.text,
+                            username: _webdavUser.text,
+                            password: _webdavPass.text,
+                            folder: _webdavFolder.text,
+                            autoSyncHours: hours,
+                          ),
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 6),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('显示同步进度'),
-          subtitle: const Text('在执行 WebDAV 上传或恢复时显示进度条'),
-          value: _service.webdavShowProgress,
-          onChanged: controlsDisabled
-              ? null
-              : (value) => _service.saveWebDavConfig(
-                    url: _webdavUrl.text,
-                    username: _webdavUser.text,
-                    password: _webdavPass.text,
-                    folder: _webdavFolder.text,
-                    showProgress: value,
-                  ),
-        ),
+        if (isConsole)
+          PadSwitchRow(
+            icon: Icons.linear_scale_outlined,
+            title: '显示同步进度',
+            subtitle: '在执行 WebDAV 上传或恢复时显示进度条',
+            value: _service.webdavShowProgress,
+            onChanged: controlsDisabled
+                ? null
+                : (value) => _service.saveWebDavConfig(
+                      url: _webdavUrl.text,
+                      username: _webdavUser.text,
+                      password: _webdavPass.text,
+                      folder: _webdavFolder.text,
+                      showProgress: value,
+                    ),
+          )
+        else
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('显示同步进度'),
+            subtitle: const Text('在执行 WebDAV 上传或恢复时显示进度条'),
+            value: _service.webdavShowProgress,
+            onChanged: controlsDisabled
+                ? null
+                : (value) => _service.saveWebDavConfig(
+                      url: _webdavUrl.text,
+                      username: _webdavUser.text,
+                      password: _webdavPass.text,
+                      folder: _webdavFolder.text,
+                      showProgress: value,
+                    ),
+          ),
         const Divider(height: 16),
         Text(
           '上次同步：${_formatTimestamp(_service.webdavLastSyncMs, emptyLabel: '尚未同步')}',
@@ -1201,43 +1523,82 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
 
   @override
   Widget build(BuildContext context) {
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildStorageCard(context),
-        const SizedBox(height: 12),
-        _buildBackupCard(context),
-        const SizedBox(height: 12),
-        _buildCacheCard(),
-        const SizedBox(height: 12),
-        _buildExportCard(context),
-        const SizedBox(height: 12),
-        _buildWebDavCard(context),
-      ],
-    );
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        final content = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildStorageCard(context),
+            const SizedBox(height: 12),
+            _buildBackupCard(context),
+            const SizedBox(height: 12),
+            _buildCacheCard(),
+            const SizedBox(height: 12),
+            _buildExportCard(context),
+            const SizedBox(height: 12),
+            _buildWebDavCard(context),
+          ],
+        );
 
-    if (widget.embedded) return content;
+        if (widget.embedded) return content;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('数据与存储'),
-        actions: [
-          IconButton(
-            tooltip: '重新统计存储占用',
-            onPressed: _scanning ? null : _scanStorageSizes,
-            icon: const Icon(Icons.refresh),
+        final scrollBody = SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: content,
+            ),
           ),
-        ],
-      ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 860),
-            child: content,
+        );
+
+        if (isConsole) {
+          return PadShell(
+            pageTitle: '数据与存储',
+            onBack: () => Navigator.of(context).maybePop(),
+            headerStatus: [
+              PadTile(
+                borderRadius: 999,
+                onTap: _scanning ? () {} : _scanStorageSizes,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.refresh,
+                        size: 18,
+                        color: _scanning
+                            ? Theme.of(context).disabledColor
+                            : Theme.of(context).colorScheme.onSurface,
+                      ),
+                      const SizedBox(width: 6),
+                      const Text('重新统计'),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            child: scrollBody,
+          );
+        }
+
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('数据与存储'),
+            actions: [
+              IconButton(
+                tooltip: '重新统计存储占用',
+                onPressed: _scanning ? null : _scanStorageSizes,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
-        ),
-      ),
+          body: scrollBody,
+        );
+      },
     );
   }
 }
@@ -1331,6 +1692,25 @@ class _PathRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (XboxGamepadService.instance.console.value) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          PadActionRow(
+            icon: Icons.folder_open_outlined,
+            title: '打开$label',
+            subtitle: path,
+            onTap: onOpen,
+          ),
+          if (onChange != null)
+            PadActionRow(
+              icon: Icons.edit_outlined,
+              title: '修改$label',
+              onTap: onChange,
+            ),
+        ],
+      );
+    }
     final textTheme = Theme.of(context).textTheme;
     final colors = Theme.of(context).colorScheme;
     final isAmoled = colors.surface == Colors.black;

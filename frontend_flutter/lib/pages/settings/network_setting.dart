@@ -62,13 +62,12 @@ class _NetworkSettingsState extends State<NetworkSettings> {
           title: Text("启用".tl),
           trailing: AdaptiveSwitch(
             value: appdata.settings[58] == "1",
-            onChanged: (value){
+            onChanged: (value) {
               setState(() {
                 appdata.settings[58] = value ? "1" : "0";
-                appdata.writeData();
               });
               appdata.updateSettings();
-              if(value){
+              if (value) {
                 HttpProxyServer.reload();
               }
             },
@@ -113,14 +112,27 @@ class _EditRuleViewState extends State<EditRuleView> {
   @override
   void initState() {
     HttpProxyServer.createConfigFile();
-    controller = TextEditingController(text: file.readAsStringSync());
+    var initial = '';
+    try {
+      initial = file.readAsStringSync();
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.error, "EditRuleView.initState", e.toString());
+    }
+    controller = TextEditingController(text: initial);
     super.initState();
   }
 
   @override
   void dispose() {
+    try {
+      file.writeAsStringSync(controller.text, mode: FileMode.writeOnly);
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.error, "EditRuleView.dispose", e.toString());
+    }
+    controller.dispose();
     super.dispose();
-    file.writeAsStringSync(controller.text, mode: FileMode.writeOnly);
   }
 
   @override
@@ -160,6 +172,10 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
   String port = '';
   String username = '';
   String password = '';
+  late final TextEditingController hostController;
+  late final TextEditingController portController;
+  late final TextEditingController usernameController;
+  late final TextEditingController passwordController;
 
   // USERNAME:PASSWORD@HOST:PORT
   String toProxyStr() {
@@ -192,24 +208,36 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
       return;
     }
     type = 'manual';
-    var parts = proxy.split('@');
-    if (parts.length == 2) {
-      var auth = parts[0].split(':');
-      if (auth.length == 2) {
-        username = auth[0];
-        password = auth[1];
+    var hostPort = proxy;
+    final atIndex = proxy.lastIndexOf('@');
+    if (atIndex >= 0) {
+      final authStr = proxy.substring(0, atIndex);
+      hostPort = proxy.substring(atIndex + 1);
+      final colonIndex = authStr.indexOf(':');
+      if (colonIndex >= 0) {
+        username = authStr.substring(0, colonIndex);
+        password = authStr.substring(colonIndex + 1);
+      } else {
+        username = authStr;
       }
-      parts = parts[1].split(':');
-      if (parts.length == 2) {
-        host = parts[0];
-        port = parts[1];
+    }
+    if (hostPort.startsWith('[')) {
+      final closeBracket = hostPort.indexOf(']');
+      if (closeBracket > 0) {
+        host = hostPort.substring(0, closeBracket + 1);
+        final rest = hostPort.substring(closeBracket + 1);
+        if (rest.startsWith(':')) {
+          port = rest.substring(1);
+        }
+        return;
       }
+    }
+    final portSep = hostPort.lastIndexOf(':');
+    if (portSep > 0) {
+      host = hostPort.substring(0, portSep);
+      port = hostPort.substring(portSep + 1);
     } else {
-      parts = proxy.split(':');
-      if (parts.length == 2) {
-        host = parts[0];
-        port = parts[1];
-      }
+      host = hostPort;
     }
   }
 
@@ -224,7 +252,20 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
     } else {
       parseProxyString(proxy);
     }
+    hostController = TextEditingController(text: host);
+    portController = TextEditingController(text: port);
+    usernameController = TextEditingController(text: username);
+    passwordController = TextEditingController(text: password);
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    hostController.dispose();
+    portController.dispose();
+    usernameController.dispose();
+    passwordController.dispose();
+    super.dispose();
   }
 
   @override
@@ -281,7 +322,7 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
                 border: const OutlineInputBorder(),
                 labelText: "主机".tl,
               ),
-              controller: TextEditingController(text: host),
+              controller: hostController,
               onChanged: (v) {
                 host = v;
               },
@@ -300,7 +341,7 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
                 border: const OutlineInputBorder(),
                 labelText: "端口".tl,
               ),
-              controller: TextEditingController(text: port),
+              controller: portController,
               onChanged: (v) {
                 port = v;
               },
@@ -322,7 +363,7 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
                 border: const OutlineInputBorder(),
                 labelText: "用户名".tl,
               ),
-              controller: TextEditingController(text: username),
+              controller: usernameController,
               onChanged: (v) {
                 username = v;
               },
@@ -341,7 +382,7 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
                 border: const OutlineInputBorder(),
                 labelText: "密码".tl,
               ),
-              controller: TextEditingController(text: password),
+              controller: passwordController,
               onChanged: (v) {
                 password = v;
               },
@@ -353,6 +394,10 @@ class _ProxySettingViewState extends State<_ProxySettingView> {
             child: FilledButton(
               onPressed: () {
                 if (formKey.currentState?.validate() ?? false) {
+                  host = hostController.text.trim();
+                  port = portController.text.trim();
+                  username = usernameController.text.trim();
+                  password = passwordController.text;
                   appdata.settings[8] = toProxyStr();
                   appdata.writeData();
                   setNetworkProxy();

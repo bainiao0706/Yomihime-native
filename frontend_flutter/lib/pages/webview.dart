@@ -586,6 +586,8 @@ class DesktopWebview {
   }
 
   void close() {
+    timer?.cancel();
+    timer = null;
     _windowsWebview?.closeWindow();
     _windowsWebview = null;
     _webview?.close();

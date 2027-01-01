@@ -109,7 +109,10 @@ class HimeInstalledPlugin {
     };
   }
 
-  factory HimeInstalledPlugin.fromJson(Map<String, dynamic> json) {
+  factory HimeInstalledPlugin.fromJson(
+    Map<String, dynamic> json, {
+    Directory? rootDir,
+  }) {
     final manifestJson = json['manifest'];
     if (manifestJson is! Map) {
       throw const FormatException('Missing manifest in registry entry');
@@ -132,19 +135,65 @@ class HimeInstalledPlugin {
             ?.toUtc() ??
         installedAt;
 
+    final installDir = json['installDir']?.toString() ?? '';
+    final previousDir = json['previousDir']?.toString();
+    if (rootDir != null) {
+      _validateContainedDir(installDir, rootDir, field: 'installDir');
+      if (previousDir != null && previousDir.isNotEmpty) {
+        _validateContainedDir(previousDir, rootDir, field: 'previousDir');
+      }
+    }
+
     return HimeInstalledPlugin(
       manifest: manifest,
       enabled: json['enabled'] == true,
       priority: (json['priority'] is int) ? json['priority'] as int : 0,
       grantedPermissions: Set<String>.unmodifiable(granted),
-      installDir: json['installDir']?.toString() ?? '',
-      previousDir: json['previousDir']?.toString(),
+      installDir: installDir,
+      previousDir: previousDir,
       installedAt: installedAt,
       updatedAt: updatedAt,
       crashCount: (json['crashCount'] is int) ? json['crashCount'] as int : 0,
       safeModeDisabled: json['safeModeDisabled'] == true,
       lastError: json['lastError']?.toString(),
     );
+  }
+
+  static void _validateContainedDir(
+    String rawPath,
+    Directory rootDir, {
+    required String field,
+  }) {
+    if (rawPath.trim().isEmpty) {
+      throw FormatException('Invalid empty $field in registry entry');
+    }
+    final normalizedRoot = p.normalize(p.absolute(rootDir.path));
+    final normalizedCandidate = p.normalize(p.absolute(rawPath));
+    if (!p.isWithin(normalizedRoot, normalizedCandidate)) {
+      throw FormatException(
+        'Registry entry $field escapes plugins root: "$rawPath"',
+      );
+    }
+    final candidateDir = Directory(normalizedCandidate);
+    final isLink = FileSystemEntity.isLinkSync(normalizedCandidate);
+    if (rootDir.existsSync() && (candidateDir.existsSync() || isLink)) {
+      try {
+        final canonicalRoot = p.normalize(rootDir.resolveSymbolicLinksSync());
+        final canonicalCandidate =
+            p.normalize(candidateDir.resolveSymbolicLinksSync());
+        if (!p.isWithin(canonicalRoot, canonicalCandidate)) {
+          throw FormatException(
+            'Registry entry $field resolves outside plugins root: "$rawPath"',
+          );
+        }
+      } on FormatException {
+        rethrow;
+      } catch (e) {
+        throw FormatException(
+          'Failed to verify canonical path for $field: $e',
+        );
+      }
+    }
   }
 }
 
@@ -302,6 +351,7 @@ class HimeRegistry extends ChangeNotifier {
                     _plugins.add(
                       HimeInstalledPlugin.fromJson(
                         Map<String, dynamic>.from(item),
+                        rootDir: rootDir,
                       ),
                     );
                   } catch (e, s) {
@@ -483,9 +533,20 @@ class HimeRegistry extends ChangeNotifier {
       ),
     );
 
-    final manifestFile = File(p.join(previousDir.path, 'manifest.json'));
+    final canonicalRoot = p.normalize(rootDir.resolveSymbolicLinksSync());
+    final canonicalPrev = p.normalize(previousDir.resolveSymbolicLinksSync());
+    if (!p.isWithin(canonicalRoot, canonicalPrev)) {
+      throw StateError('待回滚的插件目录越界');
+    }
+
+    final manifestFile = File(p.join(canonicalPrev, 'manifest.json'));
     if (!await manifestFile.exists()) {
       throw StateError('待回滚的插件目录缺少 manifest.json');
+    }
+    final canonicalManifest =
+        p.normalize(manifestFile.resolveSymbolicLinksSync());
+    if (!p.isWithin(canonicalPrev, canonicalManifest)) {
+      throw StateError('待回滚的 manifest.json 越界');
     }
     final decoded = jsonDecode(await manifestFile.readAsString());
     if (decoded is! Map<String, dynamic>) {
@@ -497,8 +558,15 @@ class HimeRegistry extends ChangeNotifier {
 
     if (restoredManifest.id != id) throw StateError('回滚包 ID 不匹配');
     for (final path in restoredManifest.referencedFiles) {
-      if (!await File(p.join(previousDir.path, path)).exists()) {
+      final refFile = File(
+        p.joinAll(<String>[canonicalPrev, ...path.split('/')]),
+      );
+      if (!await refFile.exists()) {
         throw StateError('回滚包缺少文件 $path');
+      }
+      final canonicalRef = p.normalize(refFile.resolveSymbolicLinksSync());
+      if (!p.isWithin(canonicalPrev, canonicalRef)) {
+        throw StateError('回滚包引用文件越界: $path');
       }
     }
     var moved = false, promoted = false, swapped = false;
@@ -526,9 +594,27 @@ class HimeRegistry extends ChangeNotifier {
       await _save();
     } catch (_) {
       _plugins[index] = plugin;
-      if (swapped) await previousDir.rename(tempDir.path);
-      if (promoted) await currentDir.rename(previousDir.path);
-      if (moved) await tempDir.rename(currentDir.path);
+      if (swapped) {
+        try {
+          if (await previousDir.exists() && !await tempDir.exists()) {
+            await previousDir.rename(tempDir.path);
+          }
+        } catch (_) {}
+      }
+      if (promoted) {
+        try {
+          if (await currentDir.exists() && !await previousDir.exists()) {
+            await currentDir.rename(previousDir.path);
+          }
+        } catch (_) {}
+      }
+      if (moved) {
+        try {
+          if (await tempDir.exists() && !await currentDir.exists()) {
+            await tempDir.rename(currentDir.path);
+          }
+        } catch (_) {}
+      }
       rethrow;
     }
     _rebuildResolvedCaches();
@@ -536,9 +622,17 @@ class HimeRegistry extends ChangeNotifier {
     return true;
   }
 
+  String _validatePluginId(String id) {
+    if (!isValidHimePluginId(id)) {
+      throw ArgumentError.value(id, 'id', '无效的插件 ID');
+    }
+    return id;
+  }
+
   /// Uninstalls plugin [id]. By default preserves `<root>/<id>/data/` unless
   /// [deleteData] is `true`.
   Future<void> uninstall(String id, {bool deleteData = false}) async {
+    _validatePluginId(id);
     final index = _plugins.indexWhere((plugin) => plugin.id == id);
     HimeInstalledPlugin? removed;
     if (index >= 0) {
@@ -578,14 +672,17 @@ class HimeRegistry extends ChangeNotifier {
 
   /// Clears isolated user data at `<root>/<id>/data/`.
   Future<void> clearPluginData(String id) async {
+    _validatePluginId(id);
     final dataDir = Directory(p.join(rootDir.path, id, 'data'));
     if (await dataDir.exists()) {
       await dataDir.delete(recursive: true);
     }
   }
 
-  File _storageFile(String id) =>
-      File(p.join(rootDir.path, id, 'data', 'storage.json'));
+  File _storageFile(String id) {
+    _validatePluginId(id);
+    return File(p.join(rootDir.path, id, 'data', 'storage.json'));
+  }
 
   /// Reads the plugin's isolated JSON storage map at `<root>/<id>/data/storage.json`.
   Map<String, dynamic> readStorage(String id) {
@@ -628,11 +725,26 @@ class HimeRegistry extends ChangeNotifier {
     if (!file.parent.existsSync()) {
       file.parent.createSync(recursive: true);
     }
-    file.writeAsBytesSync(bytes, flush: true);
+    final tmpFile = File(
+      '${file.path}.tmp.${DateTime.now().microsecondsSinceEpoch}',
+    );
+    try {
+      tmpFile.writeAsBytesSync(bytes, flush: true);
+      tmpFile.renameSync(file.path);
+    } catch (_) {
+      try {
+        if (tmpFile.existsSync()) {
+          tmpFile.deleteSync();
+        }
+      } catch (_) {}
+      rethrow;
+    }
   }
 
-  File _bootMarkerFile(String id) =>
-      File(p.join(rootDir.path, id, _bootingMarkerName));
+  File _bootMarkerFile(String id) {
+    _validatePluginId(id);
+    return File(p.join(rootDir.path, id, _bootingMarkerName));
+  }
 
   /// Marks that plugin [id] is starting up; if the process terminates before
   /// [markBootComplete], the next [load] auto-disables it in safe mode.
@@ -701,14 +813,32 @@ class HimeRegistry extends ChangeNotifier {
     // Also guard against symlinks pointing outside the plugin root.
     final rootDirEntity = Directory(rootPath);
     final targetFile = File(joinedPath);
-    if (rootDirEntity.existsSync() && targetFile.existsSync()) {
+    if (rootDirEntity.existsSync()) {
       try {
         final canonicalRoot =
             p.normalize(rootDirEntity.resolveSymbolicLinksSync());
-        final canonicalTarget =
-            p.normalize(targetFile.resolveSymbolicLinksSync());
-        if (!p.isWithin(canonicalRoot, canonicalTarget)) {
-          return null;
+        final targetIsLink = FileSystemEntity.isLinkSync(joinedPath);
+        if (targetFile.existsSync() || targetIsLink) {
+          final canonicalTarget =
+              p.normalize(targetFile.resolveSymbolicLinksSync());
+          if (!p.isWithin(canonicalRoot, canonicalTarget)) {
+            return null;
+          }
+        } else {
+          // Verify nearest existing ancestor directory does not escape root.
+          var ancestor = targetFile.parent;
+          while (!ancestor.existsSync() &&
+              ancestor.path != ancestor.parent.path) {
+            ancestor = ancestor.parent;
+          }
+          if (ancestor.existsSync()) {
+            final canonicalAncestor =
+                p.normalize(ancestor.resolveSymbolicLinksSync());
+            if (canonicalAncestor != canonicalRoot &&
+                !p.isWithin(canonicalRoot, canonicalAncestor)) {
+              return null;
+            }
+          }
         }
       } catch (_) {
         return null;
@@ -776,12 +906,23 @@ class HimeRegistry extends ChangeNotifier {
       'version': 1,
       'plugins': _plugins.map((e) => e.toJson()).toList(growable: false),
     };
-    final tmpFile = File('${_registryFile.path}.tmp');
-    tmpFile.writeAsStringSync(
-      const JsonEncoder.withIndent('  ').convert(payload),
-      flush: true,
+    final tmpFile = File(
+      '${_registryFile.path}.tmp.${DateTime.now().microsecondsSinceEpoch}',
     );
-    tmpFile.renameSync(_registryFile.path);
+    try {
+      tmpFile.writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert(payload),
+        flush: true,
+      );
+      tmpFile.renameSync(_registryFile.path);
+    } catch (_) {
+      try {
+        if (tmpFile.existsSync()) {
+          tmpFile.deleteSync();
+        }
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   Future<bool> _initializePlugins() async {

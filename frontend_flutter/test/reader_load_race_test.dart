@@ -1,4 +1,10 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
@@ -50,6 +56,24 @@ class _FakeReadingData extends ReadingData {
   ComicType get type => ComicType.picacg;
 }
 
+class _WaitingData extends _FakeReadingData {
+  final loads = <Completer<Res<List<String>>>>[];
+  int disposals = 0;
+
+  @override
+  bool get recordHistory => false;
+
+  @override
+  Future<Res<List<String>>> loadEpNetwork(int ep) {
+    final request = Completer<Res<List<String>>>();
+    loads.add(request);
+    return request.future;
+  }
+
+  @override
+  void dispose() => disposals++;
+}
+
 class _SpyLogic extends ComicReadingPageLogic {
   _SpyLogic(super.order, super.data, super.initialPage, super.updateHistory);
 
@@ -81,6 +105,94 @@ void main() {
 
   tearDown(() {
     logic.disposeResources();
+  });
+
+  testWidgets('opening page is bounded when the chapter has shrunk',
+      (tester) async {
+    logic.index = 8;
+    final request = logic.beginEpisodeLoad(1)!;
+    logic.finishEpisodeLoad(request, 1, const Res(['page1', 'page2']));
+    await tester.pump();
+    expect(logic.index, 2);
+    expect(logic.pageController.initialPage, 2);
+  });
+
+  testWidgets('refresh releases immutable page lists without mutating the source',
+      (tester) async {
+    const urls = ['page1', 'page2'];
+    final request = logic.beginEpisodeLoad(1)!;
+    logic.finishEpisodeLoad(request, 1, const Res(urls));
+    logic.refresh_();
+    await tester.pump();
+    expect(logic.urls, isEmpty);
+    expect(urls, hasLength(2));
+    expect(logic.isLoading, isTrue);
+  });
+
+  testWidgets('reader menu works during loading, retry and chapter changes',
+      (tester) async {
+    final source = _WaitingData();
+    final reader = ComicReadingPage(source, 8, 1);
+    final active = StateController.find<ComicReadingPageLogic>();
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: App.navigatorKey,
+      home: reader,
+    ));
+    await tester.pump();
+    expect(source.loads, hasLength(1));
+    final spinner = find.byType(CircularProgressIndicator);
+    expect(spinner, findsOneWidget);
+    await tester.tap(spinner);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(active.tools, isTrue);
+    expect(find.byIcon(Icons.settings), findsOneWidget);
+    expect(find.byIcon(Icons.share), findsNothing);
+    expect(find.byIcon(Icons.download), findsNothing);
+    expect(find.byIcon(Icons.last_page), findsOneWidget);
+    active.runningAutoPageTurning = true;
+    await tester.tap(find.byIcon(Icons.last_page));
+    await tester.pump();
+    expect(active.order, 2);
+    expect(active.haveUsedInitialPage, isTrue);
+    expect(active.runningAutoPageTurning, isFalse);
+    expect(active.index, 1);
+    expect(source.loads, hasLength(2));
+    source.loads.first.completeError(StateError('stale'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(active.isLoading, isTrue);
+    expect(active.errorMessage, isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(active.tools, isTrue);
+    await tester.tap(spinner);
+    await tester.pump();
+    expect(active.tools, isFalse);
+    await tester.tap(spinner, buttons: kSecondaryMouseButton,
+        kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    App.navigatorKey.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(source.loads, hasLength(2));
+    source.loads.last.completeError(StateError('network failed'));
+    await tester.pump();
+    expect(find.textContaining('network failed'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(source.loads, hasLength(3));
+    await tester.longPress(spinner);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    source.loads.last.complete(const Res(['late']));
+    await tester.pump();
+    expect(source.disposals, 1);
+    expect(active.stateUpdaters, isEmpty);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('slow chapter A returning after fast chapter B is ignored',

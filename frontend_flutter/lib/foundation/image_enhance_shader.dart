@@ -37,6 +37,7 @@ class ImageEnhanceShader {
 
   /// `null` = not attempted yet, `true`/`false` = compile result.
   bool? _available;
+  Future<void>? _preloadFuture;
 
   bool get isAvailable => _available == true;
 
@@ -179,10 +180,15 @@ class ImageEnhanceShader {
     _writeCustomPresets(current);
   }
 
-  /// Compile the shader program. Safe to call multiple times; only the first
-  /// call does work. Errors are swallowed and disable the feature.
-  Future<void> preload() async {
-    if (_available != null) return;
+  /// Compile the shader program. Safe to call multiple times; concurrent
+  /// callers share the same in-flight future. Errors are swallowed and disable
+  /// the feature.
+  Future<void> preload() {
+    if (_available != null) return Future.value();
+    return _preloadFuture ??= _doPreload();
+  }
+
+  Future<void> _doPreload() async {
     try {
       _program = await ui.FragmentProgram.fromAsset(
         'shaders/image_enhance.frag',
@@ -192,13 +198,17 @@ class ImageEnhanceShader {
       _program = null;
       _available = false;
       Log.error("ImageEnhanceShader", "Failed to load shader: $e\n$s");
+    } finally {
+      _preloadFuture = null;
     }
   }
 
   /// Build a configured [ui.FragmentShader] for an image of [size], or `null`
   /// if the effect is unavailable/disabled.
   ui.FragmentShader? shaderFor(ui.Image image, {double? strengthOverride}) {
-    if (!isEnabled || _program == null) return null;
+    if (!isEnabled || _program == null || image.width <= 0 || image.height <= 0) {
+      return null;
+    }
     final s = (strengthOverride ?? strength).clamp(0.0, maxStrength);
     final cl = clarity;
     final c = contrast;
@@ -215,19 +225,24 @@ class ImageEnhanceShader {
       return null;
     }
     final shader = _program!.fragmentShader();
-    // Uniform layout must match image_enhance.frag:
-    //   uSize (vec2 -> 0,1), uStrength (2), uClarity (3), uContrast (4),
-    //   uVibrance (5), uDenoise (6), uGamma (7), uTexture (sampler 0)
-    shader.setFloat(0, image.width.toDouble());
-    shader.setFloat(1, image.height.toDouble());
-    shader.setFloat(2, s);
-    shader.setFloat(3, cl);
-    shader.setFloat(4, c);
-    shader.setFloat(5, v);
-    shader.setFloat(6, d);
-    shader.setFloat(7, g);
-    shader.setImageSampler(0, image);
-    return shader;
+    try {
+      // Uniform layout must match image_enhance.frag:
+      //   uSize (vec2 -> 0,1), uStrength (2), uClarity (3), uContrast (4),
+      //   uVibrance (5), uDenoise (6), uGamma (7), uTexture (sampler 0)
+      shader.setFloat(0, image.width.toDouble());
+      shader.setFloat(1, image.height.toDouble());
+      shader.setFloat(2, s);
+      shader.setFloat(3, cl);
+      shader.setFloat(4, c);
+      shader.setFloat(5, v);
+      shader.setFloat(6, d);
+      shader.setFloat(7, g);
+      shader.setImageSampler(0, image);
+      return shader;
+    } catch (_) {
+      shader.dispose();
+      rethrow;
+    }
   }
 }
 

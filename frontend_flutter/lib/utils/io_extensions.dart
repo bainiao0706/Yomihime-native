@@ -45,10 +45,19 @@ extension DirectoryExtension on Directory {
   double getMBSizeSync() {
     if (!existsSync()) return 0;
     double total = 0;
-    for (var f in listSync(recursive: true)) {
-      if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.file) {
-        total += File(f.path).lengthSync() / 1024 / 1024;
+    try {
+      for (var f in listSync(recursive: true, followLinks: false)) {
+        try {
+          if (FileSystemEntity.typeSync(f.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            total += File(f.path).lengthSync() / 1024 / 1024;
+          }
+        } catch (_) {
+          // Skip unreadable or concurrently deleted entries.
+        }
       }
+    } catch (_) {
+      // Return partial/zero size if directory cannot be listed.
     }
     return total;
   }
@@ -56,10 +65,19 @@ extension DirectoryExtension on Directory {
   Future<int> get size async {
     if (!existsSync()) return 0;
     int total = 0;
-    for (var f in listSync(recursive: true)) {
-      if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.file) {
-        total += await File(f.path).length();
+    try {
+      for (var f in listSync(recursive: true, followLinks: false)) {
+        try {
+          if (FileSystemEntity.typeSync(f.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            total += await File(f.path).length();
+          }
+        } catch (_) {
+          // Skip unreadable or concurrently deleted entries.
+        }
       }
+    } catch (_) {
+      // Return partial/zero size if directory cannot be listed.
     }
     return total;
   }
@@ -70,33 +88,50 @@ extension DirectoryExtension on Directory {
   }
 }
 
-String sanitizeFileName(String fileName, {int maxLength = 255}) {
-  final invalidChars = RegExp(r'[<>:"/\\|?*]');
-  final sanitizedFileName = fileName.replaceAll(invalidChars, ' ');
-  var trimmedFileName = sanitizedFileName.trim();
-  if (trimmedFileName.isEmpty) {
-    throw Exception('Invalid File Name: Empty length.');
-  }
-  while (true) {
-    final bytes = utf8.encode(trimmedFileName);
-    if (bytes.length > maxLength) {
-      trimmedFileName =
-          trimmedFileName.substring(0, trimmedFileName.length - 1);
-    } else {
-      break;
-    }
-  }
-  return trimmedFileName;
-}
+final _reservedName = RegExp(
+  r'^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)',
+  caseSensitive: false,
+);
+final _invalidNameChars = RegExp(r'[<>:"/\\|?*\x00-\x1f]');
 
-String findValidDirectoryName(String path, String directory) {
-  var name = sanitizeFileName(directory);
-  var dir = Directory("$path/$name");
-  var i = 1;
-  while (dir.existsSync()) {
-    name = sanitizeFileName("$directory($i)");
-    dir = Directory("$path/$name");
-    i++;
+/// Stored paths must identify one exact child. Never map an invalid record
+/// onto another, possibly existing, directory by silently sanitizing it.
+String validateChildName(String name) {
+  if (name.trim().isEmpty || name == '.' || name == '..' ||
+      _invalidNameChars.hasMatch(name) ||
+      (Platform.isWindows && (name.endsWith('.') || name.endsWith(' ') ||
+          _reservedName.hasMatch(name)))) {
+    throw const FormatException('Invalid file name');
   }
   return name;
+}
+
+String sanitizeFileName(String fileName, {int maxLength = 255}) {
+  if (maxLength <= 0) throw const FormatException('Invalid file name length');
+  var name = fileName.replaceAll(_invalidNameChars, ' ').trim();
+  if (_reservedName.hasMatch(name)) name = '_$name';
+  final result = StringBuffer();
+  var bytes = 0;
+  for (final rune in name.runes) {
+    final char = String.fromCharCode(rune);
+    bytes += utf8.encode(char).length;
+    if (bytes > maxLength) break;
+    result.write(char);
+  }
+  return validateChildName(result.toString().replaceFirst(RegExp(r'[. ]+$'), ''));
+}
+
+String findValidDirectoryName(String path, String directory,
+    {bool reuseEmpty = false}) {
+  for (var i = 0; ; i++) {
+    final suffix = i == 0 ? '' : '($i)';
+    final name = sanitizeFileName(directory, maxLength: 255 - suffix.length) + suffix;
+    final child = Directory('$path/$name');
+    final type = FileSystemEntity.typeSync(child.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound ||
+        (reuseEmpty && type == FileSystemEntityType.directory &&
+            child.listSync(followLinks: false).isEmpty)) {
+      return name;
+    }
+  }
 }

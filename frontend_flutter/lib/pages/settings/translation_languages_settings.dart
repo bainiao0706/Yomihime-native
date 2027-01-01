@@ -605,20 +605,41 @@ class _SourceLanguageEditorState extends State<_SourceLanguageEditor> {
                 decoration: field("字符字典链接（.txt）".tl),
               ),
               const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(child: Text("输入高度".tl)),
-                  SegmentedButton<int>(
-                    segments: const [
-                      ButtonSegment(value: 48, label: Text('48')),
-                      ButtonSegment(value: 32, label: Text('32')),
-                    ],
-                    selected: {_height},
-                    onSelectionChanged: (v) =>
-                        setState(() => _height = v.first),
-                  ),
-                ],
-              ),
+              if (XboxGamepadService.instance.console.value)
+                PadActionRow(
+                  icon: Icons.height_rounded,
+                  title: "输入高度".tl,
+                  trailingText: '$_height',
+                  onTap: () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: "输入高度".tl,
+                      current: _height,
+                      options: const [
+                        (value: 48, label: '48', subtitle: null),
+                        (value: 32, label: '32', subtitle: null),
+                      ],
+                    );
+                    if (chosen != null && mounted) {
+                      setState(() => _height = chosen);
+                    }
+                  },
+                )
+              else
+                Row(
+                  children: [
+                    Expanded(child: Text("输入高度".tl)),
+                    SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(value: 48, label: Text('48')),
+                        ButtonSegment(value: 32, label: Text('32')),
+                      ],
+                      selected: {_height},
+                      onSelectionChanged: (v) =>
+                          setState(() => _height = v.first),
+                    ),
+                  ],
+                ),
               const SizedBox(height: 12),
               Text(
                 "支持：ONNX 格式的 PP-OCR 文字识别模型，以及训练时配套的字符字典。Paddle、MNN、PyTorch 格式和其他类型的模型不可用。PP-OCRv3 及之后的版本输入高度为 48，更早的为 32。下载后会检查模型，不符合要求会自动删除。模型越大越准确，但加载更慢、占用内存更多。"

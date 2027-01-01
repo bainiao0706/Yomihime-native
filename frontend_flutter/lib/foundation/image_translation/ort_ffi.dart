@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 /// Minimal, synchronous binding to the ONNX Runtime C API.
 ///
@@ -17,10 +19,88 @@ import 'package:ffi/ffi.dart';
 /// indices below were extracted from onnxruntime_c_api.h and are valid for
 /// every 1.x release.
 class OrtRuntime {
-  OrtRuntime._(this._api);
+  OrtRuntime._(this._lib, this._api);
 
   static OrtRuntime? _instance;
+  static bool? _directMlAvailableCache;
+  static List<String>? _detectedGpusCache;
 
+  /// Filters out virtual/basic display adapters and deduplicates GPU names.
+  @visibleForTesting
+  static List<String> parseGpuNames(String raw) {
+    const ignored = [
+      'gameviewer',
+      'mumuplayer',
+      'sudomaker',
+      'parsec',
+      'microsoft basic display',
+      'virtual display',
+    ];
+    final seen = <String>{};
+    final out = <String>[];
+    for (final line in const LineSplitter().convert(raw)) {
+      final name = line.trim();
+      if (name.isEmpty) continue;
+      final lower = name.toLowerCase();
+      if (ignored.any(lower.contains)) continue;
+      if (seen.add(name)) out.add(name);
+    }
+    return out;
+  }
+
+  /// Detects hardware GPU adapters on Windows via `Win32_VideoController`.
+  static Future<List<String>> detectWindowsGpus({
+    bool forceRefresh = false,
+  }) async {
+    if (!Platform.isWindows) return const [];
+    if (!forceRefresh && _detectedGpusCache != null) {
+      return [..._detectedGpusCache!];
+    }
+    Process? proc;
+    try {
+      final sysRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+      final psExe =
+          '$sysRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+      proc = await Process.start(
+        psExe,
+        const [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-CimInstance Win32_VideoController).Name',
+        ],
+      );
+      final stdoutFuture = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      stdoutFuture.ignore();
+      proc.stderr.drain<void>().ignore();
+      final exitCode = await proc.exitCode.timeout(const Duration(seconds: 8));
+      final stdout = await stdoutFuture.timeout(const Duration(seconds: 2));
+      if (exitCode == 0) {
+        final parsed = parseGpuNames(stdout);
+        _detectedGpusCache = parsed;
+        return [...parsed];
+      }
+    } catch (_) {
+      final p = proc;
+      if (p != null) {
+        try {
+          await Process.run(
+            'taskkill',
+            ['/PID', '${p.pid}', '/T', '/F'],
+          ).timeout(const Duration(seconds: 3));
+        } catch (_) {
+          try {
+            p.kill();
+          } catch (_) {}
+        }
+      }
+    }
+    return const [];
+  }
+
+  final DynamicLibrary _lib;
   final Pointer<Pointer<Void>> _api;
 
   static const _ortApiVersion = 16;
@@ -50,7 +130,27 @@ class OrtRuntime {
     if (api == nullptr) {
       throw Exception('ONNX Runtime API version $_ortApiVersion unavailable');
     }
-    return _instance = OrtRuntime._(api);
+    return _instance = OrtRuntime._(lib, api);
+  }
+
+  /// Whether the loaded ONNX Runtime DLL exports DirectML GPU execution support.
+  bool get hasDirectMl =>
+      Platform.isWindows &&
+      _lib.providesSymbol('OrtSessionOptionsAppendExecutionProvider_DML');
+
+  /// Safe, cached check for UI toggles and diagnostics (never throws).
+  static bool get isDirectMlAvailable {
+    if (!Platform.isWindows) return false;
+    final cached = _directMlAvailableCache;
+    if (cached != null) return cached;
+    try {
+      final supported = open().hasDirectMl;
+      _directMlAvailableCache = supported;
+      return supported;
+    } catch (_) {
+      _directMlAvailableCache = false;
+      return false;
+    }
   }
 
   static DynamicLibrary _openLibrary() {
@@ -91,6 +191,8 @@ class OrtRuntime {
   static const _iCreateSession = 7;
   static const _iRun = 9;
   static const _iCreateSessionOptions = 10;
+  static const _iSetSessionExecutionMode = 13;
+  static const _iDisableMemPattern = 17;
   static const _iSetIntraOpNumThreads = 24;
   static const _iSessionGetInputCount = 30;
   static const _iSessionGetOutputCount = 31;
@@ -124,11 +226,31 @@ class OrtRuntime {
         .asFunction<void Function(Pointer<Void>)>();
   }
 
+  static String _decodeCString(Pointer<Utf8> ptr) {
+    if (ptr == nullptr) return '';
+    try {
+      return ptr.toDartString();
+    } catch (_) {
+      final bytes = <int>[];
+      final raw = ptr.cast<Uint8>();
+      for (var i = 0; i < 4096; i++) {
+        final b = raw[i];
+        if (b == 0) break;
+        bytes.add(b);
+      }
+      return utf8.decode(bytes, allowMalformed: true);
+    }
+  }
+
   /// Throws if [status] is an error; releases it either way.
   void _check(Pointer<Void> status) {
     if (status == nullptr) return;
-    var message = _getErrorMessage(status).toDartString();
-    _releaseStatus(status);
+    String message;
+    try {
+      message = _decodeCString(_getErrorMessage(status));
+    } finally {
+      _releaseStatus(status);
+    }
     throw Exception('ONNX Runtime error: $message');
   }
 
@@ -202,6 +324,25 @@ class OrtRuntime {
     return _allocator!;
   }
 
+  void appendDirectMl(Pointer<Void> options, {int deviceId = 0}) {
+    var disableMemPattern = _api[_iDisableMemPattern]
+        .cast<NativeFunction<Pointer<Void> Function(Pointer<Void>)>>()
+        .asFunction<Pointer<Void> Function(Pointer<Void>)>();
+    _check(disableMemPattern(options));
+
+    var setExecMode = _api[_iSetSessionExecutionMode]
+        .cast<NativeFunction<Pointer<Void> Function(Pointer<Void>, Int32)>>()
+        .asFunction<Pointer<Void> Function(Pointer<Void>, int)>();
+    _check(setExecMode(options, 0 /* ORT_SEQUENTIAL */));
+
+    var appendDml = _lib
+        .lookupFunction<
+          Pointer<Void> Function(Pointer<Void>, Int32),
+          Pointer<Void> Function(Pointer<Void>, int)
+        >('OrtSessionOptionsAppendExecutionProvider_DML');
+    _check(appendDml(options, deviceId));
+  }
+
   void allocatorFree(Pointer<Void> p) {
     var free = _api[_iAllocatorFree]
         .cast<
@@ -237,71 +378,111 @@ class OrtFfiSession {
     this._rt,
     this._session,
     this.inputNames,
-    this.outputNames,
-  );
+    this.outputNames, {
+    this.executionProvider = 'CPU',
+  });
 
   final OrtRuntime _rt;
   final Pointer<Void> _session;
   final List<String> inputNames;
   final List<String> outputNames;
+  final String executionProvider;
+  bool _closed = false;
 
-  static OrtFfiSession open(String modelPath, {int? intraOpThreads}) {
+  bool get isGpu => executionProvider.contains('GPU');
+
+  static OrtFfiSession open(
+    String modelPath, {
+    int? intraOpThreads,
+    bool useGpu = false,
+    int gpuDeviceId = 0,
+  }) {
     var rt = OrtRuntime.open();
-    var optionsOut = calloc<Pointer<Void>>();
     var sessionOut = calloc<Pointer<Void>>();
-    Pointer<Void>? options;
-    try {
-      var createOptions = rt._api[OrtRuntime._iCreateSessionOptions]
-          .cast<NativeFunction<Pointer<Void> Function(Pointer<Pointer<Void>>)>>()
-          .asFunction<Pointer<Void> Function(Pointer<Pointer<Void>>)>();
-      rt._check(createOptions(optionsOut));
-      options = optionsOut.value;
-      if (intraOpThreads != null) {
-        var setThreads = rt._api[OrtRuntime._iSetIntraOpNumThreads]
-            .cast<
-              NativeFunction<Pointer<Void> Function(Pointer<Void>, Int32)>
-            >()
-            .asFunction<Pointer<Void> Function(Pointer<Void>, int)>();
-        rt._check(setThreads(options, intraOpThreads));
-      }
 
-      // ORTCHAR_T is wchar_t (UTF-16) on Windows and char (UTF-8) elsewhere.
-      Pointer<Void> pathPtr;
-      if (Platform.isWindows) {
-        var units = modelPath.codeUnits;
-        var p = calloc<Uint16>(units.length + 1);
-        p.asTypedList(units.length + 1)
-          ..setRange(0, units.length, units)
-          ..[units.length] = 0;
-        pathPtr = p.cast();
-      } else {
-        pathPtr = modelPath.toNativeUtf8().cast();
-      }
+    // ORTCHAR_T is wchar_t (UTF-16) on Windows and char (UTF-8) elsewhere.
+    Pointer<Void> pathPtr;
+    if (Platform.isWindows) {
+      var units = modelPath.codeUnits;
+      var p = calloc<Uint16>(units.length + 1);
+      p.asTypedList(units.length + 1)
+        ..setRange(0, units.length, units)
+        ..[units.length] = 0;
+      pathPtr = p.cast();
+    } else {
+      pathPtr = modelPath.toNativeUtf8().cast();
+    }
+
+    var createOptions = rt._api[OrtRuntime._iCreateSessionOptions]
+        .cast<NativeFunction<Pointer<Void> Function(Pointer<Pointer<Void>>)>>()
+        .asFunction<Pointer<Void> Function(Pointer<Pointer<Void>>)>();
+    var setThreads = rt._api[OrtRuntime._iSetIntraOpNumThreads]
+        .cast<NativeFunction<Pointer<Void> Function(Pointer<Void>, Int32)>>()
+        .asFunction<Pointer<Void> Function(Pointer<Void>, int)>();
+    var createSession = rt._api[OrtRuntime._iCreateSession]
+        .cast<
+          NativeFunction<
+            Pointer<Void> Function(
+              Pointer<Void>,
+              Pointer<Void>,
+              Pointer<Void>,
+              Pointer<Pointer<Void>>,
+            )
+          >
+        >()
+        .asFunction<
+          Pointer<Void> Function(
+            Pointer<Void>,
+            Pointer<Void>,
+            Pointer<Void>,
+            Pointer<Pointer<Void>>,
+          )
+        >();
+
+    Pointer<Void> openWithMode({required bool enableDml}) {
+      var optionsOut = calloc<Pointer<Void>>();
+      Pointer<Void>? options;
+      sessionOut.value = nullptr;
       try {
-        var createSession = rt._api[OrtRuntime._iCreateSession]
-            .cast<
-              NativeFunction<
-                Pointer<Void> Function(
-                  Pointer<Void>,
-                  Pointer<Void>,
-                  Pointer<Void>,
-                  Pointer<Pointer<Void>>,
-                )
-              >
-            >()
-            .asFunction<
-              Pointer<Void> Function(
-                Pointer<Void>,
-                Pointer<Void>,
-                Pointer<Void>,
-                Pointer<Pointer<Void>>,
-              )
-            >();
+        rt._check(createOptions(optionsOut));
+        options = optionsOut.value;
+        if (enableDml) {
+          rt.appendDirectMl(options, deviceId: gpuDeviceId);
+        }
+        if (intraOpThreads != null) {
+          rt._check(setThreads(options, intraOpThreads));
+        }
         rt._check(createSession(rt.env, pathPtr, options, sessionOut));
+        return sessionOut.value;
+      } catch (_) {
+        if (sessionOut.value != nullptr) {
+          rt._releaser(OrtRuntime._iReleaseSession)(sessionOut.value);
+          sessionOut.value = nullptr;
+        }
+        rethrow;
       } finally {
-        calloc.free(pathPtr);
+        if (options != null) {
+          rt._releaser(OrtRuntime._iReleaseSessionOptions)(options);
+        }
+        calloc.free(optionsOut);
       }
-      var session = sessionOut.value;
+    }
+
+    try {
+      Pointer<Void> session;
+      var provider = 'CPU';
+      if (useGpu && rt.hasDirectMl) {
+        try {
+          session = openWithMode(enableDml: true);
+          provider = 'DirectML GPU';
+        } catch (_) {
+          // Automatically fall back to CPU if DirectML fails for this model/device.
+          session = openWithMode(enableDml: false);
+          provider = 'CPU';
+        }
+      } else {
+        session = openWithMode(enableDml: false);
+      }
       var inputNames = _names(
         rt,
         session,
@@ -314,17 +495,20 @@ class OrtFfiSession {
         OrtRuntime._iSessionGetOutputCount,
         OrtRuntime._iSessionGetOutputName,
       );
-      return OrtFfiSession._(rt, session, inputNames, outputNames);
+      return OrtFfiSession._(
+        rt,
+        session,
+        inputNames,
+        outputNames,
+        executionProvider: provider,
+      );
     } catch (e) {
       if (sessionOut.value != nullptr) {
         rt._releaser(OrtRuntime._iReleaseSession)(sessionOut.value);
       }
       throw StateError('ONNX 模型加载失败：$modelPath，$e');
     } finally {
-      if (options != null) {
-        rt._releaser(OrtRuntime._iReleaseSessionOptions)(options);
-      }
-      calloc.free(optionsOut);
+      calloc.free(pathPtr);
       calloc.free(sessionOut);
     }
   }
@@ -367,9 +551,16 @@ class OrtFfiSession {
       rt._check(getCount(session, countOut));
       var names = <String>[];
       for (var i = 0; i < countOut.value; i++) {
+        nameOut.value = nullptr;
         rt._check(getName(session, i, rt.allocator, nameOut));
-        names.add(nameOut.value.toDartString());
-        rt.allocatorFree(nameOut.value.cast());
+        final ptr = nameOut.value;
+        try {
+          names.add(OrtRuntime._decodeCString(ptr));
+        } finally {
+          if (ptr != nullptr) {
+            rt.allocatorFree(ptr.cast());
+          }
+        }
       }
       return names;
     } finally {
@@ -437,6 +628,9 @@ class OrtFfiSession {
     List<String> outputs,
     T Function(List<Pointer<Void>> outputValues) read,
   ) {
+    if (_closed) {
+      throw StateError('ONNX session is already closed');
+    }
     var rt = _rt;
     var inputCount = inputs.length;
     var nativeBuffers = <Pointer<Void>>[];
@@ -694,6 +888,8 @@ class OrtFfiSession {
   }
 
   void close() {
+    if (_closed) return;
+    _closed = true;
     _rt._releaser(OrtRuntime._iReleaseSession)(_session);
   }
 }

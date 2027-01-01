@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/components/components.dart';
+import 'package:pica_comic/utils/translations.dart';
 
 class CategorySelector extends StatefulWidget {
   final List<String> categories;
@@ -21,30 +22,46 @@ class CategorySelector extends StatefulWidget {
 
 class _CategorySelectorState extends State<CategorySelector> {
   bool _expanded = false;
+  late List<String> _selectedCategories;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedCategories = List<String>.from(widget.selectedCategories);
+  }
+
+  @override
+  void didUpdateWidget(covariant CategorySelector oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.selectedCategories, widget.selectedCategories)) {
+      _selectedCategories = List<String>.from(widget.selectedCategories);
+    }
+  }
   
   void _toggleCategory(String category) {
     setState(() {
-      if (widget.selectedCategories.contains(category)) {
-        widget.selectedCategories.remove(category);
+      if (_selectedCategories.contains(category)) {
+        _selectedCategories.remove(category);
       } else {
-        widget.selectedCategories.add(category);
+        _selectedCategories.add(category);
       }
-      widget.onCategoriesChanged(widget.selectedCategories);
+      widget.onCategoriesChanged(List<String>.from(_selectedCategories));
     });
   }
 
   void _selectAll() {
     setState(() {
-      widget.selectedCategories.clear();
-      widget.selectedCategories.addAll(widget.categories);
-      widget.onCategoriesChanged(widget.selectedCategories);
+      _selectedCategories
+        ..clear()
+        ..addAll(widget.categories);
+      widget.onCategoriesChanged(List<String>.from(_selectedCategories));
     });
   }
 
   void _clearAll() {
     setState(() {
-      widget.selectedCategories.clear();
-      widget.onCategoriesChanged(widget.selectedCategories);
+      _selectedCategories.clear();
+      widget.onCategoriesChanged(List<String>.from(_selectedCategories));
     });
   }
 
@@ -57,7 +74,7 @@ class _CategorySelectorState extends State<CategorySelector> {
         Row(
           children: [
             Text(
-              "${widget.title} (${widget.selectedCategories.length}/${widget.categories.length})",
+              "${widget.title.tl} (${_selectedCategories.length}/${widget.categories.length})",
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.bold,
               ),
@@ -85,14 +102,14 @@ class _CategorySelectorState extends State<CategorySelector> {
                 style: TextButton.styleFrom(
                   foregroundColor: Theme.of(context).colorScheme.primary,
                 ),
-                child: const Text("全选"),
+                child: Text("全选".tl),
               ),
               TextButton(
                 onPressed: _clearAll,
                 style: TextButton.styleFrom(
                   foregroundColor: Theme.of(context).colorScheme.primary,
                 ),
-                child: const Text("取消全选"),
+                child: Text("取消全选".tl),
               ),
             ],
           ),
@@ -104,7 +121,7 @@ class _CategorySelectorState extends State<CategorySelector> {
             spacing: 8,
             runSpacing: 8,
             children: widget.categories.map<Widget>((category) {
-              final isSelected = widget.selectedCategories.contains(category);
+              final isSelected = _selectedCategories.contains(category);
               return FilterChipFixedWidth(
                 label: Text(category),
                 selected: isSelected,
@@ -124,7 +141,7 @@ class _CategorySelectorState extends State<CategorySelector> {
                   _expanded = false;
                 });
               },
-              child: const Text("确定"),
+              child: Text("确定".tl),
             ),
           ),
         ],
@@ -191,7 +208,7 @@ class _CategorySelectorDialogState extends State<CategorySelectorDialog> {
   @override
   Widget build(BuildContext context) {
     return ContentDialog(
-      title: "选择分类 (${_selectedCategories.length}/${widget.categories.length})",
+      title: "${"选择分类".tl} (${_selectedCategories.length}/${widget.categories.length})",
       content: SizedBox(
         //width: MediaQuery.of(context).size.width * 0.8,
         child: Column(
@@ -206,14 +223,14 @@ class _CategorySelectorDialogState extends State<CategorySelectorDialog> {
                   style: TextButton.styleFrom(
                     foregroundColor: Theme.of(context).colorScheme.primary,
                   ),
-                  child: const Text("全选"),
+                  child: Text("全选".tl),
                 ),
                 TextButton(
                   onPressed: _clearAll,
                   style: TextButton.styleFrom(
                     foregroundColor: Theme.of(context).colorScheme.primary,
                   ),
-                  child: const Text("取消全选"),
+                  child: Text("取消全选".tl),
                 ),
               ],
             ),
@@ -246,14 +263,14 @@ class _CategorySelectorDialogState extends State<CategorySelectorDialog> {
           onPressed: () {
             Navigator.of(context).pop();
           },
-          child: const Text("取消"),
+          child: Text("取消".tl),
         ),
         Button.filled(
           onPressed: () {
-            widget.onCategoriesSelected(_selectedCategories);
+            widget.onCategoriesSelected(List<String>.from(_selectedCategories));
             Navigator.of(context).pop();
           },
-          child: const Text("确定"),
+          child: Text("确定".tl),
         ),
       ],
     );

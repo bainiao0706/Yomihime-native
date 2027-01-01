@@ -20,6 +20,12 @@ class _NhentaiCommentsPageState extends State<NhentaiCommentsPage> {
   var controller = TextEditingController();
 
   @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     if (loading) {
       get();

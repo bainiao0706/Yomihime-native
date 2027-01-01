@@ -12,8 +12,11 @@ import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'gamepad_console.dart';
+import 'gamepad_focus.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_tracker_models.dart';
+import 'xbox_gamepad_service.dart';
 
 const _trackerNodes = '''
   trackers {
@@ -209,47 +212,85 @@ abstract class _TrackerPageState<T extends StatefulWidget> extends State<T> {
     required String title,
     required List<Widget> children,
   }) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(title),
-        actions: [
-          IconButton(
-            onPressed: _busy ? null : _reload,
-            icon: const Icon(Icons.refresh),
-            tooltip: '重新加载',
-          ),
-        ],
-      ),
-      body: !_loaded
-          ? Center(
-              child: _busy
-                  ? const CircularProgressIndicator()
-                  : FilledButton.tonal(
-                      onPressed: _reload,
-                      child: const Text('重试'),
-                    ),
-            )
-          : Column(
-              children: [
-                if (_busy) const LinearProgressIndicator(),
-                Expanded(
-                  child: RefreshIndicator(
-                    onRefresh: _reload,
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final inset = ((constraints.maxWidth - 760) / 2)
-                            .clamp(16.0, double.infinity);
-                        return ListView(
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          padding: EdgeInsets.fromLTRB(inset, 14, inset, 24),
-                          children: children,
-                        );
-                      },
-                    ),
+    final body = !_loaded
+        ? Center(
+            child: _busy
+                ? const CircularProgressIndicator()
+                : FilledButton.tonal(
+                    onPressed: _reload,
+                    child: const Text('重试'),
+                  ),
+          )
+        : Column(
+            children: [
+              if (_busy) const LinearProgressIndicator(),
+              Expanded(
+                child: RefreshIndicator(
+                  onRefresh: _reload,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final inset = ((constraints.maxWidth - 760) / 2)
+                          .clamp(16.0, double.infinity);
+                      return ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: EdgeInsets.fromLTRB(inset, 14, inset, 24),
+                        children: children,
+                      );
+                    },
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
+          );
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: XboxGamepadService.instance.console,
+      builder: (context, isConsole, _) {
+        if (isConsole) {
+          return PadShell(
+            pageTitle: title,
+            onBack: () => Navigator.of(context).maybePop(),
+            headerStatus: [
+              PadTile(
+                borderRadius: 999,
+                onTap: _busy ? () {} : _reload,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.refresh,
+                        size: 18,
+                        color: _busy
+                            ? Theme.of(context).disabledColor
+                            : Theme.of(context).colorScheme.onSurface,
+                      ),
+                      const SizedBox(width: 6),
+                      const Text('重新加载'),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            child: body,
+          );
+        }
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(title),
+            actions: [
+              IconButton(
+                onPressed: _busy ? null : _reload,
+                icon: const Icon(Icons.refresh),
+                tooltip: '重新加载',
+              ),
+            ],
+          ),
+          body: body,
+        );
+      },
     );
   }
 }
@@ -423,7 +464,9 @@ class _SuwayomiTrackersSettingsPageState
           windowClosed = true;
           _oauthWindowClosed = true;
           poll?.cancel();
-          result.complete(callback);
+          if (!result.isCompleted) {
+            result.complete(callback);
+          }
         }));
 
         Future<void> capture(String? url) async {
@@ -978,19 +1021,49 @@ class _SuwayomiMangaTrackPageState
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    DropdownButtonFormField<int>(
-                      initialValue: status,
-                      isExpanded: true,
-                      decoration: const InputDecoration(labelText: '阅读状态'),
-                      hint: Text(_statusLabel(record.status, tracker)),
-                      items: [
-                        for (final option in statuses.entries)
-                          DropdownMenuItem(
-                              value: option.key, child: Text(option.value)),
-                      ],
-                      onChanged:
-                          statuses.isEmpty ? null : (value) => status = value,
-                    ),
+                    if (XboxGamepadService.instance.console.value)
+                      PadActionRow(
+                        icon: Icons.bookmark_outline,
+                        title: '阅读状态',
+                        trailingText: status != null
+                            ? (statuses[status] ??
+                                _statusLabel(record.status, tracker))
+                            : _statusLabel(record.status, tracker),
+                        onTap: statuses.isEmpty
+                            ? null
+                            : () async {
+                                final chosen = await showPadChoiceDialog<int>(
+                                  context: context,
+                                  title: '阅读状态',
+                                  current: status ?? record.status,
+                                  options: [
+                                    for (final option in statuses.entries)
+                                      (
+                                        value: option.key,
+                                        label: option.value,
+                                        subtitle: null,
+                                      ),
+                                  ],
+                                );
+                                if (chosen != null && context.mounted) {
+                                  setDialogState(() => status = chosen);
+                                }
+                              },
+                      )
+                    else
+                      DropdownButtonFormField<int>(
+                        initialValue: status,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: '阅读状态'),
+                        hint: Text(_statusLabel(record.status, tracker)),
+                        items: [
+                          for (final option in statuses.entries)
+                            DropdownMenuItem(
+                                value: option.key, child: Text(option.value)),
+                        ],
+                        onChanged:
+                            statuses.isEmpty ? null : (value) => status = value,
+                      ),
                     const SizedBox(height: 12),
                     TextFormField(
                       initialValue: _number(record.lastChapterRead),
@@ -1006,34 +1079,77 @@ class _SuwayomiMangaTrackPageState
                       onSaved: (value) => chapter = double.parse(value!.trim()),
                     ),
                     const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      initialValue: score,
-                      isExpanded: true,
-                      decoration: const InputDecoration(labelText: '评分'),
-                      hint: Text(record.displayScore.isEmpty
-                          ? '未评分'
-                          : record.displayScore),
-                      items: [
-                        for (final option in scores)
-                          DropdownMenuItem(
-                            value: option,
-                            child: Text(option.isEmpty ? '未评分' : option),
-                          ),
-                      ],
-                      onChanged:
-                          scores.isEmpty ? null : (value) => score = value,
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('私人追踪'),
-                      subtitle: tracker.supportsPrivateTracking
-                          ? null
-                          : const Text('此服务不支持修改可见性'),
-                      value: isPrivate,
-                      onChanged: tracker.supportsPrivateTracking
-                          ? (value) => setDialogState(() => isPrivate = value)
-                          : null,
-                    ),
+                    if (XboxGamepadService.instance.console.value)
+                      PadActionRow(
+                        icon: Icons.star_outline,
+                        title: '评分',
+                        trailingText: (score ?? record.displayScore).isEmpty
+                            ? '未评分'
+                            : (score ?? record.displayScore),
+                        onTap: scores.isEmpty
+                            ? null
+                            : () async {
+                                final chosen =
+                                    await showPadChoiceDialog<String>(
+                                  context: context,
+                                  title: '评分',
+                                  current: score ?? record.displayScore,
+                                  options: [
+                                    for (final option in scores)
+                                      (
+                                        value: option,
+                                        label: option.isEmpty ? '未评分' : option,
+                                        subtitle: null,
+                                      ),
+                                  ],
+                                );
+                                if (chosen != null && context.mounted) {
+                                  setDialogState(() => score = chosen);
+                                }
+                              },
+                      )
+                    else
+                      DropdownButtonFormField<String>(
+                        initialValue: score,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: '评分'),
+                        hint: Text(record.displayScore.isEmpty
+                            ? '未评分'
+                            : record.displayScore),
+                        items: [
+                          for (final option in scores)
+                            DropdownMenuItem(
+                              value: option,
+                              child: Text(option.isEmpty ? '未评分' : option),
+                            ),
+                        ],
+                        onChanged:
+                            scores.isEmpty ? null : (value) => score = value,
+                      ),
+                    if (XboxGamepadService.instance.console.value)
+                      PadSwitchRow(
+                        icon: Icons.lock_outline,
+                        title: '私人追踪',
+                        subtitle: tracker.supportsPrivateTracking
+                            ? null
+                            : '此服务不支持修改可见性',
+                        value: isPrivate,
+                        onChanged: tracker.supportsPrivateTracking
+                            ? (value) => setDialogState(() => isPrivate = value)
+                            : null,
+                      )
+                    else
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('私人追踪'),
+                        subtitle: tracker.supportsPrivateTracking
+                            ? null
+                            : const Text('此服务不支持修改可见性'),
+                        value: isPrivate,
+                        onChanged: tracker.supportsPrivateTracking
+                            ? (value) => setDialogState(() => isPrivate = value)
+                            : null,
+                      ),
                   ],
                 ),
               ),
@@ -1089,13 +1205,21 @@ class _SuwayomiMangaTrackPageState
             children: [
               Text('确定解绑《${record.title}》的追踪记录？'),
               if (canDeleteRemote)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('同时删除远程追踪记录'),
-                  value: deleteRemote,
-                  onChanged: (value) =>
-                      setDialogState(() => deleteRemote = value ?? false),
-                ),
+                if (XboxGamepadService.instance.console.value)
+                  PadSwitchRow(
+                    title: '同时删除远程追踪记录',
+                    value: deleteRemote,
+                    onChanged: (value) =>
+                        setDialogState(() => deleteRemote = value),
+                  )
+                else
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('同时删除远程追踪记录'),
+                    value: deleteRemote,
+                    onChanged: (value) =>
+                        setDialogState(() => deleteRemote = value ?? false),
+                  ),
             ],
           ),
           actions: [
@@ -1411,6 +1535,7 @@ class _TrackerSearchDialogState extends State<_TrackerSearchDialog> {
   List<SuwayomiTrackSearch>? _results;
   bool _searching = false;
   String? _error;
+  int _requestId = 0;
 
   @override
   void initState() {
@@ -1420,20 +1545,23 @@ class _TrackerSearchDialogState extends State<_TrackerSearchDialog> {
 
   @override
   void dispose() {
+    _requestId++;
     _query.dispose();
     super.dispose();
   }
 
   Future<void> _search() async {
     final query = _query.text.trim();
-    if (_searching || query.isEmpty) return;
+    if (query.isEmpty) return;
+    final requestId = ++_requestId;
+    final client = SuwayomiService.instance.client;
     setState(() {
       _searching = true;
       _results = null;
       _error = null;
     });
     try {
-      final data = await SuwayomiService.instance.client.execute(
+      final data = await client.execute(
         r'''
         query SearchTracker($input: SearchTrackerInput!) {
           searchTracker(input: $input) {
@@ -1447,15 +1575,27 @@ class _TrackerSearchDialogState extends State<_TrackerSearchDialog> {
           'input': {'trackerId': widget.tracker.id, 'query': query},
         },
       );
-      final payload = data['searchTracker'] as Map<String, dynamic>;
-      _results = (payload['trackSearches'] as List)
-          .cast<Map<String, dynamic>>()
+      if (!mounted ||
+          requestId != _requestId ||
+          !identical(client, SuwayomiService.instance.client)) {
+        return;
+      }
+      final payload = data['searchTracker'] as Map<String, dynamic>? ?? const {};
+      _results = (payload['trackSearches'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()
           .map(SuwayomiTrackSearch.fromJson)
           .toList();
     } catch (error) {
+      if (!mounted ||
+          requestId != _requestId ||
+          !identical(client, SuwayomiService.instance.client)) {
+        return;
+      }
       _error = '搜索失败：$error';
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && requestId == _requestId) {
+        setState(() => _searching = false);
+      }
     }
   }
 

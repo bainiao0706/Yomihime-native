@@ -14,7 +14,11 @@ class HitomiSearch{
   String get baseDomain => HiNetwork().baseDomain;
   var results = <int>[];
   String? tagIndexVersion;
-  final dio = Dio();
+  final dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 10),
+    receiveTimeout: const Duration(seconds: 15),
+    sendTimeout: const Duration(seconds: 10),
+  ));
   final nozomiExtension = '.nozomi';
   var indexDir = 'galleriesindex';
   var galleriesIndexDir = 'galleriesindex';
@@ -25,7 +29,8 @@ class HitomiSearch{
   HitomiSearch(this.keyword);
 
   Future<Res<List<int>>> search() async{
-    await getTagIndexVersion();
+    try {
+      await getTagIndexVersion();
     var terms = keyword.toLowerCase().trim().split(RegExp(r"\s+"));
     var negativeTerms = <String>[];
     var positiveTerms = <String>[];
@@ -84,18 +89,24 @@ class HitomiSearch{
       while(p1 < res.length && p2 < results.length){
         if(res[p1] > results[p2]){
           p1++;
-          newRes.add(res[p1]);
         } else if(res[p1] < results[p2]){
+          newRes.add(results[p2]);
           p2++;
-          newRes.add(res[p2]);
         } else {
           p1++;
           p2++;
         }
       }
+      while (p2 < results.length) {
+        newRes.add(results[p2]);
+        p2++;
+      }
       results = newRes;
     }
     return Res(results);
+    } finally {
+      dio.close();
+    }
   }
 
   Future<void> getTagIndexVersion() async{
@@ -171,7 +182,7 @@ class HitomiSearch{
 
     if(ns == 'female' || ns == 'male'){
       area = 'tag';
-      tag = term[0];
+      tag = term;
     }
 
     return getGalleryIdsFromNozomi(area, tag, language);
@@ -220,22 +231,32 @@ class HitomiSearch{
     int pos = 0;
     int numberOfKeys = view.getInt32(pos, Endian.big);
     pos += 4;
+    if (numberOfKeys < 0 || numberOfKeys > 1024) {
+      return null;
+    }
 
     List<Uint8List> keys = [];
     for (int i = 0; i < numberOfKeys; i++) {
+      if (pos + 4 > data.length) return null;
       int keySize = view.getInt32(pos, Endian.big);
       if (keySize == 0 || keySize > 32) {
         return null;
       }
       pos += 4;
+      if (pos + keySize > data.length) return null;
       keys.add(data.sublist(pos, pos + keySize));
       pos += keySize;
     }
 
+    if (pos + 4 > data.length) return null;
     int numberOfDatas = view.getInt32(pos, Endian.big);
     pos += 4;
+    if (numberOfDatas < 0 || numberOfDatas > 1024) {
+      return null;
+    }
     List<List<int>> datas = [];
     for (int i = 0; i < numberOfDatas; i++) {
+      if (pos + 12 > data.length) return null;
       int offset = view.getUint64(pos, Endian.big);
       pos += 8;
 
@@ -249,8 +270,10 @@ class HitomiSearch{
     int numberOfSubnodeAddresses = B + 1;
     List<int> subnodeAddresses = [];
     for (int i = 0; i < numberOfSubnodeAddresses; i++) {
+      if (pos + 8 > data.length) break;
       int subnodeAddress = view.getUint64(pos, Endian.big);
       if(i != 0 && subnodeAddress < subnodeAddresses.last){
+        pos += 8;
         continue;
       }
       pos += 8;
@@ -305,12 +328,13 @@ class HitomiSearch{
     var [there, where] = locateKey(key, node);
     assert(there is bool && where is int);
     if(there){
+      if (where >= node.data.length) return null;
       return node.data[where];
     }else if(isLeaf(node)){
       return null;
     }
 
-    if(node.subNodeAddresses[where] == 0){
+    if(where >= node.subNodeAddresses.length || node.subNodeAddresses[where] == 0){
       return null;
     }
 

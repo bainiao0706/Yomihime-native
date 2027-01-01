@@ -11,6 +11,8 @@ class MdmAdapter {
   const MdmAdapter({this.idleTimeout = const Duration(minutes: 2)});
   final Duration idleTimeout;
 
+  static final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
+
   bool get installed => available;
   bool get expectsFile => true;
   String get label => 'MDM';
@@ -36,6 +38,9 @@ class MdmAdapter {
     if (!finished() ||
         !installed ||
         cancelled() ||
+        fileName.isEmpty ||
+        fileName.startsWith('-') ||
+        _controlChars.hasMatch(fileName) ||
         fileName != p.basename(fileName) ||
         !fileName.endsWith('.cbz')) {
       return false;
@@ -97,6 +102,7 @@ class MdmAdapter {
       // expiry. Cancelling the app-side import must not break a delayed GET.
       idle.start();
       onSubmitted();
+      Digest? originalDigest;
       final deadline = Stopwatch()..start();
       while (deadline.elapsed < const Duration(minutes: 10)) {
         if (!expectsFile &&
@@ -105,22 +111,41 @@ class MdmAdapter {
           return !cancelled();
         }
         if (expectsFile &&
+            delivered &&
             await target.exists() &&
             await target.length() == size) {
-          final original = await sha256.bind(archive.openRead()).first;
-          if (original != await sha256.bind(target.openRead()).first ||
-              cancelled()) {
-            return false;
-          }
-          final destination = File(p.join(archive.parent.path, 'chapter.cbz'));
-          if (await destination.exists()) return false;
+          if (cancelled()) return false;
+          originalDigest ??= await sha256.bind(archive.openRead()).first;
+          Digest? targetDigest;
           try {
-            await target.rename(destination.path);
+            targetDigest = await sha256.bind(target.openRead()).first;
           } on FileSystemException {
-            // A custom download folder can be on another volume.
-            await target.copy(destination.path);
+            targetDigest = null;
           }
-          return true;
+          if (targetDigest == originalDigest) {
+            if (cancelled()) return false;
+            final destination =
+                File(p.join(archive.parent.path, 'chapter.cbz'));
+            if (await destination.exists()) return false;
+            try {
+              await target.rename(destination.path);
+            } on FileSystemException {
+              // A custom download folder can be on another volume.
+              final tempCopy = File('${destination.path}.copy.tmp');
+              try {
+                await target.copy(tempCopy.path);
+                await tempCopy.rename(destination.path);
+              } catch (_) {
+                try {
+                  if (await tempCopy.exists()) {
+                    await tempCopy.delete();
+                  }
+                } catch (_) {}
+                rethrow;
+              }
+            }
+            return true;
+          }
         }
         if (idle.elapsed > idleTimeout) return false;
         await Future<void>.delayed(const Duration(milliseconds: 120));
@@ -206,6 +231,7 @@ class CustomDownloader extends MdmAdapter {
     if (!p.isAbsolute(program) ||
         p.extension(program).toLowerCase() != '.exe' ||
         program.startsWith(r'\\') ||
+        program.startsWith('//') ||
         program.contains('\u0000')) {
       throw const FormatException('请选择本机下载器的 .exe 文件');
     }

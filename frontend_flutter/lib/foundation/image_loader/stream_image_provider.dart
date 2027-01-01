@@ -11,12 +11,18 @@ class StreamImageProvider
     extends BaseImageProvider<StreamImageProvider> {
 
   /// Image provider with [Stream<DownloadProgress>].
-  const StreamImageProvider(this.streamBuilder, this.key);
+  const StreamImageProvider(this.streamBuilder, this.key, {this.diskCacheKey});
 
   final Stream<DownloadProgress> Function() streamBuilder;
 
   @override
   final String key;
+
+  final String? diskCacheKey;
+
+  @override
+  String get cacheKey =>
+      ImageManager.resolveCustomCacheKey(diskCacheKey ?? key);
 
   @override
   Future<Uint8List> load(StreamController<ImageChunkEvent> chunkEvents) async{

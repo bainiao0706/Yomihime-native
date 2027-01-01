@@ -34,7 +34,7 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
     return switch (id) {
       'text_detector' => "文本检测".tl,
       'ocr_ja' => "日语识别（漫画专用）".tl,
-      'ocr_zh_v5' => "中文识别（简体 + 繁体）".tl,
+      'ocr_zh_v5' => "轻量识别（日语、简繁中文、英语）".tl,
       'ocr_zh' => "中文 / 拉丁字母识别".tl,
       'ocr_en' => "英语识别".tl,
       'ocr_ko' => "韩语识别".tl,
@@ -45,8 +45,8 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
   static String _modelArch(String id) {
     return switch (id) {
       'text_detector' => 'PaddlePaddle PP-OCRv4 Mobile Det · DBNet',
-      'ocr_ja' => 'manga-ocr · Vision Encoder-Decoder',
-      'ocr_zh_v5' => 'PaddlePaddle PP-OCRv5 Mobile Rec · 18k 字符',
+      'ocr_ja' => 'manga-ocr · 可选，复核疑难日文（跟随 GPU / CPU 设置）',
+      'ocr_zh_v5' => 'PP-OCRv5 Mobile · 日语和中文优先使用',
       'ocr_zh' => 'PaddlePaddle PP-OCRv4 Mobile Rec',
       'ocr_en' => 'PaddlePaddle PP-OCRv3 English Rec',
       'ocr_ko' => 'PaddlePaddle PP-OCRv1 Mobile v2.0 Korean Rec',
@@ -85,72 +85,12 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
   }
 
   Future<void> _editCustomEndpoint() async {
-    final controller =
-        TextEditingController(text: TranslationModelStore.hfEndpoint);
-    String? errorText;
     final saved = await showBlurredDialog<String>(
       context: context,
-      builder: (dialogCtx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('自定义 HuggingFace 镜像地址'),
-          content: SizedBox(
-            width: 420,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: controller,
-                  autofocus: true,
-                  decoration: InputDecoration(
-                    labelText: '镜像地址',
-                    hintText: 'https://hf-mirror.com',
-                    errorText: errorText,
-                    border: const OutlineInputBorder(),
-                  ),
-                  onChanged: (_) {
-                    if (errorText != null) {
-                      setDialogState(() => errorText = null);
-                    }
-                  },
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '将自动替换内置模型链接中的 {hf} 占位符。',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(dialogCtx).pop('https://huggingface.co'),
-              child: const Text('恢复官方'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(dialogCtx).pop(),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final input = controller.text.trim();
-                if (!TranslationSources.isValidUrl(input)) {
-                  setDialogState(() => errorText = '请输入有效的 http/https 地址');
-                  return;
-                }
-                Navigator.of(dialogCtx).pop(input);
-              },
-              child: const Text('保存'),
-            ),
-          ],
-        ),
+      builder: (_) => _CustomHfEndpointDialog(
+        initialUrl: TranslationModelStore.hfEndpoint,
       ),
     );
-    controller.dispose();
     if (saved != null && mounted) {
       TranslationModelStore.setHfEndpoint(saved);
       _showMessage('已更新模型下载源');
@@ -172,9 +112,13 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
 
   @override
   Widget build(BuildContext context) {
-    var requiredIds = TranslationModels.requiredFor(
-      widget.sourceLang ?? TranslationConfig.global.sourceLang,
-    ).map((c) => c.id).toSet();
+    final activeLang = widget.sourceLang ?? TranslationConfig.global.sourceLang;
+    final missingComponents = TranslationModels.missingFor(activeLang);
+    final anyMissingDownloading = missingComponents.any(
+      (c) => TranslationModelStore.instance.stateOf(c).downloading,
+    );
+    var requiredIds =
+        TranslationModels.requiredFor(activeLang).map((c) => c.id).toSet();
     final endpointIdx = _selectedEndpointIndex();
     final currentEndpoint = TranslationModelStore.hfEndpoint;
 
@@ -182,6 +126,80 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
       body: SmoothCustomScrollView(
         slivers: [
           SliverAppbar(title: Text("翻译模型".tl)),
+          if (missingComponents.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .tertiaryContainer
+                      .withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: Theme.of(context).colorScheme.tertiary.withValues(
+                          alpha: 0.4,
+                        ),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 18,
+                          color: Theme.of(context).colorScheme.tertiary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '缺少 ${missingComponents.length} 个必需的 OCR 模型（自动切换 HF / hf-mirror / ModelScope 镜像）',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      missingComponents
+                          .map((c) => _componentName(c.id))
+                          .join('、'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      onPressed: anyMissingDownloading
+                          ? null
+                          : () => unawaited(
+                                TranslationModelStore.instance
+                                    .downloadMissingFor(activeLang),
+                              ),
+                      icon: anyMissingDownloading
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.download_rounded, size: 18),
+                      label: Text(
+                        anyMissingDownloading
+                            ? '正在下载 OCR 模型…'
+                            : '一键下载缺失的 OCR 模型',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ).toSliver(),
           SelectSetting(
             leading: const Icon(Icons.cloud_download_outlined),
             title: "模型下载源".tl,
@@ -345,6 +363,93 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
   }
 }
 
+class _CustomHfEndpointDialog extends StatefulWidget {
+  const _CustomHfEndpointDialog({required this.initialUrl});
+
+  final String initialUrl;
+
+  @override
+  State<_CustomHfEndpointDialog> createState() =>
+      _CustomHfEndpointDialogState();
+}
+
+class _CustomHfEndpointDialogState extends State<_CustomHfEndpointDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('自定义 HuggingFace 镜像地址'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: '镜像地址',
+                hintText: 'https://hf-mirror.com',
+                errorText: _errorText,
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: (_) {
+                if (_errorText != null) {
+                  setState(() => _errorText = null);
+                }
+              },
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '将自动替换内置模型链接中的 {hf} 占位符。',
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop('https://huggingface.co'),
+          child: const Text('恢复官方'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final input = _controller.text.trim();
+            if (!TranslationSources.isValidUrl(input)) {
+              setState(() => _errorText = '请输入有效的 http/https 地址');
+              return;
+            }
+            Navigator.of(context).pop(input);
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
 class _ModelComponentConfigDialog extends StatefulWidget {
   const _ModelComponentConfigDialog({
     required this.component,
@@ -397,13 +502,12 @@ class _ModelComponentConfigDialogState
     setState(() => _importing = true);
     try {
       final isOnnx = file.name.toLowerCase().endsWith('.onnx');
-      final picked = await FilePicker.platform.pickFiles(
-        dialogTitle: '导入本地文件：${file.name}',
-        type: FileType.custom,
+      final path = await pickFileAdaptive(
+        context,
+        title: '导入本地文件：${file.name}',
         allowedExtensions: isOnnx ? const ['onnx'] : const ['txt', 'json'],
       );
-      final path = picked?.files.single.path;
-      if (path == null || path.isEmpty) return;
+      if (!mounted || path == null || path.isEmpty) return;
       await TranslationModelStore.instance
           .importLocalFile(widget.component, file, path);
       if (!mounted) return;
@@ -478,7 +582,8 @@ class _ModelComponentConfigDialogState
             children: [
               Text(
                 widget.architecture,
-                style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant),
+                style:
+                    TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant),
               ),
               const SizedBox(height: 12),
               for (final file in widget.component.files) ...[
@@ -538,7 +643,8 @@ class _ModelComponentConfigDialogState
                 ),
               ),
               if (exists)
-                Icon(Icons.check_circle_rounded, size: 16, color: colors.primary),
+                Icon(Icons.check_circle_rounded,
+                    size: 16, color: colors.primary),
               const SizedBox(width: 6),
               TextButton.icon(
                 onPressed: _importing ? null : () => _importLocal(file),
@@ -555,7 +661,8 @@ class _ModelComponentConfigDialogState
                   defaultUrl,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant),
+                  style:
+                      TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant),
                 ),
               ),
               IconButton(

@@ -50,6 +50,12 @@ class BlockingKeywordPageLogic extends StateController {
     appdata.writeData();
     update();
   }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
 }
 
 class BlockingKeywordPage extends StatefulWidget {
@@ -79,6 +85,7 @@ class _BlockingKeywordPageState extends State<BlockingKeywordPage>
   @override
   void dispose() {
     _tabController.dispose();
+    logic.dispose();
     super.dispose();
   }
 
@@ -111,7 +118,7 @@ class _BlockingKeywordPageState extends State<BlockingKeywordPage>
                 ),
                 onEditingComplete: () {
                   logic.addKeyword();
-                  App.globalBack();
+                  Navigator.pop(dialogContext);
                 },
               ),
             ),
@@ -120,7 +127,7 @@ class _BlockingKeywordPageState extends State<BlockingKeywordPage>
                 child: Text("提交".tl),
                 onPressed: () {
                   logic.addKeyword();
-                  App.globalBack();
+                  Navigator.pop(dialogContext);
                 },
               )
             ],
@@ -134,10 +141,6 @@ class _BlockingKeywordPageState extends State<BlockingKeywordPage>
   Widget build(BuildContext context) {
     return StateBuilder<BlockingKeywordPageLogic>(
       builder: (logic) {
-        if (_tabController.index != logic.currentTab) {
-          _tabController.animateTo(logic.currentTab);
-        }
-
         final addButton = Tooltip(
           message: "添加".tl,
           child: IconButton(
@@ -166,7 +169,12 @@ class _BlockingKeywordPageState extends State<BlockingKeywordPage>
                 Tab(text: "通用".tl),
                 Tab(text: "禁漫天堂".tl),
               ],
-              onTap: logic.changeTab,
+              onTap: (index) {
+                logic.changeTab(index);
+                if (_tabController.index != index) {
+                  _tabController.animateTo(index);
+                }
+              },
             ),
           ),
           body: TabBarView(

@@ -272,6 +272,7 @@ class _ChapterCommentsManagerPageState extends State<ChapterCommentsManagerPage>
     var totalFiles = allComments.length;
     var totalSize = allComments.fold(0, (sum, c) => sum + (c['fileSize'] as int? ?? 0));
 
+    if (!mounted) return;
     setState(() {
       _comics = comics;
       _totalFiles = totalFiles;
@@ -694,14 +695,11 @@ class _ChapterCommentsListPageState extends State<_ChapterCommentsListPage> {
       widget.comic.comicId,
       chapter.epId,
     );
-    if (newState != false || mounted) {
-      setState(() {
-        chapter.isLocked = newState;
-      });
-      if (mounted) {
-        context.showMessage(message: newState ? "已锁定，禁止联网更新".tl : "已解锁，允许联网更新".tl);
-      }
-    }
+    if (!mounted) return;
+    setState(() {
+      chapter.isLocked = newState;
+    });
+    context.showMessage(message: newState ? "已锁定，禁止联网更新".tl : "已解锁，允许联网更新".tl);
   }
 
   String _formatSize(int bytes) {
@@ -740,18 +738,15 @@ class _ChapterCommentsListPageState extends State<_ChapterCommentsListPage> {
         widget.comic.comicId,
         chapter.epId,
       );
+      if (!mounted) return;
       if (success) {
         setState(() {
           _allChapters.remove(chapter);
           _rebuildChapterView();
         });
-        if (mounted) {
-          context.showMessage(message: "删除成功".tl);
-        }
+        context.showMessage(message: "删除成功".tl);
       } else {
-        if (mounted) {
-          context.showMessage(message: "删除失败".tl);
-        }
+        context.showMessage(message: "删除失败".tl);
       }
     }
   }
@@ -968,7 +963,10 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
   @override
   void initState() {
     super.initState();
-    _comments = widget.comments.map((c) => Map<String, dynamic>.from(c as Map)).toList();
+    _comments = widget.comments
+        .whereType<Map>()
+        .map((c) => Map<String, dynamic>.from(c))
+        .toList();
   }
 
   void _showCommentOptions(Map<String, dynamic> comment, int index) {
@@ -1002,59 +1000,25 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
   }
 
   void _editComment(Map<String, dynamic> comment) {
-    var controller = TextEditingController(text: comment['content'] as String? ?? '');
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text("编辑评论".tl),
-        content: TextField(
-          controller: controller,
-          maxLines: 5,
-          decoration: InputDecoration(
-            hintText: "输入评论内容".tl,
-            border: const OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text("取消".tl),
-          ),
-          TextButton(
-            onPressed: () async {
-              var newContent = controller.text.trim();
-              if (newContent.isEmpty) {
-                context.showMessage(message: "评论内容不能为空".tl);
-                return;
-              }
-              
-              var updatedComment = Map<String, dynamic>.from(comment);
-              updatedComment['content'] = newContent;
-              
-              var success = await ChapterCommentsStorage.updateComment(
-                widget.sourceKey,
-                widget.comicId,
-                widget.epId,
-                comment['id'] as String,
-                updatedComment,
-              );
-              if (!mounted) return;
-              if (success) {
-                final current = _comments.indexOf(comment);
-                if (current >= 0) {
-                  setState(() => _comments[current] = updatedComment);
-                }
-                if (context.mounted && ModalRoute.of(context)?.isCurrent == true) {
-                  Navigator.pop(context);
-                }
-                this.context.showMessage(message: "编辑成功".tl);
-              } else {
-                this.context.showMessage(message: "编辑失败".tl);
-              }
-            },
-            child: Text("保存".tl),
-          ),
-        ],
+      builder: (_) => _EditChapterCommentDialog(
+        sourceKey: widget.sourceKey,
+        comicId: widget.comicId,
+        epId: widget.epId,
+        comment: comment,
+        onUpdated: (updatedComment) {
+          if (!mounted) return;
+          final current = _comments.indexOf(comment);
+          if (current >= 0) {
+            setState(() => _comments[current] = updatedComment);
+          }
+          context.showMessage(message: "编辑成功".tl);
+        },
+        onFailed: () {
+          if (!mounted) return;
+          context.showMessage(message: "编辑失败".tl);
+        },
       ),
     );
   }
@@ -1079,16 +1043,23 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
     );
 
     if (confirmed == true) {
+      final commentId = comment['id'] as String?;
+      if (commentId == null) {
+        if (mounted) {
+          context.showMessage(message: "删除失败".tl);
+        }
+        return;
+      }
       var success = await ChapterCommentsStorage.deleteSingleComment(
         widget.sourceKey,
         widget.comicId,
         widget.epId,
-        comment['id'] as String,
+        commentId,
       );
       
       if (success && mounted) {
         setState(() {
-          _comments.removeAt(index);
+          _comments.remove(comment);
         });
         context.showMessage(message: "删除成功".tl);
         // 标记有数据变化，返回时通知上级页面刷新
@@ -1144,7 +1115,13 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
                                 radius: 16,
                                 backgroundColor: Theme.of(context).colorScheme.primaryContainer,
                                 child: Text(
-                                  (comment['userName'] as String? ?? "?").substring(0, 1).toUpperCase(),
+                                  () {
+                                    final userName =
+                                        comment['userName'] as String? ?? "?";
+                                    return userName.isNotEmpty
+                                        ? userName.substring(0, 1).toUpperCase()
+                                        : "?";
+                                  }(),
                                   style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onPrimaryContainer),
                                 ),
                               ),
@@ -1164,7 +1141,8 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
                           ),
                           const SizedBox(height: 8),
                           Text(comment['content'] as String? ?? ""),
-                          if (comment['replyCount'] != null && (comment['replyCount'] as num) > 0)
+                          if (comment['replyCount'] is num &&
+                              (comment['replyCount'] as num) > 0)
                             Padding(
                               padding: const EdgeInsets.only(top: 8),
                               child: Text(
@@ -1179,6 +1157,99 @@ class _ChapterCommentsDetailPageState extends State<_ChapterCommentsDetailPage> 
                 );
               },
             ),
+    );
+  }
+}
+
+class _EditChapterCommentDialog extends StatefulWidget {
+  const _EditChapterCommentDialog({
+    required this.sourceKey,
+    required this.comicId,
+    required this.epId,
+    required this.comment,
+    required this.onUpdated,
+    required this.onFailed,
+  });
+
+  final String sourceKey;
+  final String comicId;
+  final String epId;
+  final Map<String, dynamic> comment;
+  final ValueChanged<Map<String, dynamic>> onUpdated;
+  final VoidCallback onFailed;
+
+  @override
+  State<_EditChapterCommentDialog> createState() =>
+      _EditChapterCommentDialogState();
+}
+
+class _EditChapterCommentDialogState extends State<_EditChapterCommentDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller =
+        TextEditingController(text: widget.comment['content'] as String? ?? '');
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text("编辑评论".tl),
+      content: TextField(
+        controller: _controller,
+        maxLines: 5,
+        decoration: InputDecoration(
+          hintText: "输入评论内容".tl,
+          border: const OutlineInputBorder(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text("取消".tl),
+        ),
+        TextButton(
+          onPressed: () async {
+            final newContent = _controller.text.trim();
+            if (newContent.isEmpty) {
+              context.showMessage(message: "评论内容不能为空".tl);
+              return;
+            }
+            final updatedComment = Map<String, dynamic>.from(widget.comment);
+            updatedComment['content'] = newContent;
+            final id = widget.comment['id'] as String?;
+            if (id == null) {
+              widget.onFailed();
+              return;
+            }
+            final success = await ChapterCommentsStorage.updateComment(
+              widget.sourceKey,
+              widget.comicId,
+              widget.epId,
+              id,
+              updatedComment,
+            );
+            if (!mounted) return;
+            if (success) {
+              if (context.mounted && ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.pop(context);
+              }
+              widget.onUpdated(updatedComment);
+            } else {
+              widget.onFailed();
+            }
+          },
+          child: Text("保存".tl),
+        ),
+      ],
     );
   }
 }

@@ -1,13 +1,14 @@
 import 'package:pica_comic/embedded/library.dart' show Library, Catalog;
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/base.dart' show appdata;
 import 'package:pica_comic/main.dart' show MyApp;
 import 'package:pica_comic/pages/welcome_page.dart';
 
 import 'suwayomi_data_storage_page.dart' show pickSuwayomiDownloadsDirectory;
+import 'gamepad_console.dart';
+import 'gamepad_file_browser.dart';
 import 'suwayomi_kosync_page.dart';
 import 'suwayomi_models.dart';
 import 'suwayomi_nav_order_dialog.dart';
@@ -16,6 +17,7 @@ import 'suwayomi_server_settings_page.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_tracker_page.dart';
 import 'suwayomi_win_notify.dart';
+import 'xbox_gamepad_service.dart';
 
 class EmbeddedSettingsBridge {
   static Library? library;
@@ -93,7 +95,9 @@ abstract class _SettingsSectionState<T extends StatefulWidget>
     super.dispose();
   }
 
-  void serviceChanged() => setState(() {});
+  void serviceChanged() {
+    if (mounted) setState(() {});
+  }
 
   void notify(String message) {
     if (!mounted) return;
@@ -195,12 +199,11 @@ class _SuwayomiBackendSyncSettingsSectionState
   }
 
   Future<void> _pickJar() => run('选择 JAR 失败', () async {
-        final result = await FilePicker.platform.pickFiles(
-          dialogTitle: '选择本地 Suwayomi-Server JAR',
-          type: FileType.custom,
-          allowedExtensions: ['jar'],
+        final path = await pickFileAdaptive(
+          context,
+          title: '选择本地 Suwayomi-Server JAR',
+          allowedExtensions: const ['jar'],
         );
-        final path = result?.files.single.path;
         if (mounted && path != null && path.isNotEmpty) _jar.text = path;
       });
 
@@ -210,15 +213,19 @@ class _SuwayomiBackendSyncSettingsSectionState
         }
         final client = service.client;
         final url = await client.createBackupUrl();
-        if (!mounted) return;
-        final path = await FilePicker.platform.saveFile(
-          dialogTitle: '导出 Yomihime 备份',
+        if (!mounted || !identical(client, service.client)) return;
+        final path = await saveFileAdaptive(
+          context,
+          title: '导出 Yomihime 备份',
           fileName: 'yomihime_${DateTime.now().millisecondsSinceEpoch}.tachibk',
-          type: FileType.custom,
-          allowedExtensions: ['tachibk', 'gz'],
+          allowedExtensions: const ['tachibk', 'gz'],
         );
-        if (path == null || path.isEmpty) return;
+        if (path == null || path.isEmpty || !mounted) return;
+        if (!identical(client, service.client)) {
+          throw StateError('服务器连接已切换，请重新导出备份。');
+        }
         await client.downloadBackupFile(url, path);
+        if (!mounted) return;
         notify('备份已导出到：$path');
       });
 
@@ -227,13 +234,12 @@ class _SuwayomiBackendSyncSettingsSectionState
           throw StateError(SuwayomiService.embeddedModeDisabledMessage);
         }
         final client = service.client;
-        final result = await FilePicker.platform.pickFiles(
-          dialogTitle: '导入恢复备份',
-          type: FileType.custom,
-          allowedExtensions: ['tachibk', 'gz'],
+        final path = await pickFileAdaptive(
+          context,
+          title: '导入恢复备份',
+          allowedExtensions: const ['tachibk', 'gz'],
         );
-        final path = result?.files.single.path;
-        if (path == null || path.isEmpty) return;
+        if (path == null || path.isEmpty || !mounted) return;
         if (client != service.client) throw StateError('服务器连接已切换，请重新选择备份。');
         final message = await client.restoreBackupFile(path);
         if (client == service.client) {
@@ -244,6 +250,7 @@ class _SuwayomiBackendSyncSettingsSectionState
             service.refreshBrowse(),
           ]);
         }
+        if (!mounted) return;
         notify(message);
       });
 
@@ -357,7 +364,15 @@ class _SuwayomiBackendSyncSettingsSectionState
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const Divider(height: 24),
-        if (!isLoopback)
+        if (service.isEmbeddedMode)
+          Text(
+            SuwayomiService.embeddedModeDisabledMessage,
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: cs.onSurfaceVariant),
+          )
+        else if (!isLoopback)
           Text(
             '当前为远程服务器地址，无需本地 Suwayomi-Server JAR 或 Java 运行环境。',
             style: Theme.of(context)
@@ -607,8 +622,29 @@ class SuwayomiLibraryBrowseSettingsSection extends StatefulWidget {
 
 class _SuwayomiLibraryBrowseSettingsSectionState
     extends _SettingsSectionState<SuwayomiLibraryBrowseSettingsSection> {
+  Widget _switchRow({
+    required String title,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) {
+    if (XboxGamepadService.instance.console.value) {
+      return PadSwitchRow(
+        title: title,
+        value: value,
+        onChanged: onChanged,
+      );
+    }
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(title),
+      value: value,
+      onChanged: onChanged,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final console = XboxGamepadService.instance.console.value;
     final isEmbedded = service.isEmbeddedMode;
     final categories = {
       for (final c in service.categories)
@@ -621,41 +657,35 @@ class _SuwayomiLibraryBrowseSettingsSectionState
         title: '浏览与书架行为',
         icon: Icons.explore_outlined,
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('隐藏「订阅」标签页'),
+          _switchRow(
+            title: '隐藏「订阅」标签页',
             value: service.browseHideFeedTab,
             onChanged: (value) => service.setBrowseHideFeedTab(value),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('将「订阅」设为浏览默认第一标签'),
+          _switchRow(
+            title: '将「订阅」设为浏览默认第一标签',
             value: service.browseFeedTabFirst,
             onChanged: service.browseHideFeedTab
                 ? null
                 : (value) => service.setBrowseFeedTabFirst(value),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('图源与聚合搜索中隐藏已在书架的作品'),
+          _switchRow(
+            title: '图源与聚合搜索中隐藏已在书架的作品',
             value: service.browseHideInLibrarySources,
             onChanged: (value) => service.setBrowseHideInLibrarySources(value),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('图源浏览默认展开筛选'),
+          _switchRow(
+            title: '图源浏览默认展开筛选',
             value: service.expandSearchFiltersDefault,
             onChanged: service.setExpandSearchFiltersDefault,
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('漫画详情页显示相关推荐'),
+          _switchRow(
+            title: '漫画详情页显示相关推荐',
             value: service.browseShowRecommendations,
             onChanged: (value) => service.setBrowseShowRecommendations(value),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('显示书架顶部继续阅读栏'),
+          _switchRow(
+            title: '显示书架顶部继续阅读栏',
             value: service.showContinueReadingStrip,
             onChanged: service.setShowContinueReadingStrip,
           ),
@@ -668,13 +698,36 @@ class _SuwayomiLibraryBrowseSettingsSectionState
                           library.hiddenCategoriesUnlocked ||
                           library.categoryMeta(name)['isHidden'] != true)
                       .toList();
+                  final current = names.contains(library.defaultCategory)
+                      ? library.defaultCategory
+                      : '';
+                  if (console) {
+                    return PadActionRow(
+                      icon: Icons.folder_special_outlined,
+                      title: '添加到书架的默认分类',
+                      trailingText: current.isEmpty ? '默认' : current,
+                      onTap: () async {
+                        final chosen = await showPadChoiceDialog<String>(
+                          context: context,
+                          title: '添加到书架的默认分类',
+                          current: current,
+                          options: [
+                            const (value: '', label: '默认', subtitle: null),
+                            for (final name in names)
+                              (value: name, label: name, subtitle: null),
+                          ],
+                        );
+                        if (chosen != null) {
+                          library.setDefaultCategory(chosen);
+                        }
+                      },
+                    );
+                  }
                   return ListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('添加到书架的默认分类'),
                       trailing: DropdownButton<String>(
-                          value: names.contains(library.defaultCategory)
-                              ? library.defaultCategory
-                              : '',
+                          value: current,
                           items: [
                             const DropdownMenuItem(
                                 value: '', child: Text('默认')),
@@ -688,54 +741,113 @@ class _SuwayomiLibraryBrowseSettingsSectionState
           if (isEmbedded && library != null)
             ListenableBuilder(
                 listenable: library,
-                builder: (_, __) => ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('书架网格列数'),
-                    trailing: DropdownButton<int>(
-                        value: library.gridColumns,
-                        items: [
-                          const DropdownMenuItem(value: 0, child: Text('自动')),
-                          for (var i = 1; i <= 10; i++)
-                            DropdownMenuItem(value: i, child: Text('$i 列'))
-                        ],
-                        onChanged: (value) {
-                          if (value != null) {
-                            library.setGridColumns(value);
-                          }
-                        }))),
+                builder: (_, __) {
+                  if (console) {
+                    final current = library.gridColumns;
+                    return PadActionRow(
+                      icon: Icons.grid_view_outlined,
+                      title: '书架网格列数',
+                      trailingText: current == 0 ? '自动' : '$current 列',
+                      onTap: () async {
+                        final chosen = await showPadChoiceDialog<int>(
+                          context: context,
+                          title: '书架网格列数',
+                          current: current,
+                          options: [
+                            const (value: 0, label: '自动', subtitle: null),
+                            for (var i = 1; i <= 10; i++)
+                              (value: i, label: '$i 列', subtitle: null),
+                          ],
+                        );
+                        if (chosen != null) {
+                          library.setGridColumns(chosen);
+                        }
+                      },
+                    );
+                  }
+                  return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('书架网格列数'),
+                      trailing: DropdownButton<int>(
+                          value: library.gridColumns,
+                          items: [
+                            const DropdownMenuItem(
+                                value: 0, child: Text('自动')),
+                            for (var i = 1; i <= 10; i++)
+                              DropdownMenuItem(value: i, child: Text('$i 列'))
+                          ],
+                          onChanged: (value) {
+                            if (value != null) {
+                              library.setGridColumns(value);
+                            }
+                          }));
+                }),
           if (!isEmbedded)
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('添加到书架的默认分类'),
-              trailing: DropdownButton<int?>(
-                value: categories.containsKey(defaultCategoryId)
+            if (console)
+              Builder(builder: (context) {
+                final currentId = categories.containsKey(defaultCategoryId)
                     ? defaultCategoryId
-                    : null,
-                underline: const SizedBox.shrink(),
-                items: [
-                  const DropdownMenuItem<int?>(
-                    value: null,
-                    child: Text('默认'),
-                  ),
-                  for (final category in categories.values)
-                    DropdownMenuItem<int?>(
-                      value: category.id,
-                      child: Text(category.name),
+                    : null;
+                final currentLabel =
+                    currentId == null ? '默认' : categories[currentId]!.name;
+                return PadActionRow(
+                  icon: Icons.folder_special_outlined,
+                  title: '添加到书架的默认分类',
+                  trailingText: currentLabel,
+                  onTap: () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: '添加到书架的默认分类',
+                      current: currentId ?? -1,
+                      options: [
+                        const (value: -1, label: '默认', subtitle: null),
+                        for (final category in categories.values)
+                          (
+                            value: category.id,
+                            label: category.name,
+                            subtitle: null,
+                          ),
+                      ],
+                    );
+                    if (chosen != null) {
+                      service.setLibraryDefaultCategoryId(
+                        chosen == -1 ? null : chosen,
+                      );
+                    }
+                  },
+                );
+              })
+            else
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('添加到书架的默认分类'),
+                trailing: DropdownButton<int?>(
+                  value: categories.containsKey(defaultCategoryId)
+                      ? defaultCategoryId
+                      : null,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    const DropdownMenuItem<int?>(
+                      value: null,
+                      child: Text('默认'),
                     ),
-                ],
-                onChanged: (value) =>
-                    service.setLibraryDefaultCategoryId(value),
+                    for (final category in categories.values)
+                      DropdownMenuItem<int?>(
+                        value: category.id,
+                        child: Text(category.name),
+                      ),
+                  ],
+                  onChanged: (value) =>
+                      service.setLibraryDefaultCategoryId(value),
+                ),
               ),
-            ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('添加到书架时自动拉取章节与元数据'),
+          _switchRow(
+            title: '添加到书架时自动拉取章节与元数据',
             value: service.libraryAutoFetchOnAdd,
             onChanged: (value) => service.setLibraryAutoFetchOnAdd(value),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('按分类独立记住书架排序'),
+          _switchRow(
+            title: '按分类独立记住书架排序',
             value: service.libraryPerCategorySort,
             onChanged: (value) => service.setLibraryPerCategorySort(value),
           ),
@@ -822,6 +934,60 @@ class _SuwayomiTrackingSettingsSectionState
       );
     }
 
+    final console = XboxGamepadService.instance.console.value;
+    final trackingEnabled = service.trackingSyncEnabled;
+    if (console) {
+      return section([
+        PadActionRow(
+          icon: Icons.track_changes_outlined,
+          title: '追踪器账号',
+          subtitle: isEmbedded
+              ? '管理内置书架第三方追踪平台，同步阅读进度与评分'
+              : '登录第三方追踪平台，同步阅读进度与评分',
+          trailingText: '管理账号',
+          onTap: isEmbedded || enabled ? openTrackers : null,
+        ),
+        const SizedBox(height: 8),
+        PadSwitchRow(
+          icon: Icons.sync_rounded,
+          title: '启用追踪与同步',
+          subtitle: '关闭时添加到书架不会弹出追踪与同步窗口，也不会自动同步阅读进度',
+          value: trackingEnabled,
+          onChanged: service.setTrackingSyncEnabled,
+        ),
+        PadSwitchRow(
+          title: '添加到书架时自动打开进度记录菜单',
+          value: service.trackAutoOpenOnAdd,
+          onChanged: trackingEnabled
+              ? (value) => service.setTrackAutoOpenOnAdd(value)
+              : null,
+        ),
+        PadSwitchRow(
+          title: '阅读后自动同步进度',
+          value: service.trackAutoSyncAfterRead,
+          onChanged: trackingEnabled
+              ? (value) => service.setTrackAutoSyncAfterRead(value)
+              : null,
+        ),
+        PadSwitchRow(
+          title: '标记为已读时同步章节进度',
+          value: service.trackSyncOnManualRead,
+          onChanged: trackingEnabled
+              ? (value) => service.setTrackSyncOnManualRead(value)
+              : null,
+        ),
+        const SizedBox(height: 8),
+        PadActionRow(
+          icon: Icons.sync_outlined,
+          title: 'KOReader 同步',
+          subtitle: isEmbedded
+              ? '打开内置书架 KOReader 同步账号与策略设置'
+              : '管理同步账号与阅读进度同步策略',
+          onTap: isEmbedded || enabled ? openKoSync : null,
+        ),
+      ]);
+    }
+
     return section([
       _SettingsActionCard(
         icon: Icons.track_changes_outlined,
@@ -841,21 +1007,34 @@ class _SuwayomiTrackingSettingsSectionState
         children: [
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
+            title: const Text('启用追踪与同步'),
+            subtitle: const Text('关闭时添加到书架不会弹出追踪与同步窗口，也不会自动同步阅读进度'),
+            value: trackingEnabled,
+            onChanged: service.setTrackingSyncEnabled,
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
             title: const Text('添加到书架时自动打开进度记录菜单'),
             value: service.trackAutoOpenOnAdd,
-            onChanged: (value) => service.setTrackAutoOpenOnAdd(value),
+            onChanged: trackingEnabled
+                ? (value) => service.setTrackAutoOpenOnAdd(value)
+                : null,
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('阅读后自动同步进度'),
             value: service.trackAutoSyncAfterRead,
-            onChanged: (value) => service.setTrackAutoSyncAfterRead(value),
+            onChanged: trackingEnabled
+                ? (value) => service.setTrackAutoSyncAfterRead(value)
+                : null,
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('标记为已读时同步章节进度'),
             value: service.trackSyncOnManualRead,
-            onChanged: (value) => service.setTrackSyncOnManualRead(value),
+            onChanged: trackingEnabled
+                ? (value) => service.setTrackSyncOnManualRead(value)
+                : null,
           ),
         ],
       ),
@@ -902,8 +1081,32 @@ class _SuwayomiDownloadUpdateSettingsSectionState
         () => pickSuwayomiDownloadsDirectory(context, service, notify),
       );
 
+  Widget _switchRow({
+    required String title,
+    String? subtitle,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) {
+    if (XboxGamepadService.instance.console.value) {
+      return PadSwitchRow(
+        title: title,
+        subtitle: subtitle,
+        value: value,
+        onChanged: onChanged,
+      );
+    }
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(title),
+      subtitle: subtitle == null ? null : Text(subtitle),
+      value: value,
+      onChanged: onChanged,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final console = XboxGamepadService.instance.console.value;
     final isEmbedded = service.isEmbeddedMode;
     final path = isEmbedded ? '' : service.effectiveDownloadsPath;
     final enabled = !busy && !isEmbedded && service.status.connected;
@@ -973,10 +1176,9 @@ class _SuwayomiDownloadUpdateSettingsSectionState
                   ),
               ],
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('下载为 CBZ 压缩包'),
-              subtitle: const Text('关闭时按文件夹保存图片'),
+            _switchRow(
+              title: '下载为 CBZ 压缩包',
+              subtitle: '关闭时按文件夹保存图片',
               value: service.backendDownloadAsCbz,
               onChanged: enabled
                   ? (value) => run(
@@ -1004,61 +1206,132 @@ class _SuwayomiDownloadUpdateSettingsSectionState
           title: '下载自动化',
           icon: Icons.downloading_outlined,
           children: [
-            Text('读完自动删除已下载章节', style: Theme.of(context).textTheme.bodyMedium),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                for (final (value, label) in const [
+            if (console)
+              Builder(builder: (context) {
+                const modes = [
                   (0, '关闭'),
                   (1, '读完当前话即删'),
                   (2, '保留最近 1 话'),
                   (3, '保留最近 2 话'),
-                ])
-                  ChoiceChip(
-                    label: Text(label),
-                    selected: service.downloadAutoDeleteMode == value,
-                    onSelected: (_) => service.setDownloadAutoDeleteMode(value),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('手动标记为已读后删除'),
+                ];
+                final currentLabel = modes
+                        .where((e) => e.$1 == service.downloadAutoDeleteMode)
+                        .firstOrNull
+                        ?.$2 ??
+                    '关闭';
+                return PadActionRow(
+                  icon: Icons.auto_delete_outlined,
+                  title: '读完自动删除已下载章节',
+                  trailingText: currentLabel,
+                  onTap: () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: '读完自动删除已下载章节',
+                      current: service.downloadAutoDeleteMode,
+                      options: [
+                        for (final (v, label) in modes)
+                          (value: v, label: label, subtitle: null),
+                      ],
+                    );
+                    if (chosen != null) {
+                      service.setDownloadAutoDeleteMode(chosen);
+                    }
+                  },
+                );
+              })
+            else ...[
+              Text('读完自动删除已下载章节', style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final (value, label) in const [
+                    (0, '关闭'),
+                    (1, '读完当前话即删'),
+                    (2, '保留最近 1 话'),
+                    (3, '保留最近 2 话'),
+                  ])
+                    ChoiceChip(
+                      label: Text(label),
+                      selected: service.downloadAutoDeleteMode == value,
+                      onSelected: (_) =>
+                          service.setDownloadAutoDeleteMode(value),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
+            _switchRow(
+              title: '手动标记为已读后删除',
               value: service.downloadDeleteOnManualRead,
               onChanged: (value) =>
                   service.setDownloadDeleteOnManualRead(value),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('允许删除添加了书签的章节'),
+            _switchRow(
+              title: '允许删除添加了书签的章节',
               value: service.downloadAllowDeleteBookmarked,
               onChanged: (value) =>
                   service.setDownloadAllowDeleteBookmarked(value),
             ),
-            const SizedBox(height: 8),
-            Text('阅读时预先下载下一话', style: Theme.of(context).textTheme.bodyMedium),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                for (final (value, label) in const [
+            if (console)
+              Builder(builder: (context) {
+                const counts = [
                   (0, '关闭'),
                   (1, '1 话'),
                   (2, '2 话'),
                   (3, '3 话'),
                   (5, '5 话'),
-                ])
-                  ChoiceChip(
-                    label: Text(label),
-                    selected: service.downloadReadAheadCount == value,
-                    onSelected: (_) => service.setDownloadReadAheadCount(value),
-                  ),
-              ],
-            ),
+                ];
+                final currentLabel = counts
+                        .where((e) => e.$1 == service.downloadReadAheadCount)
+                        .firstOrNull
+                        ?.$2 ??
+                    '关闭';
+                return PadActionRow(
+                  icon: Icons.downloading_outlined,
+                  title: '阅读时预先下载下一话',
+                  trailingText: currentLabel,
+                  onTap: () async {
+                    final chosen = await showPadChoiceDialog<int>(
+                      context: context,
+                      title: '阅读时预先下载下一话',
+                      current: service.downloadReadAheadCount,
+                      options: [
+                        for (final (v, label) in counts)
+                          (value: v, label: label, subtitle: null),
+                      ],
+                    );
+                    if (chosen != null) {
+                      service.setDownloadReadAheadCount(chosen);
+                    }
+                  },
+                );
+              })
+            else ...[
+              const SizedBox(height: 8),
+              Text('阅读时预先下载下一话', style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final (value, label) in const [
+                    (0, '关闭'),
+                    (1, '1 话'),
+                    (2, '2 话'),
+                    (3, '3 话'),
+                    (5, '5 话'),
+                  ])
+                    ChoiceChip(
+                      label: Text(label),
+                      selected: service.downloadReadAheadCount == value,
+                      onSelected: (_) =>
+                          service.setDownloadReadAheadCount(value),
+                    ),
+                ],
+              ),
+            ],
           ],
         ),
       const SizedBox(height: 12),
@@ -1082,17 +1355,15 @@ class _SuwayomiDownloadUpdateSettingsSectionState
           title: '系统通知',
           icon: Icons.notifications_outlined,
           children: [
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Windows 原生更新通知'),
-              subtitle: const Text('书架检查更新完成后发送系统通知'),
+            _switchRow(
+              title: 'Windows 原生更新通知',
+              subtitle: '书架检查更新完成后发送系统通知',
               value: service.enableUpdateNotifications,
               onChanged: (value) => service.setEnableUpdateNotifications(value),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('下载完成系统通知'),
-              subtitle: const Text('章节下载批次完成后发送 Windows 原生通知'),
+            _switchRow(
+              title: '下载完成系统通知',
+              subtitle: '章节下载批次完成后发送 Windows 原生通知',
               value: service.downloadNotifyOnComplete,
               onChanged: (value) => service.setDownloadNotifyOnComplete(value),
             ),
@@ -1276,61 +1547,118 @@ class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
                 ? '后端同步失败：${s.lastDownloadPathPolicySyncError}'
                 : '已同步到后端（仅影响新下载）';
 
+    final console = XboxGamepadService.instance.console.value;
+    Widget switchRow({
+      required String title,
+      required String subtitle,
+      required bool value,
+      required ValueChanged<bool>? onChanged,
+    }) {
+      if (console) {
+        return PadSwitchRow(
+          title: title,
+          subtitle: subtitle,
+          value: value,
+          onChanged: onChanged,
+        );
+      }
+      return SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(title),
+        subtitle: Text(subtitle),
+        value: value,
+        onChanged: onChanged,
+      );
+    }
+
     return _SettingsCard(
       title: '下载路径与命名规则',
       icon: Icons.drive_file_rename_outline,
       children: [
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('按来源/网站创建子文件夹'),
-          subtitle: Text(
-            usingCustom ? '已使用自定义路径模板，此开关暂被模板覆盖' : '关闭后不再按图源名称创建一级目录',
-          ),
+        switchRow(
+          title: '按来源/网站创建子文件夹',
+          subtitle:
+              usingCustom ? '已使用自定义路径模板，此开关暂被模板覆盖' : '关闭后不再按图源名称创建一级目录',
           value: s.downloadCreateSourceFolder,
           onChanged: usingCustom || _saving
               ? null
               : (v) => s.setDownloadPathPolicy(createSourceFolder: v),
         ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('按漫画名创建子文件夹'),
-          subtitle: Text(
-            usingCustom ? '已使用自定义路径模板，此开关暂被模板覆盖' : '关闭后将自动在章节名前拼接漫画名，防止重名覆盖',
-          ),
+        switchRow(
+          title: '按漫画名创建子文件夹',
+          subtitle: usingCustom
+              ? '已使用自定义路径模板，此开关暂被模板覆盖'
+              : '关闭后将自动在章节名前拼接漫画名，防止重名覆盖',
           value: s.downloadCreateMangaFolder,
           onChanged: usingCustom || _saving
               ? null
               : (v) => s.setDownloadPathPolicy(createMangaFolder: v),
         ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('自动生成 ComicInfo.xml 元数据'),
-          subtitle: const Text('关闭后下载文件夹或 CBZ 内仅保留漫画图片'),
+        switchRow(
+          title: '自动生成 ComicInfo.xml 元数据',
+          subtitle: '关闭后下载文件夹或 CBZ 内仅保留漫画图片',
           value: s.downloadIncludeComicInfo,
           onChanged: _saving
               ? null
               : (v) => s.setDownloadPathPolicy(includeComicInfo: v),
         ),
         const Divider(height: 20),
-        Text('常用路径模板', style: Theme.of(context).textTheme.bodyMedium),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          children: [
-            for (final (label, tpl) in _presets)
-              ChoiceChip(
-                label: Text(label),
-                selected: _templateCtrl.text.trim() == tpl,
-                onSelected: _saving
-                    ? null
-                    : (_) {
-                        setState(() => _templateCtrl.text = tpl);
-                        _saveTemplate(tpl);
-                      },
-              ),
-          ],
-        ),
+        if (console)
+          Builder(builder: (context) {
+            final current = _templateCtrl.text.trim();
+            final matchedLabel = _presets
+                    .where((e) => e.$2 == current)
+                    .firstOrNull
+                    ?.$1 ??
+                '自定义模板';
+            return PadActionRow(
+              icon: Icons.folder_copy_outlined,
+              title: '常用路径模板',
+              trailingText: matchedLabel,
+              onTap: _saving
+                  ? null
+                  : () async {
+                      final chosen = await showPadChoiceDialog<String>(
+                        context: context,
+                        title: '常用路径模板',
+                        current: current,
+                        options: [
+                          for (final (label, tpl) in _presets)
+                            (
+                              value: tpl,
+                              label: label,
+                              subtitle: tpl.isEmpty ? null : tpl,
+                            ),
+                        ],
+                      );
+                      if (chosen != null && mounted) {
+                        setState(() => _templateCtrl.text = chosen);
+                        await _saveTemplate(chosen);
+                      }
+                    },
+            );
+          })
+        else ...[
+          Text('常用路径模板', style: Theme.of(context).textTheme.bodyMedium),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final (label, tpl) in _presets)
+                ChoiceChip(
+                  label: Text(label),
+                  selected: _templateCtrl.text.trim() == tpl,
+                  onSelected: _saving
+                      ? null
+                      : (_) {
+                          setState(() => _templateCtrl.text = tpl);
+                          _saveTemplate(tpl);
+                        },
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 12),
         TextField(
           controller: _templateCtrl,

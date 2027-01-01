@@ -2,16 +2,63 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/foundation/windows_webview.dart'
+    show sanitizeWebViewProxy;
 import 'package:pica_comic/utils/extensions.dart';
 import '../base.dart';
 import '../foundation/app.dart';
 
+String? _cachedRuleJsonPath;
+DateTime? _cachedRuleJsonModified;
+int? _cachedRuleJsonSize;
+Map<String, dynamic>? _cachedRuleJson;
+
+Map<String, dynamic>? _readRuleJson() {
+  final path = "${App.dataPath}/rule.json";
+  try {
+    final file = File(path);
+    if (!file.existsSync()) {
+      _cachedRuleJsonPath = path;
+      _cachedRuleJsonModified = null;
+      _cachedRuleJsonSize = null;
+      _cachedRuleJson = null;
+      return null;
+    }
+    final modified = file.lastModifiedSync();
+    final size = file.lengthSync();
+    if (_cachedRuleJsonPath == path &&
+        _cachedRuleJsonModified == modified &&
+        _cachedRuleJsonSize == size &&
+        _cachedRuleJson != null) {
+      return _cachedRuleJson;
+    }
+    final decoded = const JsonDecoder().convert(file.readAsStringSync());
+    if (decoded is Map<String, dynamic>) {
+      _cachedRuleJsonPath = path;
+      _cachedRuleJsonModified = modified;
+      _cachedRuleJsonSize = size;
+      _cachedRuleJson = decoded;
+      return decoded;
+    }
+    return null;
+  } catch (e) {
+    Log.error("Network", "Failed to read rule.json: $e");
+    return null;
+  }
+}
+
 ///获取系统设置中的代理, 仅windows,安卓有效
 Future<String?> getProxy() async {
   if (appdata.settings[58] == "1") {
-    final file = File("${App.dataPath}/rule.json");
-    var json = const JsonDecoder().convert(file.readAsStringSync());
-    return "${InternetAddress.loopbackIPv4.address}:${json["port"]}";
+    final json = _readRuleJson();
+    final rawPort = json?["port"];
+    final parsedPort = rawPort is int
+        ? rawPort
+        : (rawPort is String ? int.tryParse(rawPort) : null);
+    if (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535) {
+      return "${InternetAddress.loopbackIPv4.address}:$parsedPort";
+    }
+    return null;
   }
 
   //手动设置的代理
@@ -33,26 +80,17 @@ Future<String?> getProxy() async {
   if (res == "No Proxy") return null;
   //windows上部分代理工具会将代理设置为http=127.0.0.1:8888;https=127.0.0.1:8888;ftp=127.0.0.1:7890的形式
   //下面的代码从中提取正确的代理地址
-  if (res.contains("https")) {
+  if (res.contains("https=")) {
     var proxies = res.split(";");
     for (String proxy in proxies) {
       proxy = proxy.removeAllBlank;
       if (proxy.startsWith('https=')) {
-        return proxy.substring(6);
+        return sanitizeWebViewProxy(proxy.substring(6));
       }
     }
   }
   // 执行最终检查
-  final RegExp regex = RegExp(
-    r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$',
-    caseSensitive: false,
-    multiLine: false,
-  );
-  if (!regex.hasMatch(res)) {
-    return null;
-  }
-
-  return res;
+  return sanitizeWebViewProxy(res);
 }
 
 ProxyHttpOverrides? proxyHttpOverrides;
@@ -115,13 +153,40 @@ class ProxyHttpOverrides extends HttpOverrides {
     client.idleTimeout = const Duration(seconds: 100);
     client.badCertificateCallback =
         (X509Certificate cert, String host, int port) {
-      if (appdata.settings[106] == "1") return true;
-      if (host.contains("cdn")) return true;
-      final ipv4RegExp = RegExp(
-          r'^((25[0-5]|2[0-4]\d|[0-1]?\d?\d)(\.(25[0-5]|2[0-4]\d|[0-1]?\d?\d)){3})$');
-      if (ipv4RegExp.hasMatch(host)) {
-        // 允许ip访问
+      if (appdata.settings.length <= 106 || appdata.settings[106] != "1") {
+        return false;
+      }
+      final rule = _readRuleJson();
+      if (rule == null) return false;
+      final lowerHost = host.toLowerCase();
+      final insecureHosts = rule['insecureHosts'];
+      if (insecureHosts is List &&
+          insecureHosts
+              .any((e) => e is String && e.toLowerCase() == lowerHost)) {
         return true;
+      }
+      if (appdata.settings[58] != "1") {
+        return false;
+      }
+      final sni = rule['sni'];
+      final sniSet = sni is List
+          ? sni.whereType<String>().map((e) => e.toLowerCase()).toSet()
+          : const <String>{};
+      if (sniSet.contains(lowerHost)) {
+        return true;
+      }
+      final ruleMap = rule['rule'];
+      if (ruleMap is Map) {
+        for (final entry in ruleMap.entries) {
+          final key = entry.key;
+          final val = entry.value;
+          if (key is String &&
+              sniSet.contains(key.toLowerCase()) &&
+              val is String &&
+              val.toLowerCase() == lowerHost) {
+            return true;
+          }
+        }
       }
       return false;
     };

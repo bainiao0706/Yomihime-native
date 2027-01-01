@@ -48,7 +48,8 @@ String _resolveSaveFileName(String rawName, FileType type) {
         : baseName.substring(0, baseName.length - existingExt.length),
     fallback: 'image',
   );
-  final resolvedExt = existingExt.isNotEmpty ? existingExt : ext;
+  final hasValidExt = RegExp(r'^\.[A-Za-z0-9]{1,10}$').hasMatch(existingExt);
+  final resolvedExt = hasValidExt ? existingExt : ext;
   return '$sanitizedBase$resolvedExt';
 }
 
@@ -114,6 +115,63 @@ Future<void> saveImageBytes(Uint8List data, String name,
   }
 }
 
+/// Saves a translated image silently without opening a Save As dialog.
+/// Returns the saved path/fileName on success, or null on failure.
+Future<String?> saveTranslatedImageAuto(
+  Uint8List data,
+  String name, {
+  String? subfolderName,
+}) async {
+  try {
+    final type = detectFileType(data);
+    final fileName = _resolveSaveFileName(name, type);
+    if (App.isAndroid || App.isIOS) {
+      await ImageGallerySaver().saveImage(data);
+      return fileName;
+    }
+    if (App.isDesktop) {
+      final sanitized = _sanitizePathSegment(
+        subfolderName?.trim() ?? '',
+        fallback: 'Translated',
+      );
+      final homeDir =
+          Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+      final targetPath = (homeDir != null && homeDir.isNotEmpty)
+          ? p.join(homeDir, 'Pictures', 'Yomihime', sanitized)
+          : p.join(App.dataPath, 'saved_images', sanitized);
+      final dir = Directory(targetPath);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final base = p.basenameWithoutExtension(fileName);
+      final ext = p.extension(fileName).isNotEmpty
+          ? p.extension(fileName)
+          : (type.ext.length > 1 ? type.ext : '.png');
+      final stem = _sanitizePathSegment(base, fallback: 'translated');
+      for (var i = 0; ; i++) {
+        final suffix = i == 0 ? '' : '_$i';
+        final file = File(p.join(dir.path, '$stem$suffix$ext'));
+        try {
+          await file.create(exclusive: true);
+        } on PathExistsException {
+          continue;
+        }
+        try {
+          await file.writeAsBytes(data, flush: true);
+          return file.path;
+        } catch (_) {
+          if (await file.exists()) await file.delete();
+          rethrow;
+        }
+      }
+    }
+    return null;
+  } catch (e, s) {
+    LogManager.addLog(LogLevel.error, "Save Image", "$e\n$s");
+    return null;
+  }
+}
+
 /// Reserve a unique name before writing so an export never overwrites a file.
 Future<void> exportTranslatedImage(
     String? directory, String name, Uint8List bytes) async {
@@ -134,7 +192,11 @@ Future<void> exportTranslatedImage(
       await file.writeAsBytes(bytes, flush: true);
       return;
     } catch (_) {
-      await file.delete();
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
       rethrow;
     }
   }
@@ -146,10 +208,29 @@ Future<String> persistentCurrentImage(File file) async {
   final hash = md5.convert(data).toString();
   final ext = type.ext.length > 1 ? type.ext : '';
   final fileName = "$hash$ext";
-  final newFile = File(p.join(App.dataPath, 'images', fileName));
+  final dir = Directory(p.join(App.dataPath, 'images'));
+  if (!await dir.exists()) {
+    await dir.create(recursive: true);
+  }
+  final newFile = File(p.join(dir.path, fileName));
   if (!(await newFile.exists())) {
-    newFile.createSync(recursive: true);
-    newFile.writeAsBytesSync(data);
+    final tempFile = File(p.join(
+        dir.path, '.${DateTime.now().microsecondsSinceEpoch}_$fileName.tmp'));
+    try {
+      await tempFile.writeAsBytes(data, flush: true);
+      if (await newFile.exists()) {
+        await tempFile.delete();
+      } else {
+        await tempFile.rename(newFile.path);
+      }
+    } catch (_) {
+      try {
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
   }
   return newFile.path;
 }

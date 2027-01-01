@@ -53,7 +53,15 @@ class _TranslationScriptEditorState extends State<_TranslationScriptEditor> {
         timeout: const Duration(seconds: 30),
       );
       if (mounted && _script == testedScript) {
-        setState(() => _result = result.texts.single);
+        final firstText = result.texts.firstOrNull;
+        setState(() {
+          if (firstText == null) {
+            _failed = true;
+            _result = "Empty response".tl;
+          } else {
+            _result = firstText;
+          }
+        });
       }
     } catch (e) {
       if (mounted && _script == testedScript) {

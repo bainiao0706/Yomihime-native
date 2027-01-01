@@ -22,6 +22,31 @@ import kotlin.test.assertTrue
 
 class DownloadSchedulerTest {
     @Test
+    fun retryAfterIsBoundedBeforeConvertingSeconds() {
+        assertEquals(0L, DownloadScheduler.parseRetryAfterMs("-1"))
+        assertEquals(2_000L, DownloadScheduler.parseRetryAfterMs("2"))
+        assertEquals(DownloadScheduler.MAX_RETRY_AFTER_MS, DownloadScheduler.parseRetryAfterMs(Long.MAX_VALUE.toString()))
+    }
+
+    @Test
+    fun invalidPageIndicesAreRejectedBeforeScheduling() {
+        val root = createTempRoot("scheduler-invalid")
+        val scheduler = DownloadScheduler(root)
+        val client = okhttp3.OkHttpClient()
+        try {
+            for (indices in listOf(listOf(-1), listOf(0, 0))) {
+                assertFailsWith<IllegalArgumentException> {
+                    scheduler.enqueue("job", root, indices.map { DownloadPageSpec(it, "") }, client) { error("unexpected request") }
+                }
+                assertEquals("not_found", scheduler.status("job")["state"]!!.jsonPrimitive.content)
+            }
+        } finally {
+            scheduler.shutdown()
+            root.delete()
+        }
+    }
+
+    @Test
     fun terminalHistoryIsBounded() {
         val root = Files.createTempDirectory("scheduler-history").toFile()
         val scheduler = DownloadScheduler(root)
@@ -368,6 +393,9 @@ class DownloadSchedulerTest {
             assertTrue(entered.get() > 0, "Expected at least one in-flight request before cancel")
             Thread.sleep(50L)
 
+            val unrelated = File(outDir, "999.tmp")
+            outDir.mkdirs()
+            unrelated.writeText("other download")
             val cancelStart = System.nanoTime()
             val cancelRes = scheduler.cancel("cancel_ch")
             val cancelMs = (System.nanoTime() - cancelStart) / 1_000_000L
@@ -375,13 +403,23 @@ class DownloadSchedulerTest {
             assertEquals("cancelled", cancelRes["state"]!!.jsonPrimitive.content)
             assertTrue(cancelMs < 500L, "Expected cancel() to return fast, took ${cancelMs}ms")
 
-            // Give cancelled worker threads a moment to release streams and delete .tmp files.
-            Thread.sleep(200L)
+            // Retry the same output page before the cancelled workers drain.
+            scheduler.enqueue(
+                taskId = "retry_ch",
+                outputDir = outDir,
+                pages = pages.take(1),
+                sourceClient = client,
+                requestFactory = { spec -> Request.Builder().url(spec.imageUrl!!).build() },
+            )
+            waitForTerminal(scheduler, listOf("retry_ch"))
+            assertEquals("completed", scheduler.status("retry_ch")["state"]!!.jsonPrimitive.content)
+            assertTrue(File(outDir, "0.img").readBytes().contentEquals(validPng))
 
             val st = scheduler.status("cancel_ch")
             assertEquals("cancelled", st["state"]!!.jsonPrimitive.content)
             assertTrue(st["completed"]!!.jsonPrimitive.int < 20)
-            val leftoverTmps = outDir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertEquals("other download", unrelated.readText())
+            val leftoverTmps = outDir.listFiles { f -> f.name.endsWith(".tmp") && f != unrelated }.orEmpty()
             assertEquals(0, leftoverTmps.size, "Expected all .tmp files to be cleaned up after cancel")
         } finally {
             scheduler.shutdown()

@@ -21,6 +21,8 @@ class DioFactory {
       ));
 
   static void reset() {
+    _githubDio?.close(force: true);
+    _downloadDio?.close(force: true);
     _githubDio = null;
     _downloadDio = null;
   }

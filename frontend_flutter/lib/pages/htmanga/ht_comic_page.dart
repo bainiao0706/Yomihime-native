@@ -194,6 +194,12 @@ class HtComicPageLogic extends StateController {
   bool showAppbarTitle = false;
   List<String> images = [];
 
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
   void get(String id) async {
     var res = await HtmangaNetwork().getComicInfo(id);
     message = res.errorMessage;

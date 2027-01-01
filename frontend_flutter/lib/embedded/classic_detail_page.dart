@@ -4,8 +4,20 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 import 'package:pica_comic/embedded/classic_ui.dart';
 
+import 'classic_more_pages.dart' show EmbeddedDownloadQueuePage;
 import 'extension_host.dart';
 import 'library.dart';
+import 'bangumi_card.dart';
+import '../foundation/bangumi.dart';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import '../suwayomi/xbox_gamepad_service.dart';
+import '../suwayomi/gamepad_focus.dart';
+import '../suwayomi/gamepad_console.dart';
+import '../components/input_mode.dart';
+import '../components/motion.dart';
+import '../foundation/app.dart';
+part 'console_detail.dart';
 
 class EmbeddedMangaDetailPage extends StatefulWidget {
   const EmbeddedMangaDetailPage({
@@ -53,6 +65,7 @@ class EmbeddedMangaDetailPage extends StatefulWidget {
 class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
   Library get lib => widget.library;
 
+  late final bool Function() _menuHandler = _showConsoleMenu;
   bool _refreshing = false;
   bool _refreshingCover = false;
   bool _descExpanded = false;
@@ -62,6 +75,45 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
   bool _chapterSelectMode = false;
   final Set<int> _selectedChapterIds = <int>{};
   int _coverRevision = 0;
+  final ScrollController _scrollController = ScrollController();
+  final ValueNotifier<bool> _showAppBarTitle = ValueNotifier<bool>(false);
+
+  void _onDetailScroll() {
+    if (!_scrollController.hasClients) return;
+    final show = _scrollController.offset > 120;
+    if (show != _showAppBarTitle.value) {
+      _showAppBarTitle.value = show;
+    }
+  }
+
+  Object? _detailCacheKey;
+  ({
+    JsonMap? book,
+    JsonMap meta,
+    String description,
+    List<String> genres,
+    String note,
+    List<JsonMap> allChapters,
+    List<JsonMap> sourceAsc,
+    List<String> availableScanlators,
+    Set<String> availableScanlatorKeys,
+    Set<String> activeHiddenScanlators,
+    Set<int> duplicateChapterIds,
+    bool hasAnyDup,
+    List<JsonMap> asc,
+    List<JsonMap> sorted,
+    int unreadCount,
+    int downloadedCount,
+    double readRatio,
+    bool showDescToggle,
+    bool showPanorama,
+  })? _detailCache;
+
+  int _dbTotalChanges() {
+    final rows = lib.db.select('SELECT total_changes() AS c');
+    if (rows.isEmpty) return 0;
+    return (rows.first['c'] as int?) ?? 0;
+  }
 
   @override
   void initState() {
@@ -69,6 +121,9 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     if (!lib.isBookHidden(widget.bookId)) {
       HimeEventBus.emitAppEvent(HimeEventBus.bookOpened);
     }
+    _scrollController.addListener(_onDetailScroll);
+    XboxGamepadService.instance.console.addListener(_onLibraryChanged);
+    XboxGamepadService.instance.detailMenus.add(_menuHandler);
     lib.addListener(_onLibraryChanged);
     _loadMissingMetadata();
   }
@@ -101,24 +156,58 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     if (oldWidget.library != widget.library) {
       oldWidget.library.removeListener(_onLibraryChanged);
       widget.library.addListener(_onLibraryChanged);
+      _detailCacheKey = null;
+      _detailCache = null;
     }
     if (oldWidget.bookId != widget.bookId) {
       _chapterSelectMode = false;
       _selectedChapterIds.clear();
       _descExpanded = false;
       _chapterFilter = 'all';
+      _detailCacheKey = null;
+      _detailCache = null;
+      _showAppBarTitle.value = false;
     }
   }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_onDetailScroll);
+    _scrollController.dispose();
+    _showAppBarTitle.dispose();
+    XboxGamepadService.instance.console.removeListener(_onLibraryChanged);
+    XboxGamepadService.instance.detailMenus.remove(_menuHandler);
     lib.removeListener(_onLibraryChanged);
     super.dispose();
   }
 
+  void _toggleBookFavorite(int id, bool isFav, bool isLocal) {
+    lib.favorite(id, !isFav);
+    _notifyChanged();
+    if (!isFav && !lib.isBookHidden(id)) {
+      final prefs = SuwayomiService.instance;
+      if (prefs.shouldAutoOpenTrackOnAdd) {
+        widget.onOpenTrackers?.call(lib.book(id));
+      }
+      if (prefs.libraryAutoFetchOnAdd && !isLocal) {
+        _refreshBook(lib.book(id));
+      }
+    }
+  }
+
+  Widget _ratingCard(JsonMap book) => BangumiCard(
+        book: book,
+        service: Bangumi.forLibrary(lib.home),
+      );
+
   void _onLibraryChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  void _updateState(VoidCallback fn) {
+    if (!mounted) return;
+    setState(fn);
   }
 
   void _notify(String message) {
@@ -283,17 +372,8 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
 
   void _enqueueChapters(JsonMap book, List<JsonMap> targets) {
     if (targets.isEmpty || book['source'] == 'local') return;
-    var added = 0;
-    for (final ch in targets) {
-      final cid = ch['id'] as int;
-      final task = _downloadTaskFor(cid);
-      final isActive = lib.downloads.containsKey(cid) ||
-          (task != null && task.status != 'failed');
-      if (ch['offline'] == null && !isActive) {
-        lib.enqueueDownload(book, ch);
-        added++;
-      }
-    }
+    final added = lib.enqueueChapters(
+        book, targets.where((ch) => ch['offline'] == null));
     if (added == 0) {
       _notify('没有符合条件的待下载章节');
       return;
@@ -387,6 +467,13 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     final name = (ch['name'] as String?) ?? '';
     await Clipboard.setData(ClipboardData(text: name));
     if (mounted) _notify('已复制章节名：$name');
+  }
+
+  Future<void> _copyText(String value) async {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: trimmed));
+    if (mounted) _notify('已复制：$trimmed');
   }
 
   Future<void> _openScanlatorFilter(
@@ -600,11 +687,23 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     }
   }
 
+  Map<int, DownloadTask> _tasksByChapter = const {};
+
   Widget _buildChapterDownloadAction(JsonMap book, JsonMap ch) {
+    final task = _tasksByChapter[ch['id']];
+    if (task?.status == 'downloading' || lib.downloads.containsKey(ch['id'])) {
+      return ListenableBuilder(
+        listenable: lib.downloadProgress,
+        builder: (_, __) => _downloadButton(book, ch, task),
+      );
+    }
+    return _downloadButton(book, ch, task);
+  }
+
+  Widget _downloadButton(JsonMap book, JsonMap ch, DownloadTask? task) {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cid = ch['id'] as int;
-    final task = _downloadTaskFor(cid);
     final activeProgress = lib.downloads[cid];
     final downloaded = ch['offline'] != null;
 
@@ -637,7 +736,7 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
             children: [
               CircularProgressIndicator(
                 strokeWidth: 2.1,
-                value: isDownloading && rawProgress > 0
+                value: !isDownloading ? 0 : rawProgress > 0
                     ? rawProgress.clamp(0.0, 1.0)
                     : null,
               ),
@@ -783,13 +882,35 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
       );
     }
 
+    final tasks = _tasksByChapter.values.where((t) => t.bookId == widget.bookId);
+    final failed = tasks.where((t) => t.status == 'failed').length;
+    final active = tasks.where((t) => t.status == 'downloading').length;
+    final waiting = tasks.length - active - failed;
     return AppBar(
-      title: Text(
-        title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+      title: ValueListenableBuilder<bool>(
+        valueListenable: _showAppBarTitle,
+        builder: (_, show, __) => show
+            ? Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              )
+            : const SizedBox.shrink(),
       ),
       actions: [
+        if (tasks.isNotEmpty)
+          IconButton(
+            tooltip: '下载队列 · 下载中 $active · 等待 $waiting · 失败 $failed',
+            icon: Badge.count(
+              count: tasks.length,
+              child: Icon(failed > 0
+                  ? Icons.error_outline_rounded
+                  : Icons.downloading_rounded),
+            ),
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => EmbeddedDownloadQueuePage(library: lib),
+            )),
+          ),
         IconButton(
           tooltip: '复制标题',
           icon: const Icon(Icons.copy_rounded),
@@ -854,10 +975,14 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
     final resumeInProgress = resumeCh != null &&
         _asInt(resumeCh['visited']) > 0 &&
         resumeCh['finished'] != 1;
-    final authorLine = [
-      if (author.isNotEmpty) author,
-      if (artist.isNotEmpty && artist != author) artist,
-    ].join(' / ');
+    final creatorEntries = <({String name, IconData icon})>[
+      if (author.isNotEmpty) (name: author, icon: Icons.person_outline),
+      if (artist.isNotEmpty && artist != author)
+        (name: artist, icon: Icons.brush_outlined),
+    ];
+    final canGlobalSearch = widget.onOpenGlobalSearch != null;
+    final searchCopyHint =
+        canGlobalSearch ? '点击全局搜索 · 长按或右键复制' : '长按或右键复制';
 
     return LayoutBuilder(
       builder: (headerCtx, headerConstraints) {
@@ -940,36 +1065,79 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
           mainAxisAlignment: MainAxisAlignment.end,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              title,
-              style: Theme.of(headerCtx).textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.2,
-                  ),
-            ),
-            if (authorLine.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.person_outline_rounded,
-                    size: 14,
-                    color: cs.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 4),
-                  Flexible(
-                    child: Text(
-                      authorLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: cs.onSurface.withValues(alpha: 0.88),
-                      ),
+            Tooltip(
+              message: searchCopyHint,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: canGlobalSearch
+                      ? () => widget.onOpenGlobalSearch!(title)
+                      : null,
+                  onLongPress: () => copyMangaTitle(context, title),
+                  onSecondaryTap: () => copyMangaTitle(context, title),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 2, vertical: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            title,
+                            style: Theme.of(headerCtx)
+                                .textTheme
+                                .headlineSmall
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.2,
+                                ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          canGlobalSearch
+                              ? Icons.search_rounded
+                              : Icons.copy_rounded,
+                          size: 16,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                        ),
+                      ],
                     ),
                   ),
+                ),
+              ),
+            ),
+            if (creatorEntries.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final entry in creatorEntries)
+                    Tooltip(
+                      message: searchCopyHint,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: canGlobalSearch
+                              ? () => widget.onOpenGlobalSearch!(entry.name)
+                              : null,
+                          onLongPress: () => _copyText(entry.name),
+                          onSecondaryTap: () => _copyText(entry.name),
+                          child: classicMetaPill(
+                            headerCtx,
+                            entry.name,
+                            icon: entry.icon,
+                            fg: cs.onSurface.withValues(alpha: 0.88),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3.5),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ],
@@ -1045,17 +1213,7 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                   ),
                   label: Text(isFav ? '已在书架' : '加入书架'),
                   onPressed: () {
-                    lib.favorite(id, !isFav);
-                    _notifyChanged();
-                    if (!isFav && !lib.isBookHidden(id)) {
-                      final prefs = SuwayomiService.instance;
-                      if (prefs.trackAutoOpenOnAdd) {
-                        widget.onOpenTrackers?.call(lib.book(id));
-                      }
-                      if (prefs.libraryAutoFetchOnAdd && !isLocal) {
-                        _refreshBook(lib.book(id));
-                      }
-                    }
+                    _toggleBookFavorite(id, isFav, isLocal);
                   },
                 ),
                 if (widget.onManageCategories != null)
@@ -1117,7 +1275,8 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                     }
                   },
                   itemBuilder: (_) => [
-                    if (!isLocal && allChapters.any((c) => c['offline'] != null))
+                    if (!isLocal &&
+                        allChapters.any((c) => c['offline'] != null))
                       const PopupMenuItem(
                         value: 'folder',
                         child: Row(
@@ -1689,7 +1848,153 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final book = _currentBook();
+    _tasksByChapter = {for (final t in lib.downloadQueue) t.chapterId: t};
+    final cacheKey = (
+      _dbTotalChanges(),
+      lib.visibleBookIdsSql,
+      widget.bookId,
+      lib.filteredScanlators.join('\x00'),
+      _chapterSortBy,
+      _chapterSortDesc,
+      _chapterFilter,
+      widget.panoramaCover,
+    );
+    var cached = _detailCacheKey == cacheKey ? _detailCache : null;
+    if (cached == null) {
+      final fetchedBook = _currentBook();
+      if (fetchedBook == null) {
+        cached = (
+          book: null,
+          meta: const <String, dynamic>{},
+          description: '',
+          genres: const <String>[],
+          note: '',
+          allChapters: const <JsonMap>[],
+          sourceAsc: const <JsonMap>[],
+          availableScanlators: const <String>[],
+          availableScanlatorKeys: const <String>{},
+          activeHiddenScanlators: const <String>{},
+          duplicateChapterIds: const <int>{},
+          hasAnyDup: false,
+          asc: const <JsonMap>[],
+          sorted: const <JsonMap>[],
+          unreadCount: 0,
+          downloadedCount: 0,
+          readRatio: 0.0,
+          showDescToggle: false,
+          showPanorama: false,
+        );
+      } else {
+        final id = fetchedBook['id'] as int;
+        final meta = lib.bookMeta(id);
+        final description = (meta['description'] as String? ?? '').trim();
+        final genres = (meta['genres'] as List? ?? const [])
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        final note = (meta['note'] as String? ?? '').trim();
+        final allChapters = lib.chapters(id);
+        final sourceAsc = List<JsonMap>.from(allChapters)
+          ..sort((a, b) {
+            final cmp = _asInt(a['ordinal']).compareTo(_asInt(b['ordinal']));
+            return cmp != 0 ? cmp : _asInt(a['id']).compareTo(_asInt(b['id']));
+          });
+
+        final scanlatorMap = <String, String>{};
+        final numCounts = <double, int>{};
+        for (final ch in allChapters) {
+          final s = (ch['scanlator'] as String? ?? '').trim();
+          if (s.isNotEmpty) {
+            scanlatorMap.putIfAbsent(s.toLowerCase(), () => s);
+          }
+          final numVal = _parseChapterNum(ch);
+          if (numVal != null) {
+            numCounts[numVal] = (numCounts[numVal] ?? 0) + 1;
+          }
+        }
+        final availableScanlators = scanlatorMap.values.toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+        final availableScanlatorKeys =
+            availableScanlators.map((e) => e.toLowerCase()).toSet();
+        final hiddenScanlators =
+            lib.filteredScanlators.map((e) => e.trim().toLowerCase()).toSet();
+        final activeHiddenScanlators =
+            hiddenScanlators.intersection(availableScanlatorKeys);
+        final duplicateChapterIds = <int>{
+          for (final ch in allChapters)
+            if (_parseChapterNum(ch) != null &&
+                (numCounts[_parseChapterNum(ch)!] ?? 0) >= 2)
+              ch['id'] as int,
+        };
+        final hasAnyDup = duplicateChapterIds.isNotEmpty;
+        final effectiveFilter =
+            !hasAnyDup && _chapterFilter == 'dup' ? 'all' : _chapterFilter;
+
+        final asc = List<JsonMap>.from(allChapters)
+          ..sort((a, b) {
+            final cmp = switch (_chapterSortBy) {
+              'number' => (_parseChapterNum(a) ?? double.infinity)
+                  .compareTo(_parseChapterNum(b) ?? double.infinity),
+              'date' => _asInt(a['uploaded']).compareTo(_asInt(b['uploaded'])),
+              _ => _asInt(a['ordinal']).compareTo(_asInt(b['ordinal'])),
+            };
+            return cmp != 0 ? cmp : _asInt(a['id']).compareTo(_asInt(b['id']));
+          });
+
+        final ordered = _chapterSortDesc ? asc.reversed.toList() : asc;
+        final sorted = ordered.where((ch) {
+          final s = (ch['scanlator'] as String? ?? '').trim().toLowerCase();
+          if (s.isNotEmpty && hiddenScanlators.contains(s)) return false;
+          final cid = ch['id'] as int;
+          return switch (effectiveFilter) {
+            'unread' => ch['finished'] != 1,
+            'downloaded' => ch['offline'] != null,
+            'bookmarked' => ch['bookmark'] == 1,
+            'dup' => duplicateChapterIds.contains(cid),
+            _ => true,
+          };
+        }).toList();
+
+        final unreadCount = allChapters.where((c) => c['finished'] != 1).length;
+        final downloadedCount =
+            allChapters.where((c) => c['offline'] != null).length;
+        final readRatio = allChapters.isEmpty
+            ? 0.0
+            : ((allChapters.length - unreadCount) / allChapters.length)
+                .clamp(0.0, 1.0);
+        final showDescToggle =
+            description.length > 90 || description.contains('\n');
+        final coverUrl = (fetchedBook['cover'] as String? ?? '').trim();
+        final showPanorama = widget.panoramaCover &&
+            (coverUrl.isNotEmpty || fetchedBook['source'] == 'local');
+
+        cached = (
+          book: fetchedBook,
+          meta: meta,
+          description: description,
+          genres: genres,
+          note: note,
+          allChapters: allChapters,
+          sourceAsc: sourceAsc,
+          availableScanlators: availableScanlators,
+          availableScanlatorKeys: availableScanlatorKeys,
+          activeHiddenScanlators: activeHiddenScanlators,
+          duplicateChapterIds: duplicateChapterIds,
+          hasAnyDup: hasAnyDup,
+          asc: asc,
+          sorted: sorted,
+          unreadCount: unreadCount,
+          downloadedCount: downloadedCount,
+          readRatio: readRatio,
+          showDescToggle: showDescToggle,
+          showPanorama: showPanorama,
+        );
+      }
+      _detailCacheKey = cacheKey;
+      _detailCache = cached;
+    }
+
+    final book = cached.book;
     if (book == null) {
       return Scaffold(
         appBar: AppBar(title: const Text('漫画详情')),
@@ -1697,89 +2002,45 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
       );
     }
 
-    final id = book['id'] as int;
-    final meta = lib.bookMeta(id);
-    final description = (meta['description'] as String? ?? '').trim();
-    final genres = (meta['genres'] as List? ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    final note = (meta['note'] as String? ?? '').trim();
-    final allChapters = lib.chapters(id);
-    final sourceAsc = List<JsonMap>.from(allChapters)
-      ..sort((a, b) {
-        final cmp = _asInt(a['ordinal']).compareTo(_asInt(b['ordinal']));
-        return cmp != 0 ? cmp : _asInt(a['id']).compareTo(_asInt(b['id']));
-      });
-
-    final scanlatorMap = <String, String>{};
-    final numCounts = <double, int>{};
-    for (final ch in allChapters) {
-      final s = (ch['scanlator'] as String? ?? '').trim();
-      if (s.isNotEmpty) {
-        scanlatorMap.putIfAbsent(s.toLowerCase(), () => s);
-      }
-      final numVal = _parseChapterNum(ch);
-      if (numVal != null) {
-        numCounts[numVal] = (numCounts[numVal] ?? 0) + 1;
-      }
+    final meta = cached.meta;
+    final description = cached.description;
+    final genres = cached.genres;
+    final note = cached.note;
+    final allChapters = cached.allChapters;
+    final sourceAsc = cached.sourceAsc;
+    final availableScanlators = cached.availableScanlators;
+    final availableScanlatorKeys = cached.availableScanlatorKeys;
+    final activeHiddenScanlators = cached.activeHiddenScanlators;
+    final duplicateChapterIds = cached.duplicateChapterIds;
+    final hasAnyDup = cached.hasAnyDup;
+    final asc = cached.asc;
+    final sorted = cached.sorted;
+    final unreadCount = cached.unreadCount;
+    final downloadedCount = cached.downloadedCount;
+    final readRatio = cached.readRatio;
+    final showDescToggle = cached.showDescToggle;
+    final showPanorama = cached.showPanorama;
+    if (XboxGamepadService.instance.console.value) {
+      return _consoleDetail(
+        book,
+        meta,
+        sourceAsc,
+        sorted,
+        description,
+        genres,
+        readRatio,
+        downloadedCount,
+        allChapters: allChapters,
+        note: note,
+        availableScanlators: availableScanlators,
+        availableScanlatorKeys: availableScanlatorKeys,
+        activeHiddenScanlators: activeHiddenScanlators,
+        duplicateChapterIds: duplicateChapterIds,
+        hasAnyDup: hasAnyDup,
+        asc: asc,
+        unreadCount: unreadCount,
+      );
     }
-    final availableScanlators = scanlatorMap.values.toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    final availableScanlatorKeys =
-        availableScanlators.map((e) => e.toLowerCase()).toSet();
-    final hiddenScanlators =
-        lib.filteredScanlators.map((e) => e.trim().toLowerCase()).toSet();
-    final activeHiddenScanlators =
-        hiddenScanlators.intersection(availableScanlatorKeys);
-    final duplicateChapterIds = <int>{
-      for (final ch in allChapters)
-        if (_parseChapterNum(ch) != null &&
-            (numCounts[_parseChapterNum(ch)!] ?? 0) >= 2)
-          ch['id'] as int,
-    };
-    final hasAnyDup = duplicateChapterIds.isNotEmpty;
-    if (!hasAnyDup && _chapterFilter == 'dup') {
-      _chapterFilter = 'all';
-    }
-
-    final asc = List<JsonMap>.from(allChapters)
-      ..sort((a, b) {
-        final cmp = switch (_chapterSortBy) {
-          'number' => (_parseChapterNum(a) ?? double.infinity)
-              .compareTo(_parseChapterNum(b) ?? double.infinity),
-          'date' => _asInt(a['uploaded']).compareTo(_asInt(b['uploaded'])),
-          _ => _asInt(a['ordinal']).compareTo(_asInt(b['ordinal'])),
-        };
-        return cmp != 0 ? cmp : _asInt(a['id']).compareTo(_asInt(b['id']));
-      });
-
-    final ordered = _chapterSortDesc ? asc.reversed.toList() : asc;
-    final sorted = ordered.where((ch) {
-      final s = (ch['scanlator'] as String? ?? '').trim().toLowerCase();
-      if (s.isNotEmpty && hiddenScanlators.contains(s)) return false;
-      final cid = ch['id'] as int;
-      return switch (_chapterFilter) {
-        'unread' => ch['finished'] != 1,
-        'downloaded' => ch['offline'] != null,
-        'bookmarked' => ch['bookmark'] == 1,
-        'dup' => duplicateChapterIds.contains(cid),
-        _ => true,
-      };
-    }).toList();
-
-    final unreadCount = allChapters.where((c) => c['finished'] != 1).length;
-    final downloadedCount =
-        allChapters.where((c) => c['offline'] != null).length;
-    final readRatio = allChapters.isEmpty
-        ? 0.0
-        : ((allChapters.length - unreadCount) / allChapters.length)
-            .clamp(0.0, 1.0);
-    final showDescToggle =
-        description.length > 90 || description.contains('\n');
-    final coverUrl = (book['cover'] as String? ?? '').trim();
-    final showPanorama = widget.panoramaCover &&
-        (coverUrl.isNotEmpty || book['source'] == 'local');
 
     return Scaffold(
       appBar: _buildAppBar(
@@ -1788,6 +2049,7 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
         sortedChapters: sorted,
       ),
       body: ListView(
+        controller: _scrollController,
         children: [
           Stack(
             children: [
@@ -1818,26 +2080,39 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                 children: [
                   if (_refreshing || _refreshingCover)
                     const LinearProgressIndicator(minHeight: 2),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: _ratingCard(book),
+                  ),
                   if (description.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            description,
-                            maxLines: _descExpanded ? 20 : 3,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              height: 1.55,
-                              color: cs.onSurface.withValues(alpha: 0.88),
+                          AnimatedSize(
+                            duration: InteractionTheme.reduced(context)
+                                ? Duration.zero
+                                : (_descExpanded
+                                    ? AppMotion.standard(context)
+                                    : AppMotion.quick(context)),
+                            curve: AppMotion.morphIn,
+                            alignment: Alignment.topCenter,
+                            child: Text(
+                              description,
+                              maxLines: _descExpanded ? 20 : 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                height: 1.55,
+                                color: cs.onSurface.withValues(alpha: 0.88),
+                              ),
                             ),
                           ),
                           if (showDescToggle)
                             Align(
                               alignment: Alignment.centerRight,
-                              child: TextButton(
+                              child: TextButton.icon(
                                 style: TextButton.styleFrom(
                                   padding:
                                       const EdgeInsets.symmetric(horizontal: 8),
@@ -1845,9 +2120,29 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                                   tapTargetSize:
                                       MaterialTapTargetSize.shrinkWrap,
                                 ),
+                                iconAlignment: IconAlignment.end,
+                                icon: AnimatedRotation(
+                                  turns: _descExpanded &&
+                                          !InteractionTheme.reduced(context)
+                                      ? 0.5
+                                      : 0.0,
+                                  duration: _descExpanded
+                                      ? AppMotion.standard(context)
+                                      : AppMotion.quick(context),
+                                  curve: _descExpanded
+                                      ? AppMotion.morphIn
+                                      : AppMotion.morphOut,
+                                  child: Icon(
+                                    _descExpanded &&
+                                            InteractionTheme.reduced(context)
+                                        ? Icons.expand_less_rounded
+                                        : Icons.expand_more_rounded,
+                                    size: 18,
+                                  ),
+                                ),
                                 onPressed: () => setState(
                                     () => _descExpanded = !_descExpanded),
-                                child: Text(_descExpanded ? '收起简介' : '展开简介'),
+                                label: Text(_descExpanded ? '收起简介' : '展开简介'),
                               ),
                             ),
                         ],
@@ -2068,22 +2363,29 @@ class _EmbeddedMangaDetailPageState extends State<EmbeddedMangaDetailPage> {
                       padding: EdgeInsets.symmetric(vertical: 48),
                       child: Center(child: Text('没有符合筛选条件的章节')),
                     )
-                  else
-                    for (var i = 0; i < sorted.length; i++)
-                      _buildChapterRow(
-                        book: book,
-                        ch: sorted[i],
-                        displayIndex:
-                            _chapterSortDesc ? sorted.length - i : i + 1,
-                        asc: asc,
-                        isDuplicate:
-                            duplicateChapterIds.contains(sorted[i]['id']),
-                      ),
-                  const SizedBox(height: 24),
                 ],
               ),
             ),
           ),
+          // Keep chapter rows as direct list children so off-screen chapters
+          // don't participate in every download state change.
+          for (final (i, chapter) in sorted.indexed)
+            Builder(
+              key: ValueKey(chapter['id']),
+              builder: (_) => Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 1120),
+                  child: _buildChapterRow(
+                    book: book,
+                    ch: chapter,
+                    displayIndex: _chapterSortDesc ? sorted.length - i : i + 1,
+                    asc: asc,
+                    isDuplicate: duplicateChapterIds.contains(chapter['id']),
+                  ),
+                ),
+              ),
+            ),
+          const SizedBox(height: 24),
         ],
       ),
     );

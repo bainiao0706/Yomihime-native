@@ -8,6 +8,12 @@ class ProxyController extends StateController {
   bool value = appdata.settings[8] == "0";
   late var controller =
       TextEditingController(text: value ? "" : appdata.settings[8]);
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
 }
 
 void setProxy(BuildContext context) {
@@ -17,6 +23,7 @@ void setProxy(BuildContext context) {
       builder: (dialogContext) {
         return StateBuilder(
             init: ProxyController(),
+            dispose: (controller) => controller.dispose(),
             builder: (controller) {
               return fluent.ContentDialog(
                 title: Text("设置代理".tl),
@@ -68,17 +75,17 @@ void setProxy(BuildContext context) {
                           appdata.settings[8] = "0";
                           appdata.writeData();
                           setNetworkProxy();
-                          App.globalBack();
+                          Navigator.pop(dialogContext);
                         } else {
                           appdata.settings[8] = controller.controller.text;
                           appdata.writeData();
                           setNetworkProxy();
-                          App.globalBack();
+                          Navigator.pop(dialogContext);
                         }
                       },
                       child: Text("确认".tl)),
                   fluent.Button(
-                    onPressed: () => App.globalBack(),
+                    onPressed: () => Navigator.pop(dialogContext),
                     child: Text("取消".tl),
                   )
                 ],
@@ -92,6 +99,7 @@ void setProxy(BuildContext context) {
       builder: (dialogContext) {
         return StateBuilder(
             init: ProxyController(),
+            dispose: (controller) => controller.dispose(),
             builder: (controller) {
               return SimpleDialog(
                 title: Text("设置代理".tl),
@@ -144,12 +152,12 @@ void setProxy(BuildContext context) {
                             appdata.settings[8] = "0";
                             appdata.writeData();
                             setNetworkProxy();
-                            App.globalBack();
+                            Navigator.pop(dialogContext);
                           } else {
                             appdata.settings[8] = controller.controller.text;
                             appdata.writeData();
                             setNetworkProxy();
-                            App.globalBack();
+                            Navigator.pop(dialogContext);
                           }
                         },
                         child: Text("确认".tl)),
@@ -172,15 +180,19 @@ void setDownloadFolder() async {
         directories?.length ?? 0, (index) => directories?[index].path ?? "");
     var havePermission = await const MethodChannel("pica_comic/settings")
         .invokeMethod("files_check");
+    final ctx = App.globalContext;
+    if (ctx == null || !ctx.mounted) return;
     showDialog(
-        context: App.globalContext!,
+        context: ctx,
         builder: (context) => SetDownloadFolderDialog(
               paths: paths,
-              haveManageFilesPermission: havePermission,
+              haveManageFilesPermission: havePermission == true,
             ));
   } else {
+    final ctx = App.globalContext;
+    if (ctx == null || !ctx.mounted) return;
     showDialog(
-        context: App.globalContext!,
+        context: ctx,
         builder: (context) => const SetDownloadFolderDialog());
   }
 }
@@ -201,6 +213,12 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
   final controller = TextEditingController();
   String current = appdata.settings[22];
   bool transform = true;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -227,7 +245,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                 child: fluent.Checkbox(
                   checked: transform,
                   onChanged: (b) => setState(() {
-                    transform = b!;
+                    transform = b ?? transform;
                   }),
                   content: Text("转移数据".tl),
                 ),
@@ -266,24 +284,32 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
           ),
           fluent.FilledButton(
             onPressed: () async {
-              if (controller.text == appdata.settings[22]) return;
-              var directory = Directory(controller.text);
-              if (directory.existsSync() || controller.text == "") {
-                var oldPath = appdata.settings[22];
-                appdata.settings[22] = controller.text;
+              final nextPath = controller.text;
+              if (nextPath == appdata.settings[22]) return;
+              var directory = Directory(nextPath);
+              if (directory.existsSync() || nextPath == "") {
+                final oldPath = appdata.settings[22];
                 if (transform) {
                   showToast(message: "正在复制文件".tl);
                   await Future.delayed(const Duration(milliseconds: 200));
                 }
-                var res = await downloadManager.updatePath(controller.text,
-                    transform: transform);
+                final String res;
+                try {
+                  res = await downloadManager.updatePath(nextPath,
+                      transform: transform);
+                } catch (e) {
+                  appdata.settings[22] = oldPath;
+                  showToast(message: e.toString());
+                  return;
+                }
                 if (res == "ok") {
+                  appdata.settings[22] = nextPath;
+                  appdata.updateSettings();
                   hideAllMessages();
-                  if (context.mounted) {
+                  if (mounted && context.mounted) {
                     context.pop();
                   }
                   showToast(message: "更新成功".tl);
-                  appdata.updateSettings();
                 } else {
                   appdata.settings[22] = oldPath;
                   showToast(message: res);
@@ -380,7 +406,9 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                       onTap: () {
                         const MethodChannel("pica_comic/settings")
                             .invokeMethod("files");
-                        App.globalBack();
+                        if (context.mounted) {
+                          Navigator.pop(context);
+                        }
                       },
                     ),
                   ),
@@ -422,24 +450,32 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
         FilledButton(
           onPressed: () async {
             if (App.isDesktop || widget.haveManageFilesPermission) {
-              if (controller.text == appdata.settings[22]) return;
-              var directory = Directory(controller.text);
-              if (directory.existsSync() || controller.text == "") {
-                var oldPath = appdata.settings[22];
-                appdata.settings[22] = controller.text;
+              final nextPath = controller.text;
+              if (nextPath == appdata.settings[22]) return;
+              var directory = Directory(nextPath);
+              if (directory.existsSync() || nextPath == "") {
+                final oldPath = appdata.settings[22];
                 if (transform) {
                   showToast(message: "正在复制文件".tl);
                   await Future.delayed(const Duration(milliseconds: 200));
                 }
-                var res = await downloadManager.updatePath(controller.text,
-                    transform: transform);
+                final String res;
+                try {
+                  res = await downloadManager.updatePath(nextPath,
+                      transform: transform);
+                } catch (e) {
+                  appdata.settings[22] = oldPath;
+                  showToast(message: e.toString());
+                  return;
+                }
                 if (res == "ok") {
+                  appdata.settings[22] = nextPath;
+                  appdata.updateSettings();
                   hideAllMessages();
-                  if (context.mounted) {
+                  if (mounted && context.mounted) {
                     context.pop();
                   }
                   showToast(message: "更新成功".tl);
-                  appdata.updateSettings();
                 } else {
                   appdata.settings[22] = oldPath;
                   showToast(message: res);
@@ -449,24 +485,29 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
               }
             } else {
               if (appdata.settings[22] != current) {
-                var oldPath = appdata.settings[22];
-                appdata.settings[22] = current;
+                final oldPath = appdata.settings[22];
+                final nextPath = current;
                 if (transform) {
                   showToast(message: "正在复制文件".tl);
                   await Future.delayed(const Duration(milliseconds: 200));
                 }
-                var res = await downloadManager.updatePath(current,
+                final res = await downloadManager.updatePath(nextPath,
                     transform: transform);
                 if (res == "ok") {
-                  App.globalBack();
-                  showToast(message: "更新成功".tl);
+                  appdata.settings[22] = nextPath;
                   appdata.updateSettings();
+                  if (mounted && context.mounted) {
+                    Navigator.pop(context);
+                  }
+                  showToast(message: "更新成功".tl);
                 } else {
                   appdata.settings[22] = oldPath;
                   showToast(message: res);
                 }
               } else {
-                App.globalBack();
+                if (context.mounted) {
+                  Navigator.pop(context);
+                }
               }
             }
           },
@@ -478,7 +519,8 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
 }
 
 void setExplorePages(BuildContext context) {
-  showPopUpWidget(App.globalContext!, const SetExplorePages());
+  final ctx = App.globalContext ?? context;
+  showPopUpWidget(ctx, const SetExplorePages());
 }
 
 class SetExplorePages extends StatefulWidget {
@@ -845,350 +887,248 @@ void importDataSetting(BuildContext context) {
 }
 
 void syncDataSettings(BuildContext context) {
-  var configs = ["", "", "", ""];
-  if (appdata.settings[45] != "") {
-    final parts = appdata.settings[45].split(';');
-    for (int i = 0; i < 4 && i < parts.length; i++) {
-      configs[i] = parts[i];
-    }
-  }
-  String url = configs[0];
-  String username = configs[1];
-  String pwd = configs[2];
-  String path = configs[3];
-  String disableSync = appdata.settings[100];
-  bool autoSync = appdata.implicitData[15] == '1';
-  bool upload = true;
-  bool isTesting = false;
-
-  void saveConfig() {
-    appdata.settings[45] = "$url;$username;$pwd;$path";
-    appdata.settings[100] = disableSync;
-    appdata.updateSettings();
-  }
-
   if (App.isFluent) {
     fluent.showDialog(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => fluent.ContentDialog(
-          title: const Text("Webdav"),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                fluent.TextBox(
-                    onChanged: (s) { url = s; saveConfig(); },
-                    controller: TextEditingController(text: url),
-                    placeholder: "A valid WebDav directory URL",
-                    prefix: const Padding(
-                      padding: EdgeInsets.only(left: 8.0),
-                      child: Text("URL"),
-                    )),
-                const SizedBox(height: 8),
-                fluent.TextBox(
-                    onChanged: (s) { username = s; saveConfig(); },
-                    controller: TextEditingController(text: username),
-                    prefix: Padding(
-                      padding: const EdgeInsets.only(left: 8.0),
-                      child: Text("用户名".tl),
-                    )),
-                const SizedBox(height: 8),
-                fluent.TextBox(
-                    onChanged: (s) { pwd = s; saveConfig(); },
-                    controller: TextEditingController(text: pwd),
-                    obscureText: true,
-                    prefix: Padding(
-                      padding: const EdgeInsets.only(left: 8.0),
-                      child: Text("密码".tl),
-                    )),
-                const SizedBox(height: 8),
-                fluent.TextBox(
-                    onChanged: (s) { path = s; saveConfig(); },
-                    controller: TextEditingController(text: path),
-                    prefix: Padding(
-                      padding: const EdgeInsets.only(left: 8.0),
-                      child: Text("储存路径".tl),
-                    ),
-                    placeholder: "请确保路径存在".tl),
-                const SizedBox(height: 8),
-                fluent.TextBox(
-                    onChanged: (s) { disableSync = s; saveConfig(); },
-                    controller: TextEditingController(text: disableSync),
-                    prefix: Padding(
-                      padding: const EdgeInsets.only(left: 8.0),
-                      child: Text("跳过同步字段(可选)".tl),
-                    ),
-                    placeholder: "field0, field1, field2, ...",
-                    suffix: IconButton(
-                      icon: const Icon(Icons.help_outline, size: 16),
-                      onPressed: () {
-                        showDialog(
-                          context: context,
-                          builder: (_) => AlertDialog(
-                            title: Text("跳过同步字段".tl),
-                            content: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text("同步数据时跳过某些设置字段，这意味着这些字段不会被上传/覆盖。".tl),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    )),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    const Icon(Icons.sync, size: 20),
-                    const SizedBox(width: 8),
-                    Text("自动同步数据".tl),
-                    const Spacer(),
-                    fluent.ToggleSwitch(
-                      checked: autoSync,
-                      onChanged: (v) {
-                        setState(() {
-                          autoSync = v;
-                        });
-                        appdata.implicitData[15] = v ? '1' : '0';
-                        appdata.writeImplicitData();
-                      },
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Text("操作:".tl),
-                    const SizedBox(width: 8),
-                    fluent.RadioButton(
-                        checked: upload,
-                        content: Text("上传数据".tl),
-                        onChanged: (i) => setState(() => upload = true)),
-                    const SizedBox(width: 16),
-                    fluent.RadioButton(
-                        checked: !upload,
-                        content: Text("下载数据".tl),
-                        onChanged: (i) => setState(() => upload = false)),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 200),
-                  child: autoSync
-                      ? Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: fluent.FluentTheme.of(context)
-                                .accentColor
-                                .lightest,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            children: [
-                              const Icon(Icons.info_outline, size: 20),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text("操作成功后，应用将自动与服务器同步数据。".tl),
-                              ),
-                            ],
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                const SizedBox(height: 8),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(0, 4, 0, 4),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Icons.info_outline, size: 20),
-                      const SizedBox(width: 4),
-                      if (configs.length == 4)
-                        Text("将URL留空以禁用同步".tl)
-                      else
-                        Text("已禁用".tl)
-                    ],
-                  ),
-                )
-              ],
-            ),
-          ),
-          actions: [
-            fluent.FilledButton(
-              onPressed: isTesting
-                  ? null
-                  : () async {
-                      if (url.trim().isEmpty &&
-                          username.trim().isEmpty &&
-                          pwd.trim().isEmpty) {
-                        appdata.settings[45] = ";;;";
-                        appdata.implicitData[15] = '0';
-                        appdata.writeImplicitData();
-                        appdata.updateSettings();
-                        App.globalBack();
-                        return;
-                      }
-
-                      saveConfig();
-                      appdata.implicitData[15] = autoSync ? '1' : '0';
-                      appdata.writeImplicitData();
-
-                      if (!autoSync) {
-                        App.globalBack();
-                        return;
-                      }
-
-                      setState(() {
-                        isTesting = true;
-                      });
-                      var configStr = "$url;$username;$pwd;$path";
-                      var res = upload
-                          ? await Webdav.uploadData(configStr)
-                          : await Webdav.downloadData(configStr);
-                      if (!res) {
-                        setState(() {
-                          isTesting = false;
-                        });
-                        showToast(message: "Failed to sync data");
-                      } else {
-                        App.globalBack();
-                      }
-                    },
-              child: isTesting
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ))
-                  : Text("继续".tl),
-            ),
-            fluent.Button(
-              onPressed: () => App.globalBack(),
-              child: Text("取消".tl),
-            )
-          ],
-        ).paddingHorizontal(12),
-      ),
+      builder: (_) => const _SyncDataDialog(isFluent: true),
     );
     return;
   }
-
   showDialog(
     context: context,
     useSafeArea: false,
-    builder: (context) => StatefulBuilder(
-      builder: (context, setState) => ContentDialog(
-        title: "Webdav",
+    builder: (_) => const _SyncDataDialog(isFluent: false),
+  );
+}
+
+class _SyncDataDialog extends StatefulWidget {
+  const _SyncDataDialog({required this.isFluent});
+
+  final bool isFluent;
+
+  @override
+  State<_SyncDataDialog> createState() => _SyncDataDialogState();
+}
+
+class _SyncDataDialogState extends State<_SyncDataDialog> {
+  late final TextEditingController _urlController;
+  late final TextEditingController _usernameController;
+  late final TextEditingController _pwdController;
+  late final TextEditingController _pathController;
+  late final TextEditingController _disableSyncController;
+  late bool _autoSync;
+  bool _upload = true;
+  bool _isTesting = false;
+  late final int _configCount;
+
+  @override
+  void initState() {
+    super.initState();
+    final configs = ["", "", "", ""];
+    if (appdata.settings[45] != "") {
+      final parts = appdata.settings[45].split(';');
+      for (int i = 0; i < 4 && i < parts.length; i++) {
+        configs[i] = parts[i];
+      }
+    }
+    _configCount = configs.length;
+    _urlController = TextEditingController(text: configs[0]);
+    _usernameController = TextEditingController(text: configs[1]);
+    _pwdController = TextEditingController(text: configs[2]);
+    _pathController = TextEditingController(text: configs[3]);
+    _disableSyncController = TextEditingController(text: appdata.settings[100]);
+    _autoSync = appdata.implicitData[15] == '1';
+  }
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    _usernameController.dispose();
+    _pwdController.dispose();
+    _pathController.dispose();
+    _disableSyncController.dispose();
+    super.dispose();
+  }
+
+  void _saveConfig() {
+    appdata.settings[45] =
+        "${_urlController.text};${_usernameController.text};${_pwdController.text};${_pathController.text}";
+    appdata.settings[100] = _disableSyncController.text;
+    appdata.updateSettings();
+  }
+
+  Future<void> _submit() async {
+    final url = _urlController.text;
+    final username = _usernameController.text;
+    final pwd = _pwdController.text;
+    final path = _pathController.text;
+
+    if (url.trim().isEmpty && username.trim().isEmpty && pwd.trim().isEmpty) {
+      appdata.settings[45] = ";;;";
+      appdata.implicitData[15] = '0';
+      appdata.writeImplicitData();
+      appdata.updateSettings();
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+
+    if (url.contains(';') ||
+        username.contains(';') ||
+        pwd.contains(';') ||
+        path.contains(';')) {
+      showToast(message: "WebDAV 配置项不能包含分号 ';'".tl);
+      return;
+    }
+
+    _saveConfig();
+    appdata.implicitData[15] = _autoSync ? '1' : '0';
+    appdata.writeImplicitData();
+
+    if (!_autoSync) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+
+    setState(() {
+      _isTesting = true;
+    });
+    final configStr = "$url;$username;$pwd;$path";
+    bool res = false;
+    try {
+      res = _upload
+          ? await Webdav.uploadData(configStr)
+          : await Webdav.downloadData(configStr);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTesting = false;
+      });
+      showToast(message: e.toString());
+      return;
+    }
+    if (!mounted) return;
+    if (!res) {
+      setState(() {
+        _isTesting = false;
+      });
+      showToast(message: "Failed to sync data");
+    } else {
+      Navigator.pop(context);
+    }
+  }
+
+  void _showSkipHelp() {
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text("跳过同步字段".tl),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text("同步数据时跳过某些设置字段，这意味着这些字段不会被上传/覆盖。".tl),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isFluent) {
+      return fluent.ContentDialog(
+        title: const Text("Webdav"),
         content: SingleChildScrollView(
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(
-                  onChanged: (s) { url = s; saveConfig(); },
-                  controller: TextEditingController(text: url),
-                  decoration: InputDecoration(
-                      border: const OutlineInputBorder(),
-                      label: const Text("URL"),
-                      hintText: "A valid WebDav directory URL".tl)),
-              const SizedBox(height: 8),
-              TextField(
-                  onChanged: (s) { username = s; saveConfig(); },
-                  controller: TextEditingController(text: username),
-                  decoration: InputDecoration(
-                    border: const OutlineInputBorder(),
-                    label: Text("用户名".tl),
+              fluent.TextBox(
+                  controller: _urlController,
+                  placeholder: "A valid WebDav directory URL",
+                  prefix: const Padding(
+                    padding: EdgeInsets.only(left: 8.0),
+                    child: Text("URL"),
                   )),
               const SizedBox(height: 8),
-              TextField(
-                  onChanged: (s) { pwd = s; saveConfig(); },
-                  controller: TextEditingController(text: pwd),
+              fluent.TextBox(
+                  controller: _usernameController,
+                  prefix: Padding(
+                    padding: const EdgeInsets.only(left: 8.0),
+                    child: Text("用户名".tl),
+                  )),
+              const SizedBox(height: 8),
+              fluent.TextBox(
+                  controller: _pwdController,
                   obscureText: true,
-                  decoration: InputDecoration(
-                    border: const OutlineInputBorder(),
-                    label: Text("密码".tl),
+                  prefix: Padding(
+                    padding: const EdgeInsets.only(left: 8.0),
+                    child: Text("密码".tl),
                   )),
               const SizedBox(height: 8),
-              TextField(
-                  onChanged: (s) { path = s; saveConfig(); },
-                  controller: TextEditingController(text: path),
-                  decoration: InputDecoration(
-                      border: const OutlineInputBorder(),
-                      label: Text("储存路径".tl),
-                      hintText: "请确保路径存在".tl)),
+              fluent.TextBox(
+                  controller: _pathController,
+                  prefix: Padding(
+                    padding: const EdgeInsets.only(left: 8.0),
+                    child: Text("储存路径".tl),
+                  ),
+                  placeholder: "请确保路径存在".tl),
               const SizedBox(height: 8),
-              TextField(
-                  onChanged: (s) { disableSync = s; saveConfig(); },
-                  controller: TextEditingController(text: disableSync),
-                  decoration: InputDecoration(
-                    border: const OutlineInputBorder(),
-                    label: Text("跳过同步字段(可选)".tl),
-                    hintText: "field0, field1, field2, ...",
-                    suffixIcon: IconButton(
-                      icon: const Icon(Icons.help_outline),
-                      onPressed: () {
-                        showDialog(
-                          context: context,
-                          builder: (_) => AlertDialog(
-                            title: Text("跳过同步字段".tl),
-                            content: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text("同步数据时跳过某些设置字段，这意味着这些字段不会被上传/覆盖。".tl),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
+              fluent.TextBox(
+                  controller: _disableSyncController,
+                  prefix: Padding(
+                    padding: const EdgeInsets.only(left: 8.0),
+                    child: Text("跳过同步字段(可选)".tl),
+                  ),
+                  placeholder: "field0, field1, field2, ...",
+                  suffix: IconButton(
+                    icon: const Icon(Icons.help_outline, size: 16),
+                    onPressed: _showSkipHelp,
                   )),
               const SizedBox(height: 8),
-              ListTile(
-                leading: const Icon(Icons.sync),
-                title: Text("自动同步数据".tl),
-                contentPadding: EdgeInsets.zero,
-                trailing: AdaptiveSwitch(
-                  value: autoSync,
-                  onChanged: (v) {
-                    setState(() {
-                      autoSync = v;
-                    });
-                    appdata.implicitData[15] = v ? '1' : '0';
-                    appdata.writeImplicitData();
-                  },
-                ),
+              Row(
+                children: [
+                  const Icon(Icons.sync, size: 20),
+                  const SizedBox(width: 8),
+                  Text("自动同步数据".tl),
+                  const Spacer(),
+                  fluent.ToggleSwitch(
+                    checked: _autoSync,
+                    onChanged: (v) {
+                      setState(() {
+                        _autoSync = v;
+                      });
+                      appdata.implicitData[15] = v ? '1' : '0';
+                      appdata.writeImplicitData();
+                    },
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
-              RadioGroup<bool>(
-                groupValue: upload,
-                onChanged: (v) {
-                  if (v != null) {
-                    setState(() => upload = v);
-                  }
-                },
-                child: Row(
-                  children: [
-                    Text("操作:".tl),
-                    const Radio<bool>(value: true),
-                    Text("上传数据".tl),
-                    const Radio<bool>(value: false),
-                    Text("下载数据".tl),
-                  ],
-                ),
+              Row(
+                children: [
+                  Text("操作:".tl),
+                  const SizedBox(width: 8),
+                  fluent.RadioButton(
+                      checked: _upload,
+                      content: Text("上传数据".tl),
+                      onChanged: (i) => setState(() => _upload = true)),
+                  const SizedBox(width: 16),
+                  fluent.RadioButton(
+                      checked: !_upload,
+                      content: Text("下载数据".tl),
+                      onChanged: (i) => setState(() => _upload = false)),
+                ],
               ),
               const SizedBox(height: 8),
               AnimatedSize(
                 duration: const Duration(milliseconds: 200),
-                child: autoSync
+                child: _autoSync
                     ? Container(
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .primaryContainer,
+                          color: fluent.FluentTheme.of(context)
+                              .accentColor
+                              .lightest,
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Row(
@@ -1204,66 +1144,14 @@ void syncDataSettings(BuildContext context) {
                     : const SizedBox.shrink(),
               ),
               const SizedBox(height: 8),
-              Center(
-                child: FilledButton(
-                  onPressed: isTesting
-                      ? null
-                      : () async {
-                          if (url.trim().isEmpty &&
-                              username.trim().isEmpty &&
-                              pwd.trim().isEmpty) {
-                            appdata.settings[45] = ";;;";
-                            appdata.implicitData[15] = '0';
-                            appdata.writeImplicitData();
-                            appdata.updateSettings();
-                            App.globalBack();
-                            return;
-                          }
-
-                          saveConfig();
-                          appdata.implicitData[15] = autoSync ? '1' : '0';
-                          appdata.writeImplicitData();
-
-                          if (!autoSync) {
-                            App.globalBack();
-                            return;
-                          }
-
-                          setState(() {
-                            isTesting = true;
-                          });
-                          var configStr = "$url;$username;$pwd;$path";
-                          var res = upload
-                              ? await Webdav.uploadData(configStr)
-                              : await Webdav.downloadData(configStr);
-                          if (!res) {
-                            setState(() {
-                              isTesting = false;
-                            });
-                            showToast(message: "Failed to sync data");
-                          } else {
-                            App.globalBack();
-                          }
-                        },
-                  child: isTesting
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ))
-                      : Text("继续".tl),
-                ),
-              ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(0, 10, 0, 10),
+                padding: const EdgeInsets.fromLTRB(0, 4, 0, 4),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     const Icon(Icons.info_outline, size: 20),
                     const SizedBox(width: 4),
-                    if (configs.length == 4)
+                    if (_configCount == 4)
                       Text("将URL留空以禁用同步".tl)
                     else
                       Text("已禁用".tl)
@@ -1271,134 +1159,307 @@ void syncDataSettings(BuildContext context) {
                 ),
               )
             ],
-          ).paddingHorizontal(12),
+          ),
         ),
+        actions: [
+          fluent.FilledButton(
+            onPressed: _isTesting ? null : _submit,
+            child: _isTesting
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ))
+                : Text("继续".tl),
+          ),
+          fluent.Button(
+            onPressed: () => Navigator.pop(context),
+            child: Text("取消".tl),
+          )
+        ],
+      ).paddingHorizontal(12);
+    }
+
+    return ContentDialog(
+      title: "Webdav",
+      content: SingleChildScrollView(
+        child: Column(
+          children: [
+            TextField(
+                controller: _urlController,
+                decoration: InputDecoration(
+                    border: const OutlineInputBorder(),
+                    label: const Text("URL"),
+                    hintText: "A valid WebDav directory URL".tl)),
+            const SizedBox(height: 8),
+            TextField(
+                controller: _usernameController,
+                decoration: InputDecoration(
+                  border: const OutlineInputBorder(),
+                  label: Text("用户名".tl),
+                )),
+            const SizedBox(height: 8),
+            TextField(
+                controller: _pwdController,
+                obscureText: true,
+                decoration: InputDecoration(
+                  border: const OutlineInputBorder(),
+                  label: Text("密码".tl),
+                )),
+            const SizedBox(height: 8),
+            TextField(
+                controller: _pathController,
+                decoration: InputDecoration(
+                    border: const OutlineInputBorder(),
+                    label: Text("储存路径".tl),
+                    hintText: "请确保路径存在".tl)),
+            const SizedBox(height: 8),
+            TextField(
+                controller: _disableSyncController,
+                decoration: InputDecoration(
+                  border: const OutlineInputBorder(),
+                  label: Text("跳过同步字段(可选)".tl),
+                  hintText: "field0, field1, field2, ...",
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.help_outline),
+                    onPressed: _showSkipHelp,
+                  ),
+                )),
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.sync),
+              title: Text("自动同步数据".tl),
+              contentPadding: EdgeInsets.zero,
+              trailing: AdaptiveSwitch(
+                value: _autoSync,
+                onChanged: (v) {
+                  setState(() {
+                    _autoSync = v;
+                  });
+                  appdata.implicitData[15] = v ? '1' : '0';
+                  appdata.writeImplicitData();
+                },
+              ),
+            ),
+            const SizedBox(height: 8),
+            RadioGroup<bool>(
+              groupValue: _upload,
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() => _upload = v);
+                }
+              },
+              child: Row(
+                children: [
+                  Text("操作:".tl),
+                  const Radio<bool>(value: true),
+                  Text("上传数据".tl),
+                  const Radio<bool>(value: false),
+                  Text("下载数据".tl),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 200),
+              child: _autoSync
+                  ? Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.info_outline, size: 20),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text("操作成功后，应用将自动与服务器同步数据。".tl),
+                          ),
+                        ],
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            const SizedBox(height: 8),
+            Center(
+              child: FilledButton(
+                onPressed: _isTesting ? null : _submit,
+                child: _isTesting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ))
+                    : Text("继续".tl),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(0, 10, 0, 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(Icons.info_outline, size: 20),
+                  const SizedBox(width: 4),
+                  if (_configCount == 4)
+                    Text("将URL留空以禁用同步".tl)
+                  else
+                    Text("已禁用".tl)
+                ],
+              ),
+            )
+          ],
+        ).paddingHorizontal(12),
       ),
-    ),
-  );
+    );
+  }
 }
 
 void setCacheLimit() {
-  int size = appdata.appSettings.cacheLimit;
-  const minSize = 16;
-  bool isValid = true;
-  final FocusNode focusNode = FocusNode();
-  final TextEditingController controller =
-      TextEditingController(text: size.toString());
+  final ctx = App.globalContext;
+  if (ctx == null) return;
   if (App.isFluent) {
     fluent.showDialog(
-      context: App.globalContext!,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) {
-          focusNode.requestFocus();
-          return fluent.ContentDialog(
-            title: Text("设置缓存限制".tl),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                fluent.InfoLabel(
-                  label: "缓存大小".tl,
-                  child: fluent.TextBox(
-                    focusNode: focusNode,
-                    controller: controller,
-                    keyboardType: TextInputType.number,
-                    onChanged: (s) {
-                      size = int.tryParse(s) ?? 500;
-                      setState(() {
-                        isValid = size < minSize ? false : true;
-                      });
-                    },
-                    suffix: const Text("MB"),
-                    placeholder: isValid ? null : "${"不能小于".tl} $minSize MB",
-                    foregroundDecoration: isValid
-                        ? null
-                        : WidgetStateProperty.all(BoxDecoration(
-                            border: Border.all(color: Colors.red),
-                          )),
-                  ),
-                ).paddingHorizontal(16),
-              ],
-            ),
-            actions: [
-              fluent.Button(
-                onPressed: () => App.globalBack(),
-                child: Text("取消".tl),
-              ),
-              fluent.FilledButton(
-                child: Text("确认".tl),
-                onPressed: () {
-                  if (size < minSize) {
-                    setState(() {
-                      isValid = false;
-                    });
-                    return;
-                  } else {
-                    appdata.appSettings.cacheLimit = size;
-                    appdata.writeData();
-                    CacheManager().setLimitSize(size);
-                    App.globalBack();
-                  }
-                },
-              ),
-            ],
-          );
-        },
-      ),
+      context: ctx,
+      builder: (_) => const _CacheLimitDialog(isFluent: true),
     );
     return;
   }
   showDialog(
-    context: App.globalContext!,
+    context: ctx,
     useSafeArea: false,
-    builder: (context) => StatefulBuilder(
-      builder: (context, setState) {
-        focusNode.requestFocus();
-        return ContentDialog(
-          title: "设置缓存限制".tl,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                focusNode: focusNode,
-                controller: controller,
+    builder: (_) => const _CacheLimitDialog(isFluent: false),
+  );
+}
+
+class _CacheLimitDialog extends StatefulWidget {
+  const _CacheLimitDialog({required this.isFluent});
+
+  final bool isFluent;
+
+  @override
+  State<_CacheLimitDialog> createState() => _CacheLimitDialogState();
+}
+
+class _CacheLimitDialogState extends State<_CacheLimitDialog> {
+  static const int _minSize = 16;
+  late int _size;
+  bool _isValid = true;
+  late final FocusNode _focusNode;
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _size = appdata.appSettings.cacheLimit;
+    _isValid = _size >= _minSize;
+    _focusNode = FocusNode();
+    _controller = TextEditingController(text: _size.toString());
+  }
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    if (_size < _minSize) {
+      setState(() {
+        _isValid = false;
+      });
+      return;
+    }
+    appdata.appSettings.cacheLimit = _size;
+    appdata.writeData();
+    CacheManager().setLimitSize(_size);
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isFluent) {
+      return fluent.ContentDialog(
+        title: Text("设置缓存限制".tl),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            fluent.InfoLabel(
+              label: "缓存大小".tl,
+              child: fluent.TextBox(
+                focusNode: _focusNode,
+                autofocus: true,
+                controller: _controller,
                 keyboardType: TextInputType.number,
                 onChanged: (s) {
-                  size = int.tryParse(s) ?? 500;
+                  final parsed = int.tryParse(s.trim());
                   setState(() {
-                    isValid = size < minSize ? false : true;
+                    _size = parsed ?? 0;
+                    _isValid = parsed != null && parsed >= _minSize;
                   });
                 },
-                decoration: InputDecoration(
-                  border: OutlineInputBorder(
-                    borderSide:
-                        BorderSide(color: isValid ? Colors.grey : Colors.red),
-                  ),
-                  suffix: const Text("MB"),
-                  errorText: isValid ? null : "${"不能小于".tl} $minSize MB",
-                ),
-              ).paddingHorizontal(16),
-            ],
-          ),
-          actions: [
-            Button.filled(
-              child: Text("确认".tl),
-              onPressed: () {
-                if (size < minSize) {
-                  setState(() {
-                    isValid = false;
-                  });
-                  return;
-                } else {
-                  appdata.appSettings.cacheLimit = size;
-                  appdata.writeData();
-                  CacheManager().setLimitSize(size);
-                  App.globalBack();
-                }
-              },
-            ),
+                suffix: const Text("MB"),
+                placeholder: _isValid ? null : "${"不能小于".tl} $_minSize MB",
+                foregroundDecoration: _isValid
+                    ? null
+                    : WidgetStateProperty.all(BoxDecoration(
+                        border: Border.all(color: Colors.red),
+                      )),
+              ),
+            ).paddingHorizontal(16),
           ],
-        );
-      },
-    ),
-  );
+        ),
+        actions: [
+          fluent.Button(
+            onPressed: () => Navigator.pop(context),
+            child: Text("取消".tl),
+          ),
+          fluent.FilledButton(
+            onPressed: _confirm,
+            child: Text("确认".tl),
+          ),
+        ],
+      );
+    }
+    return ContentDialog(
+      title: "设置缓存限制".tl,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            focusNode: _focusNode,
+            autofocus: true,
+            controller: _controller,
+            keyboardType: TextInputType.number,
+            onChanged: (s) {
+              final parsed = int.tryParse(s.trim());
+              setState(() {
+                _size = parsed ?? 0;
+                _isValid = parsed != null && parsed >= _minSize;
+              });
+            },
+            decoration: InputDecoration(
+              border: OutlineInputBorder(
+                borderSide:
+                    BorderSide(color: _isValid ? Colors.grey : Colors.red),
+              ),
+              suffix: const Text("MB"),
+              errorText: _isValid ? null : "${"不能小于".tl} $_minSize MB",
+            ),
+          ).paddingHorizontal(16),
+        ],
+      ),
+      actions: [
+        Button.filled(
+          onPressed: _confirm,
+          child: Text("确认".tl),
+        ),
+      ],
+    );
+  }
 }

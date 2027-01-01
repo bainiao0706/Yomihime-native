@@ -4,12 +4,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:pica_comic/foundation/appdata.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
+import 'package:pica_comic/foundation/image_translation/mcp_translation.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
+import 'package:pica_comic/foundation/image_translation/translation_activity.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
 import 'package:pica_comic/foundation/image_translation/translation_models.dart';
 import 'package:pica_comic/foundation/image_translation/translation_pipeline.dart';
 import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/foundation/image_translation/translation_types.dart';
+import 'package:pica_comic/foundation/image_translation/translation_worker.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/utils/io.dart';
 
@@ -74,6 +77,7 @@ class _TranslationTask {
   /// languages.
   final TranslationConfig config;
   final TranslationChapterIdentity chapter;
+  final routeCurrent = McpTranslation.captureRoute();
   final listeners = <VoidCallback>[];
 }
 
@@ -98,12 +102,26 @@ class ImageTranslationService with ChangeNotifier {
   final _queue = <_TranslationTask>[];
   final _active = <_TranslationTask>{};
   final _retranslating = <String>{};
+  final Set<String> _canceledKeys = <String>{};
+  final _translatedController =
+      StreamController<({String cacheKey, InpaintMode mode})>.broadcast();
+
+  Stream<({String cacheKey, InpaintMode mode})> get onPageTranslated =>
+      _translatedController.stream;
+
+  int get activeCount =>
+      _active.where((t) => !_canceledKeys.contains(t.cacheKey)).length +
+      _retranslating.where((k) => !_canceledKeys.contains(k)).length;
+  int get queuedCount => _queue.where((t) => !_active.contains(t)).length;
 
   // Flutter's memory image cache outlives a reader route.
   final _pageRevisions = <String, int>{};
 
   int _cacheGeneration = 0;
   int get cacheGeneration => _cacheGeneration;
+  int _visualRevision = 0;
+  int get visualRevision => _visualRevision;
+  void _bumpVisual() => _visualRevision++;
   int revisionOf(String? cacheKey) => _pageRevisions[cacheKey] ?? 0;
 
   /// The done/failed markers describe a *rendered* image, so they key on the
@@ -135,7 +153,10 @@ class ImageTranslationService with ChangeNotifier {
     _failures.remove(key);
     _errors.remove(key);
     _noContent.remove(cacheKey);
-    if (_completed.add(key)) notifyListeners();
+    if (_completed.add(key)) {
+      _bumpVisual();
+      notifyListeners();
+    }
   }
 
   void reportRenderFailure(String cacheKey, InpaintMode mode, Object error) {
@@ -144,11 +165,15 @@ class ImageTranslationService with ChangeNotifier {
     _failures[key] = DateTime.now();
     _errors[key] = _briefError(error);
     Log.error('Image Translation', '译图渲染失败：$error');
+    _bumpVisual();
     notifyListeners();
   }
 
   /// Current per-page translation state, for the reader status badge.
   PageTranslationStatus statusOf(String cacheKey, InpaintMode mode) {
+    if (_canceledKeys.contains(cacheKey)) {
+      return PageTranslationStatus.idle;
+    }
     var renderKey = renderedKey(cacheKey, mode);
     if (_retranslating.contains(cacheKey)) {
       return PageTranslationStatus.translating;
@@ -206,8 +231,10 @@ class ImageTranslationService with ChangeNotifier {
   /// comic set to Korean needs the Korean model even if another comic reads fine
   /// with Japanese.
   static bool isReadyForLang(String sourceLang) {
-    if (!TranslationModels.isReadyFor(sourceLang)) {
-      return false;
+    if (McpTranslation.enabled) {
+      return McpTranslation.useLocalOcr
+          ? (McpTranslation.ready && TranslationModels.isReadyFor(sourceLang))
+          : McpTranslation.ready;
     }
     return LlmTranslator.isConfigured;
   }
@@ -280,6 +307,7 @@ class ImageTranslationService with ChangeNotifier {
     }
     appdata.translationImplicitData[_enabledComicsKey] = map;
     appdata.writeImplicitData();
+    instance._bumpVisual();
     instance.notifyListeners();
   }
 
@@ -418,6 +446,7 @@ class ImageTranslationService with ChangeNotifier {
     _failures.clear();
     _errors.clear();
     _cacheGeneration++;
+    _bumpVisual();
     notifyListeners();
     return removed;
   }
@@ -519,7 +548,9 @@ class ImageTranslationService with ChangeNotifier {
     }
     var pipeline = _pipeline ??= PageTranslationPipeline();
     final rendered = await pipeline.renderPage(
-      await loadOriginal(), regions, mode: mode,
+      await loadOriginal(),
+      regions,
+      mode: mode,
     );
     if (forExport) return rendered;
     await CacheManager().writeCache(renderKey, rendered, _imageCacheDuration);
@@ -544,20 +575,43 @@ class ImageTranslationService with ChangeNotifier {
     String? legacyCacheKey,
     bool Function()? shouldCancel,
   }) async {
-    var outcome = await _translateToCache(
-      cacheKey,
-      comicKey,
-      imageBytes,
-      config,
-      chapter: chapter,
-      legacyCacheKey: legacyCacheKey,
-      shouldCancel: shouldCancel,
-    );
-    if (outcome == _TranslateOutcome.noContent) {
-      return false;
+    try {
+      var outcome = await _translateToCache(
+        cacheKey,
+        comicKey,
+        imageBytes,
+        config,
+        chapter: chapter,
+        legacyCacheKey: legacyCacheKey,
+        shouldCancel: shouldCancel,
+      );
+      if (outcome == _TranslateOutcome.noContent) {
+        TranslationActivityTracker.instance.markDone(
+          cacheKey: cacheKey,
+          message: '未检测到需要翻译的文本',
+        );
+        return false;
+      }
+      markTranslated(cacheKey, config.mode);
+      if (outcome == _TranslateOutcome.translated) {
+        TranslationActivityTracker.instance.markDone(
+          cacheKey: cacheKey,
+          message: '翻译完成',
+        );
+      } else {
+        TranslationActivityTracker.instance.removeJob(cacheKey);
+      }
+      return true;
+    } on PipelineCanceled {
+      TranslationActivityTracker.instance.removeJob(cacheKey);
+      rethrow;
+    } catch (e) {
+      TranslationActivityTracker.instance.markFailed(
+        cacheKey: cacheKey,
+        error: _briefError(e),
+      );
+      rethrow;
     }
-    markTranslated(cacheKey, config.mode);
-    return true;
   }
 
   /// Replaces only this page after a fresh translation has rendered successfully.
@@ -573,22 +627,100 @@ class ImageTranslationService with ChangeNotifier {
         !_retranslating.add(cacheKey)) {
       throw StateError('Page translation already in progress');
     }
+    _canceledKeys.remove(cacheKey);
     _releaseTimer?.cancel();
+    TranslationActivityTracker.instance.markStage(
+      cacheKey: cacheKey,
+      stage: TranslationJobStage.translating,
+      comicTitle: chapter.comicTitle,
+      detail: '重新翻译',
+      progress: McpTranslation.useVisionDelegation ? 0.45 : 0.05,
+      providerLabel: McpTranslation.useVisionDelegation ? '视觉直传' : null,
+    );
     notifyListeners();
     try {
       final pipeline = _pipeline ??= PageTranslationPipeline();
+      if (!McpTranslation.useVisionDelegation) {
+        TranslationActivityTracker.instance.markStage(
+          cacheKey: cacheKey,
+          stage: TranslationJobStage.ocr,
+          comicTitle: chapter.comicTitle,
+        );
+      }
       final analysis = await pipeline.analyzePage(
         imageBytes,
         sourceLang: _effectiveSourceFor(comicKey, config),
         targetLang: config.targetLang,
         glossary: _glossaryFor(comicKey),
+        cacheKey: cacheKey,
+        shouldCancel: () => _canceledKeys.contains(cacheKey),
+        onOcrProgress: (event) {
+          if (_canceledKeys.contains(cacheKey)) return;
+          TranslationActivityTracker.instance.markStage(
+            cacheKey: cacheKey,
+            stage: TranslationJobStage.ocr,
+            comicTitle: chapter.comicTitle,
+            detail: event.detail,
+            progress: event.progress,
+            currentStep: event.currentStep,
+            totalSteps: event.totalSteps,
+            providerLabel: event.providerLabel,
+            log: false,
+          );
+        },
+        onTranslating: (count) {
+          if (_canceledKeys.contains(cacheKey)) return;
+          TranslationActivityTracker.instance.markStage(
+            cacheKey: cacheKey,
+            stage: TranslationJobStage.translating,
+            comicTitle: chapter.comicTitle,
+            detail: '调用模型翻译（共 $count 处文本）',
+            progress: 0.68,
+            totalSteps: count,
+          );
+        },
       );
-      if (analysis.regions.isEmpty) return false;
+      if (_canceledKeys.contains(cacheKey)) {
+        throw const PipelineCanceled();
+      }
+      if (analysis.regions.isEmpty) {
+        final store = TranslationStore();
+        if (legacyCacheKey != null) {
+          store.adoptLegacyKey(legacyCacheKey, cacheKey);
+        }
+        for (final mode in InpaintMode.values) {
+          final key = renderedKey(cacheKey, mode);
+          await CacheManager().delete(key);
+          _completed.remove(key);
+          _errors.remove(key);
+          _failures.remove(key);
+        }
+        store.put(cacheKey, const [], chapter: chapter);
+        _noContent.add(cacheKey);
+        _pageRevisions[cacheKey] = revisionOf(cacheKey) + 1;
+        TranslationActivityTracker.instance.markDone(
+          cacheKey: cacheKey,
+          message: '未检测到需要翻译的文本',
+        );
+        _bumpVisual();
+        notifyListeners();
+        return false;
+      }
+      TranslationActivityTracker.instance.markStage(
+        cacheKey: cacheKey,
+        stage: TranslationJobStage.rendering,
+        comicTitle: chapter.comicTitle,
+        detail: '擦除原文并绘制嵌字',
+        progress: 0.88,
+      );
       final bytes = await pipeline.renderPage(
         imageBytes,
         analysis.regions,
         mode: config.mode,
       );
+      if (_canceledKeys.contains(cacheKey)) {
+        throw const PipelineCanceled();
+      }
       final store = TranslationStore();
       if (legacyCacheKey != null) {
         store.adoptLegacyKey(legacyCacheKey, cacheKey);
@@ -608,12 +740,115 @@ class ImageTranslationService with ChangeNotifier {
       _noContent.remove(cacheKey);
       _updateLanguageLock(comicKey, analysis.languageVotes, config);
       _mergeGlossary(comicKey, analysis.newGlossary);
+      TranslationActivityTracker.instance.markDone(
+        cacheKey: cacheKey,
+        message: '翻译完成（${analysis.regions.length} 处）',
+      );
+      _translatedController.add((cacheKey: cacheKey, mode: config.mode));
+      _bumpVisual();
       return true;
+    } on PipelineCanceled {
+      TranslationActivityTracker.instance.removeJob(cacheKey);
+      return false;
+    } catch (e) {
+      TranslationActivityTracker.instance.markFailed(
+        cacheKey: cacheKey,
+        error: _briefError(e),
+      );
+      rethrow;
     } finally {
       _retranslating.remove(cacheKey);
+      _canceledKeys.remove(cacheKey);
       notifyListeners();
       if (_active.isEmpty && _queue.isEmpty) _scheduleRelease();
     }
+  }
+
+  // A background job and the reader can ask for the same uncached page.
+  // Share the expensive vision call while retaining independent render modes
+  // and per-waiter cancellation semantics.
+  final _visionPages = <(int, String), _SharedVisionEntry>{};
+
+  Future<PageAnalysis> _analyzeUncached(
+    PageTranslationPipeline pipeline,
+    String cacheKey,
+    Uint8List bytes,
+    String comicKey,
+    TranslationConfig config, {
+    String comicTitle = '',
+    bool Function()? shouldCancel,
+  }) {
+    Future<PageAnalysis> analyze(bool Function()? cancelCheck) =>
+        pipeline.analyzePage(
+          bytes,
+          sourceLang: _effectiveSourceFor(comicKey, config),
+          targetLang: config.targetLang,
+          glossary: _glossaryFor(comicKey),
+          cacheKey: cacheKey,
+          shouldCancel: cancelCheck,
+          onOcrProgress: (event) {
+            if (_canceledKeys.contains(cacheKey)) return;
+            TranslationActivityTracker.instance.markStage(
+              cacheKey: cacheKey,
+              stage: TranslationJobStage.ocr,
+              comicTitle: comicTitle,
+              detail: event.detail,
+              progress: event.progress,
+              currentStep: event.currentStep,
+              totalSteps: event.totalSteps,
+              providerLabel: event.providerLabel,
+              log: false,
+            );
+          },
+          onTranslating: (count) {
+            if (_canceledKeys.contains(cacheKey)) return;
+            TranslationActivityTracker.instance.markStage(
+              cacheKey: cacheKey,
+              stage: TranslationJobStage.translating,
+              comicTitle: comicTitle,
+              detail: '调用模型翻译（共 $count 处文本）',
+              progress: 0.68,
+              totalSteps: count,
+            );
+          },
+        );
+    if (!McpTranslation.useVisionDelegation) return analyze(shouldCancel);
+    final key = (_cacheGeneration, cacheKey);
+    final waiterCancel = shouldCancel ?? () => false;
+    var entry = _visionPages[key];
+    if (entry != null &&
+        entry.waiters.isNotEmpty &&
+        entry.waiters.every((fn) => fn())) {
+      // Every prior waiter already canceled; start a fresh request instead of
+      // attaching to an in-flight call that is tearing down.
+      entry = null;
+    }
+    if (entry == null) {
+      final waiters = <bool Function()>[waiterCancel];
+      late final _SharedVisionEntry created;
+      final future = analyze(
+        () => waiters.isNotEmpty && waiters.every((fn) => fn()),
+      ).whenComplete(() {
+        if (identical(_visionPages[key], created)) {
+          _visionPages.remove(key);
+        }
+      });
+      created = _SharedVisionEntry(future, waiters);
+      entry = created;
+      _visionPages[key] = created;
+    } else {
+      entry.waiters.add(waiterCancel);
+    }
+    final activeEntry = entry;
+    return activeEntry.future.then((analysis) {
+      activeEntry.waiters.remove(waiterCancel);
+      if (waiterCancel()) throw const PipelineCanceled();
+      return analysis;
+    }, onError: (Object error, StackTrace stackTrace) {
+      activeEntry.waiters.remove(waiterCancel);
+      if (waiterCancel()) throw const PipelineCanceled();
+      Error.throwWithStackTrace(error, stackTrace);
+    });
   }
 
   /// The shared translation core used by both the awaitable [translateOne]
@@ -631,6 +866,7 @@ class ImageTranslationService with ChangeNotifier {
     String? legacyCacheKey,
     bool Function()? shouldCancel,
   }) async {
+    final current = McpTranslation.captureRoute();
     TranslationStore().recordExistingChapter(chapter);
     var renderKey = renderedKey(cacheKey, config.mode);
     if (await CacheManager().findCache(renderKey) != null) {
@@ -641,12 +877,30 @@ class ImageTranslationService with ChangeNotifier {
     // another device via WebDAV) skips OCR and the paid LLM request entirely.
     var regions = _storedRegions(cacheKey, legacyCacheKey);
     if (regions == null) {
-      var analysis = await pipeline.analyzePage(
-        imageBytes,
-        sourceLang: _effectiveSourceFor(comicKey, config),
-        targetLang: config.targetLang,
-        glossary: _glossaryFor(comicKey),
+      if (!current() || (shouldCancel?.call() ?? false)) {
+        throw const PipelineCanceled();
+      }
+      TranslationActivityTracker.instance.markStage(
+        cacheKey: cacheKey,
+        stage: McpTranslation.useVisionDelegation
+            ? TranslationJobStage.translating
+            : TranslationJobStage.ocr,
+        comicTitle: chapter.comicTitle,
+        progress: McpTranslation.useVisionDelegation ? 0.45 : 0.05,
+        providerLabel: McpTranslation.useVisionDelegation ? '视觉直传' : null,
       );
+      var analysis = await _analyzeUncached(
+        pipeline,
+        cacheKey,
+        imageBytes,
+        comicKey,
+        config,
+        comicTitle: chapter.comicTitle,
+        shouldCancel: shouldCancel,
+      );
+      if (!current() || (shouldCancel?.call() ?? false)) {
+        throw const PipelineCanceled();
+      }
       _updateLanguageLock(comicKey, analysis.languageVotes, config);
       _mergeGlossary(comicKey, analysis.newGlossary);
       regions = analysis.regions;
@@ -661,11 +915,21 @@ class ImageTranslationService with ChangeNotifier {
       _noContent.add(cacheKey);
       return _TranslateOutcome.noContent;
     }
+    TranslationActivityTracker.instance.markStage(
+      cacheKey: cacheKey,
+      stage: TranslationJobStage.rendering,
+      comicTitle: chapter.comicTitle,
+      detail: '擦除原文并绘制嵌字',
+      progress: 0.88,
+    );
     var rendered = await pipeline.renderPage(
       imageBytes,
       regions,
       mode: config.mode,
     );
+    if (shouldCancel?.call() ?? false) {
+      throw const PipelineCanceled();
+    }
     await CacheManager().writeCache(renderKey, rendered, _imageCacheDuration);
     return _TranslateOutcome.translated;
   }
@@ -696,6 +960,13 @@ class ImageTranslationService with ChangeNotifier {
   }) async {
     var success = List.filled(pages.length, false);
     if (pages.isEmpty) return success;
+    final current = McpTranslation.captureRoute();
+    void checkCurrent() {
+      if (!current() || (shouldCancel?.call() ?? false)) {
+        throw const PipelineCanceled();
+      }
+    }
+
     TranslationStore().recordExistingChapter(chapter);
     var pipeline = _pipeline ??= PageTranslationPipeline();
     var sourceLang = _effectiveSourceFor(comicKey, config);
@@ -748,6 +1019,48 @@ class ImageTranslationService with ChangeNotifier {
           regionsOf[i] = stored;
           continue;
         }
+        checkCurrent();
+        if (McpTranslation.useVisionDelegation) {
+          onStage?.call(TranslationStage.translating, completedPages());
+          final analysis = await _analyzeUncached(
+            pipeline,
+            p.cacheKey,
+            p.imageBytes,
+            comicKey,
+            config,
+            comicTitle: chapter.comicTitle,
+            shouldCancel: shouldCancel,
+          );
+          TranslationStore()
+              .put(p.cacheKey, analysis.regions, chapter: chapter);
+          regionsOf[i] = analysis.regions;
+          continue;
+        }
+        if (!McpTranslation.enabled &&
+            !TranslationModels.isReadyFor(sourceLang)) {
+          final activeProvider = LlmProviderStore.active;
+          final isThirdPartyVision = !LlmTranslator.activeIsPublicFree &&
+              !(activeProvider?.isCustomScript ?? false);
+          if (isThirdPartyVision) {
+            onStage?.call(TranslationStage.translating, completedPages());
+            final analysis = await pipeline.analyzePage(
+              p.imageBytes,
+              sourceLang: sourceLang,
+              targetLang: config.targetLang,
+              glossary: _glossaryFor(comicKey),
+              shouldCancel: shouldCancel,
+            );
+            TranslationStore()
+                .put(p.cacheKey, analysis.regions, chapter: chapter);
+            regionsOf[i] = analysis.regions;
+            continue;
+          }
+          onStage?.call(TranslationStage.loadingModel, completedPages());
+          await TranslationModelStore.instance.downloadMissingFor(sourceLang);
+          if (!TranslationModels.isReadyFor(sourceLang)) {
+            throw StateError('自动下载 OCR 模型失败，请在「翻译模型」中手动下载');
+          }
+        }
         onStage?.call(
           pipeline.ocrIsWarm
               ? TranslationStage.recognizing
@@ -758,7 +1071,10 @@ class ImageTranslationService with ChangeNotifier {
           p.imageBytes,
           sourceLang: sourceLang,
           targetLang: config.targetLang,
+          cacheKey: p.cacheKey,
         );
+      } on PipelineCanceled {
+        rethrow;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch OCR failed: $e\n$s');
         settled[i] = true; // failed; success[i] stays false
@@ -775,28 +1091,47 @@ class ImageTranslationService with ChangeNotifier {
     _updateLanguageLock(comicKey, votes, config);
 
     var texts = <String>[];
+    final layout = <List<int>>[];
     var sliceAt = List<int>.filled(pages.length, 0);
     for (var i = 0; i < pages.length; i++) {
       var po = pendingOcr[i];
       if (po == null) continue;
       sliceAt[i] = texts.length;
+      layout.addAll(po.layout(i));
       texts.addAll(po.pending.map((b) => b.text));
     }
 
     var batchOk = true;
     var translated = const <String>[];
+    var issues = const <int, String>{};
     if (texts.isNotEmpty) {
-      if (shouldCancel?.call() ?? false) throw const PipelineCanceled();
+      checkCurrent();
       onStage?.call(TranslationStage.translating, completedPages());
+      checkCurrent();
       try {
-        var result = await LlmTranslator.translateBatch(
-          texts,
-          config.targetLang,
-          glossary: _glossaryFor(comicKey),
-          sourceLang: _effectiveSourceFor(comicKey, config),
-        );
+        var result = McpTranslation.useLocalOcr
+            ? await McpTranslation.translateTexts(
+                texts,
+                config.targetLang,
+                layout: layout,
+                glossary: _glossaryFor(comicKey),
+                sourceLang: _effectiveSourceFor(comicKey, config),
+                shouldCancel: shouldCancel,
+              )
+            : await LlmTranslator.translateBatch(
+                texts,
+                config.targetLang,
+                layout: layout,
+                glossary: _glossaryFor(comicKey),
+                sourceLang: _effectiveSourceFor(comicKey, config),
+                shouldCancel: shouldCancel,
+              );
+        checkCurrent();
         _mergeGlossary(comicKey, result.glossary);
         translated = result.texts;
+        issues = result.issues;
+      } on PipelineCanceled {
+        rethrow;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch translate failed: $e\n$s');
         batchOk = false;
@@ -819,7 +1154,8 @@ class ImageTranslationService with ChangeNotifier {
       try {
         regionsOf[i] = [
           ...po.ready,
-          ...pipeline.regionsFromTranslation(po.pending, slice),
+          ...pipeline.regionsFromTranslation(po.pending, slice,
+              issues: issues, offset: sliceAt[i]),
         ];
         // Keep paid results before a chapter pause can interrupt rendering.
         TranslationStore().put(
@@ -892,7 +1228,9 @@ class ImageTranslationService with ChangeNotifier {
     required TranslationChapterIdentity chapter,
     String? legacyCacheKey,
   }) {
-    if (_noContent.contains(cacheKey) || _retranslating.contains(cacheKey)) {
+    if (_noContent.contains(cacheKey) ||
+        _retranslating.contains(cacheKey) ||
+        _canceledKeys.contains(cacheKey)) {
       return;
     }
     var renderKey = renderedKey(cacheKey, config.mode);
@@ -918,6 +1256,9 @@ class ImageTranslationService with ChangeNotifier {
         return;
       }
       _queue.remove(oldest);
+      if (!_queue.any((task) => task.cacheKey == oldest.cacheKey)) {
+        TranslationActivityTracker.instance.removeJob(oldest.cacheKey);
+      }
       _pageRevisions[oldest.cacheKey] = revisionOf(oldest.cacheKey) + 1;
     }
     _queue.add(
@@ -931,17 +1272,22 @@ class ImageTranslationService with ChangeNotifier {
         legacyCacheKey,
       )..listeners.add(onTranslated),
     );
+    TranslationActivityTracker.instance.markQueued(
+      cacheKey: cacheKey,
+      comicTitle: chapter.comicTitle,
+    );
     _releaseTimer?.cancel();
     _pump();
-    if (_queue.length < _maxQueueLength) notifyListeners();
+    notifyListeners();
   }
 
   void _pump() {
     while (_active.length < _maxConcurrent) {
       // Different render modes share one text result. Let the first request
       // finish before starting another mode for the same page.
-      final next = _queue.where((t) =>
-          !_active.any((active) => active.cacheKey == t.cacheKey)).firstOrNull;
+      final next = _queue
+          .where((t) => !_active.any((active) => active.cacheKey == t.cacheKey))
+          .firstOrNull;
       if (next == null) break;
       _active.add(next);
       unawaited(_process(next));
@@ -950,16 +1296,23 @@ class ImageTranslationService with ChangeNotifier {
 
   Future<void> _process(_TranslationTask task) async {
     var renderKey = renderedKey(task.cacheKey, task.config.mode);
+    var shouldNotifyDone = false;
+    var freshlyTranslated = false;
     try {
       // The comic's translation settings may have changed while this page sat
       // in the queue; its key then belongs to a superseded language pair, so
       // drop it rather than paying for a translation nothing will read.
       var current = TranslationConfig.of(task.cid, task.sourceKey);
-      if (!task.cacheKey.startsWith(current.cachePrefix) ||
+      if (!task.routeCurrent() ||
+          !task.cacheKey.startsWith(current.cachePrefix) ||
           current.mode != task.config.mode ||
-          !isEnabledForComic(task.cid, task.sourceKey ?? localTranslationSourceKey)) {
+          !isEnabledForComic(
+              task.cid, task.sourceKey ?? localTranslationSourceKey)) {
         _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
-        return;
+        throw const PipelineCanceled();
+      }
+      if (_canceledKeys.contains(task.cacheKey)) {
+        throw const PipelineCanceled();
       }
       var outcome = await _translateToCache(
         task.cacheKey,
@@ -968,24 +1321,54 @@ class ImageTranslationService with ChangeNotifier {
         task.config,
         chapter: task.chapter,
         legacyCacheKey: task.legacyCacheKey,
+        shouldCancel: () => _canceledKeys.contains(task.cacheKey),
       );
+      if (_canceledKeys.contains(task.cacheKey)) {
+        throw const PipelineCanceled();
+      }
       _errors.remove(renderKey);
-      if (outcome != _TranslateOutcome.noContent) {
-        _notifyDone(task);
+      if (outcome == _TranslateOutcome.noContent) {
+        TranslationActivityTracker.instance.markDone(
+          cacheKey: task.cacheKey,
+          message: '无需要翻译的文本',
+        );
+      } else {
+        shouldNotifyDone = true;
+        freshlyTranslated = outcome == _TranslateOutcome.translated;
+        TranslationActivityTracker.instance.markDone(
+          cacheKey: task.cacheKey,
+          message: outcome == _TranslateOutcome.alreadyCached ? '命中缓存' : '翻译完成',
+        );
+      }
+    } on PipelineCanceled {
+      TranslationActivityTracker.instance.removeJob(task.cacheKey);
+    } catch (e, s) {
+      if (_canceledKeys.contains(task.cacheKey) || !task.routeCurrent()) {
+        TranslationActivityTracker.instance.removeJob(task.cacheKey);
+        return;
+      }
+      final brief = _briefError(e);
+      _failures[renderKey] = DateTime.now();
+      _errors[renderKey] = brief;
+      TranslationActivityTracker.instance.markFailed(
+        cacheKey: task.cacheKey,
+        error: brief,
+      );
+      Log.error('Image Translation', 'Failed to translate page: $e\n$s');
+    } finally {
+      final wasCanceled = _canceledKeys.contains(task.cacheKey);
+      _queue.remove(task);
+      _active.remove(task);
+      if (!_active.any((t) => t.cacheKey == task.cacheKey) &&
+          !_queue.any((t) => t.cacheKey == task.cacheKey) &&
+          !_retranslating.contains(task.cacheKey)) {
+        _canceledKeys.remove(task.cacheKey);
+      }
+      if (shouldNotifyDone && !wasCanceled) {
+        _notifyDone(task, emitTranslatedEvent: freshlyTranslated);
       } else {
         notifyListeners();
       }
-    } on PipelineCanceled {
-      // ignore
-    } catch (e, s) {
-      _failures[renderKey] = DateTime.now();
-      _errors[renderKey] = _briefError(e);
-      Log.error('Image Translation', 'Failed to translate page: $e\n$s');
-    } finally {
-      _queue.remove(task);
-      _active.remove(task);
-      // The active marker takes precedence over failure in statusOf.
-      if (_failures.containsKey(renderKey)) notifyListeners();
       if (_queue.isEmpty && _active.isEmpty) {
         _scheduleRelease();
       } else {
@@ -1015,12 +1398,13 @@ class ImageTranslationService with ChangeNotifier {
   }
 
   String _effectiveSourceFor(String comicKey, TranslationConfig config) {
-    if (config.sourceLang != 'auto') {
+    if (McpTranslation.useVisionDelegation || config.sourceLang != 'auto') {
       return config.sourceLang;
     }
     final locked = _langLocks[comicKey];
     return locked != null && TranslationModels.isReadyFor(locked)
-        ? locked : 'auto';
+        ? locked
+        : 'auto';
   }
 
   void _updateLanguageLock(
@@ -1270,7 +1654,7 @@ class ImageTranslationService with ChangeNotifier {
     appdata.writeImplicitData();
   }
 
-  void _notifyDone(_TranslationTask task) {
+  void _notifyDone(_TranslationTask task, {bool emitTranslatedEvent = false}) {
     _completed.add(renderedKey(task.cacheKey, task.config.mode));
     for (var listener in task.listeners) {
       try {
@@ -1279,12 +1663,19 @@ class ImageTranslationService with ChangeNotifier {
         Log.warning('Image Translation', '图片缓存刷新失败：$e');
       }
     }
+    if (emitTranslatedEvent) {
+      _translatedController.add(
+        (cacheKey: task.cacheKey, mode: task.config.mode),
+      );
+    }
+    _bumpVisual();
     notifyListeners();
   }
 
   /// Frees model memory after the reader has been idle for a while.
   void _scheduleRelease() {
     _releaseTimer?.cancel();
+    if (_pipeline == null) return;
     _releaseTimer = Timer(_idleReleaseDelay, () {
       if (_active.isNotEmpty ||
           _queue.isNotEmpty ||
@@ -1297,15 +1688,116 @@ class ImageTranslationService with ChangeNotifier {
     });
   }
 
-  /// Drops queued-but-not-started work (e.g. when leaving the reader).
-  void clearQueue() {
+  void translationEngineChanged() {
+    clearQueue();
+    _cacheGeneration++;
+    _bumpVisual();
+    _failures.clear();
+    _errors.clear();
+    notifyListeners();
+  }
+
+  /// Whether [cacheKey] currently has a non-canceled translation in flight or queued.
+  bool isPageInProgress(String cacheKey) =>
+      (_retranslating.contains(cacheKey) &&
+          !_canceledKeys.contains(cacheKey)) ||
+      _queue.any(
+        (t) => t.cacheKey == cacheKey && !_canceledKeys.contains(t.cacheKey),
+      );
+
+  void _disableAutoTranslateOnCancel() {
+    if (!TranslationConfig.autoTranslateOnRead) return;
+    appdata.translationSettings[TranslationConfig.autoTranslateOnReadKey] =
+        false;
+    appdata.saveData();
+    TranslationActivityTracker.instance.markCanceled(
+      cacheKey: 'auto_translate',
+      pageLabel: '自动翻译',
+      message: '已取消队列，自动关闭「阅读时自动翻译」',
+    );
+  }
+
+  /// Cancels a single queued or in-flight translation task.
+  bool cancelTask(String cacheKey) {
+    final activeMatch = (_active.any((t) => t.cacheKey == cacheKey) ||
+            _retranslating.contains(cacheKey)) &&
+        !_canceledKeys.contains(cacheKey);
+    var queuedRemoved = false;
+    _queue.removeWhere((task) {
+      if (task.cacheKey != cacheKey || _active.contains(task)) return false;
+      _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
+      queuedRemoved = true;
+      return true;
+    });
+    if (!activeMatch && !queuedRemoved) {
+      return false;
+    }
+    if (activeMatch) {
+      _canceledKeys.add(cacheKey);
+      TranslationWorker.instance.abortByTag(cacheKey);
+      if (McpTranslation.enabled) {
+        McpTranslation.abortActive();
+      }
+    }
+    TranslationActivityTracker.instance.markCanceled(cacheKey: cacheKey);
+    _disableAutoTranslateOnCancel();
+    if (_queue.isEmpty && _active.isEmpty && _retranslating.isEmpty) {
+      _scheduleRelease();
+    }
+    notifyListeners();
+    return true;
+  }
+
+  /// Cancels all queued and in-flight translation tasks, kills busy OCR
+  /// workers, and terminates active CLI subprocesses / warm agy sessions.
+  void cancelAll() {
+    final newlyCanceledActive = <String>{
+      for (final task in _active) task.cacheKey,
+      ..._retranslating,
+    }.where((k) => !_canceledKeys.contains(k)).toList();
+    _canceledKeys.addAll(newlyCanceledActive);
+    var queuedRemoved = false;
     _queue.removeWhere((task) {
       if (_active.contains(task)) return false;
       _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
+      queuedRemoved = true;
+      return true;
+    });
+    final abortedWorker = TranslationWorker.instance.abortAll();
+    McpTranslation.abortActive();
+    final tracker = TranslationActivityTracker.instance;
+    tracker.clearQueuedJobs();
+    for (final key in newlyCanceledActive) {
+      tracker.markCanceled(cacheKey: key);
+    }
+    final disabledAuto = TranslationConfig.autoTranslateOnRead;
+    _disableAutoTranslateOnCancel();
+    if (_queue.isEmpty && _active.isEmpty && _retranslating.isEmpty) {
+      _scheduleRelease();
+    }
+    if (newlyCanceledActive.isNotEmpty ||
+        queuedRemoved ||
+        abortedWorker ||
+        disabledAuto) {
+      notifyListeners();
+    }
+  }
+
+  /// Drops queued-but-not-started work (e.g. when leaving the reader).
+  void clearQueue() {
+    var removed = false;
+    _queue.removeWhere((task) {
+      if (_active.contains(task)) return false;
+      _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
+      removed = true;
       return true;
     });
     if (_queue.isEmpty && _active.isEmpty) {
       _scheduleRelease();
+    }
+    if (removed) {
+      TranslationActivityTracker.instance.clearQueuedJobs();
+      notifyListeners();
     }
   }
 
@@ -1316,4 +1808,11 @@ class ImageTranslationService with ChangeNotifier {
       PaintingBinding.instance.imageCache.evict(provider);
     });
   }
+}
+
+class _SharedVisionEntry {
+  _SharedVisionEntry(this.future, this.waiters);
+
+  final Future<PageAnalysis> future;
+  final List<bool Function()> waiters;
 }

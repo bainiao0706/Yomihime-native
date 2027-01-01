@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:pica_comic/network/http_client.dart';
+import 'package:dio/io.dart';
 import 'package:pica_comic/utils/extensions.dart';
 
 class FileDownloader {
@@ -20,7 +20,40 @@ class FileDownloader {
 
   late int _fileSize;
 
-  final _dio = Dio();
+  final Dio _dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 20),
+    receiveTimeout: const Duration(seconds: 60),
+    sendTimeout: const Duration(seconds: 30),
+  ));
+
+  void _applyProxy() {
+    final proxyStr = proxy?.trim();
+    final formatted = (proxyStr != null && proxyStr.isNotEmpty && proxyStr != "0")
+        ? "PROXY $proxyStr;"
+        : null;
+    _dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20);
+        client.findProxy = (uri) {
+          final h = uri.host.toLowerCase();
+          if (h == 'localhost' ||
+              h == '127.0.0.1' ||
+              h == '::1' ||
+              h == '[::1]' ||
+              h.startsWith('127.')) {
+            return "DIRECT";
+          }
+          return formatted ?? "DIRECT";
+        };
+        return client;
+      },
+    );
+  }
+
+  void close({bool force = false}) {
+    _dio.close(force: force);
+  }
 
   RandomAccessFile? _file;
 
@@ -31,18 +64,30 @@ class FileDownloader {
   int _kChunkSize = 16 * 1024 * 1024;
 
   bool _canceled = false;
+  bool _started = false;
+  int _lastStatusWriteBytes = 0;
+  DateTime _lastStatusWriteTime = DateTime.fromMillisecondsSinceEpoch(0);
+  static const int _statusWriteByteThreshold = 2 * 1024 * 1024;
+  static const Duration _statusWriteInterval = Duration(seconds: 1);
+  static final RegExp _contentRangeRegex =
+      RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+)$', caseSensitive: false);
 
   late List<_DownloadBlock> _blocks;
 
-  Future<void> _writeStatus() async {
+  Future<void> _writeStatus({bool force = false}) async {
+    final now = DateTime.now();
+    if (!force &&
+        (_currentBytes - _lastStatusWriteBytes) < _statusWriteByteThreshold &&
+        now.difference(_lastStatusWriteTime) < _statusWriteInterval) {
+      return;
+    }
     final target = File("$savePath.download");
     final temp = File("$savePath.download.tmp");
     final content = _blocks.map((e) => e.toString()).join("\n");
     await temp.writeAsString(content, flush: true);
-    if (await target.exists()) {
-      await target.delete();
-    }
     await temp.rename(target.path);
+    _lastStatusWriteBytes = _currentBytes;
+    _lastStatusWriteTime = now;
   }
 
   Future<void> _readStatus() async {
@@ -98,6 +143,10 @@ class FileDownloader {
     }
 
     await _prepareFile();
+    if (_canceled) {
+      await _closeFile();
+      return;
+    }
 
     if (File("$savePath.download").existsSync()) {
       try {
@@ -152,12 +201,16 @@ class FileDownloader {
       }
       _currentBytes = 0;
       _lastBytes = 0;
-      await _writeStatus();
+      await _writeStatus(force: true);
     }
   }
 
   Stream<DownloadingStatus> start() {
-    setProxy(proxy);
+    if (_started) {
+      throw StateError('FileDownloader.start() has already been called.');
+    }
+    _started = true;
+    _applyProxy();
     var stream = StreamController<DownloadingStatus>();
     _download(stream);
     return stream.stream;
@@ -169,6 +222,16 @@ class FileDownloader {
     }
   }
 
+  Future<void> _closeFile() async {
+    final f = _file;
+    _file = null;
+    if (f != null) {
+      try {
+        await f.close();
+      } catch (_) {}
+    }
+  }
+
   void _download(StreamController<DownloadingStatus> resultStream) async {
     _cancelToken = CancelToken();
     try {
@@ -177,8 +240,7 @@ class FileDownloader {
 
       if (_canceled) {
         await _writeChain;
-        await _file?.close();
-        _file = null;
+        await _closeFile();
         if (!resultStream.isClosed) {
           resultStream.close();
         }
@@ -187,8 +249,7 @@ class FileDownloader {
 
       // check if file is downloaded
       if (_fileSize > 0 && _currentBytes >= _fileSize) {
-        await _file?.close();
-        _file = null;
+        await _closeFile();
         final statusFile = File("$savePath.download");
         if (await statusFile.exists()) {
           await statusFile.delete();
@@ -219,8 +280,8 @@ class FileDownloader {
       // start downloading
       await _scheduleDownload();
       await _writeChain;
-      await _file?.close();
-      _file = null;
+      await _writeStatus(force: true);
+      await _closeFile();
 
       if (_canceled) {
         if (!resultStream.isClosed) {
@@ -246,8 +307,7 @@ class FileDownloader {
       }
     } catch (e, s) {
       await _writeChain;
-      await _file?.close();
-      _file = null;
+      await _closeFile();
       if (!resultStream.isClosed) {
         resultStream.addError(e, s);
         resultStream.close();
@@ -318,61 +378,96 @@ class FileDownloader {
   Future<void> _fetchBlock(_DownloadBlock block) async {
     final start = block.start;
     final end = block.end;
+    int zeroByteRetries = 0;
+    const maxZeroByteRetries = 3;
 
     try {
-      final rangeStart = start + block.downloadedBytes;
-      if (start >= _fileSize || rangeStart >= end) {
-        return;
-      }
-
-      var options = Options(
-        responseType: ResponseType.stream,
-        headers: {
-          "Range": "bytes=$rangeStart-${end - 1}",
-          "Accept": "*/*",
-          // Must disable transparent compression so byte offsets remain exact.
-          "Accept-Encoding": "identity",
-        },
-        preserveHeaderCase: true,
-        validateStatus: (status) => status == 206 || status == 200,
-      );
-      var res = await _dio.get<ResponseBody>(
-        url,
-        options: options,
-        cancelToken: _cancelToken,
-      );
-      if (_canceled) return;
-      if (res.data == null) {
-        throw Exception("Failed to block $start-$end");
-      }
-      if (res.statusCode == 200) {
-        if (start != 0 || block.downloadedBytes != 0) {
-          throw Exception("Server ignored Range header (returned HTTP 200)");
+      while (!_canceled) {
+        final rangeStart = start + block.downloadedBytes;
+        if (start >= _fileSize || rangeStart >= end) {
+          return;
         }
-      } else if (res.statusCode == 206) {
-        final contentRange = res.headers.value("content-range");
-        if (contentRange != null && !contentRange.startsWith("bytes $rangeStart-")) {
-          throw Exception("Unexpected Content-Range: $contentRange (expected $rangeStart)");
-        }
-      } else {
-        throw Exception("Unexpected HTTP ${res.statusCode} for block $start-$end");
-      }
 
-      var buffer = <int>[];
-      await for (var data in res.data!.stream) {
+        var options = Options(
+          responseType: ResponseType.stream,
+          headers: {
+            "Range": "bytes=$rangeStart-${end - 1}",
+            "Accept": "*/*",
+            // Must disable transparent compression so byte offsets remain exact.
+            "Accept-Encoding": "identity",
+          },
+          preserveHeaderCase: true,
+          validateStatus: (status) => status == 206 || status == 200,
+        );
+        var res = await _dio.get<ResponseBody>(
+          url,
+          options: options,
+          cancelToken: _cancelToken,
+        );
         if (_canceled) return;
-        buffer.addAll(data);
-        if (buffer.length >= 64 * 1024) {
+        if (res.data == null) {
+          throw Exception("Failed to block $start-$end");
+        }
+        if (res.statusCode == 200) {
+          if (_blocks.length > 1 || start != 0 || block.downloadedBytes != 0) {
+            throw Exception("Server ignored Range header (returned HTTP 200)");
+          }
+        } else if (res.statusCode == 206) {
+          final contentRange = res.headers.value("content-range")?.trim();
+          final match = contentRange == null
+              ? null
+              : _contentRangeRegex.firstMatch(contentRange);
+          if (match == null) {
+            throw Exception("Invalid Content-Range header: $contentRange");
+          }
+          final crStart = int.tryParse(match.group(1)!);
+          final crEnd = int.tryParse(match.group(2)!);
+          final crTotal = int.tryParse(match.group(3)!);
+          if (crStart == null ||
+              crEnd == null ||
+              crTotal == null ||
+              crStart != rangeStart ||
+              crTotal != _fileSize ||
+              crEnd < crStart ||
+              crEnd >= _fileSize) {
+            throw Exception(
+                "Unexpected Content-Range: $contentRange (expected start=$rangeStart, total=$_fileSize)");
+          }
+        } else {
+          throw Exception(
+              "Unexpected HTTP ${res.statusCode} for block $start-$end");
+        }
+
+        int receivedForAttempt = 0;
+        var buffer = <int>[];
+        await for (var data in res.data!.stream) {
+          if (_canceled) return;
+          if (data.isEmpty) continue;
+          receivedForAttempt += data.length;
+          buffer.addAll(data);
+          if (buffer.length >= 64 * 1024) {
+            final chunk = List<int>.from(buffer);
+            buffer.clear();
+            await _flushBuffer(block, chunk);
+          }
+        }
+
+        if (buffer.isNotEmpty && !_canceled) {
           final chunk = List<int>.from(buffer);
           buffer.clear();
           await _flushBuffer(block, chunk);
         }
-      }
 
-      if (buffer.isNotEmpty && !_canceled) {
-        final chunk = List<int>.from(buffer);
-        buffer.clear();
-        await _flushBuffer(block, chunk);
+        if (_canceled) return;
+        if (receivedForAttempt == 0 && res.statusCode == 206) {
+          zeroByteRetries++;
+          if (zeroByteRetries >= maxZeroByteRetries) {
+            throw Exception(
+                "Server returned empty 206 response $maxZeroByteRetries times for block $start-$end");
+          }
+          continue;
+        }
+        return;
       }
     } finally {
       block.downloading = false;
@@ -387,8 +482,8 @@ class FileDownloader {
     try {
       await _writeChain;
     } finally {
-      await _file?.close();
-      _file = null;
+      await _closeFile();
+      close(force: true);
     }
   }
 }

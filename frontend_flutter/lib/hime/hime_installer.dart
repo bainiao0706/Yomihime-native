@@ -401,9 +401,25 @@ class HimeInstaller {
       try {
         await registry.registerInstalled(installed);
       } catch (_) {
-        await currentDir.rename(stagingDir.path);
-        if (movedCurrentToPrev) await previousDir.rename(currentDir.path);
-        if (movedOldPrev) await backupPrevDir.rename(previousDir.path);
+        try {
+          if (await currentDir.exists() && !await stagingDir.exists()) {
+            await currentDir.rename(stagingDir.path);
+          }
+        } catch (_) {}
+        if (movedCurrentToPrev) {
+          try {
+            if (await previousDir.exists() && !await currentDir.exists()) {
+              await previousDir.rename(currentDir.path);
+            }
+          } catch (_) {}
+        }
+        if (movedOldPrev) {
+          try {
+            if (await backupPrevDir.exists() && !await previousDir.exists()) {
+              await backupPrevDir.rename(previousDir.path);
+            }
+          } catch (_) {}
+        }
         rethrow;
       }
       if (movedOldPrev && await backupPrevDir.exists()) {
@@ -445,6 +461,15 @@ class HimeInstaller {
     }
 
     final archiveBytes = await himeFile.readAsBytes();
+    if (archiveBytes.isEmpty) {
+      throw const HimeInstallException('安装包为空或已损坏', code: 'corrupted_zip');
+    }
+    if (archiveBytes.length > maxArchiveBytes) {
+      throw HimeInstallException(
+        '安装包体积超出 20 MiB 上限（当前 ${archiveBytes.length} 字节）',
+        code: 'archive_too_large',
+      );
+    }
     final archiveSha256 = sha256.convert(archiveBytes).toString();
 
     final ZipDecoder decoder = ZipDecoder();

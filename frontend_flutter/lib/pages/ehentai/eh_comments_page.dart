@@ -21,6 +21,12 @@ class CommentsPageLogic extends StateController {
   String? message;
   var controller = TextEditingController();
 
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
   void change() {
     isLoading = !isLoading;
     update();

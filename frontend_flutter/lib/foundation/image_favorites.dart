@@ -28,21 +28,25 @@ class ImageFavoriteManager {
   static bool get _available => HistoryManager()._ensureDbAvailable();
 
   /// 检查表image_favorites是否存在, 不存在则创建
+  static void ensureTable(Database db) {
+    db.execute("CREATE TABLE IF NOT EXISTS image_favorites ("
+        "id TEXT,"
+        "title TEXT NOT NULL,"
+        "cover TEXT NOT NULL,"
+        "ep INTEGER NOT NULL,"
+        "page INTEGER NOT NULL,"
+        "other TEXT NOT NULL,"
+        "PRIMARY KEY (id, ep, page)"
+        ");");
+  }
+
   static Future<void> init() async {
     if (!_available) {
       _cache = [];
       return;
     }
     await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
-      db.execute("CREATE TABLE IF NOT EXISTS image_favorites ("
-          "id TEXT,"
-          "title TEXT NOT NULL,"
-          "cover TEXT NOT NULL,"
-          "ep INTEGER NOT NULL,"
-          "page INTEGER NOT NULL,"
-          "other TEXT NOT NULL,"
-          "PRIMARY KEY (id, ep, page)"
-          ");");
+      ensureTable(db);
     });
     _cache = await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
       return db
@@ -128,6 +132,26 @@ class ImageFavoriteManager {
 
   static Future<void> delete(ImageFavorite favorite) {
     return deleteMultiple([favorite]);
+  }
+
+  static Future<void> clearAll() async {
+    _cache = [];
+    final file = File(_dbPath);
+    if (!await file.exists()) {
+      return;
+    }
+    await DatabaseGateway.instance.isolateOp(_dbPath, (db) {
+      final hasTable = db
+          .select(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_favorites';",
+          )
+          .isNotEmpty;
+      if (hasTable) {
+        db.execute("DELETE FROM image_favorites;");
+      }
+    });
+    Future.microtask(
+        () => StateController.findOrNull(tag: "me_page")?.update());
   }
 
   static bool exist(String id, int ep, int page) {

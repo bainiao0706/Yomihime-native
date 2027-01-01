@@ -365,8 +365,9 @@ class SourceBrowser {
         }
         final rawOrigin = data.origin.toString();
         final rawRequestUrl = data.requestUrl.toString();
-        final normalizedOrigin =
-            extractHttpOrigin(rawOrigin) ?? extractHttpOrigin(rawRequestUrl);
+        final trimmedOrigin = rawOrigin.trim();
+        final normalizedOrigin = extractHttpOrigin(rawOrigin) ??
+            (trimmedOrigin.isEmpty ? extractHttpOrigin(rawRequestUrl) : null);
         if (normalizedOrigin == null) {
           throw StateError('JS bridge origin cannot be verified: $rawOrigin');
         }
@@ -429,12 +430,23 @@ class SourceBrowser {
     );
   }
 
+  void _cancelPendingLoad(Object error) {
+    final pending = _pendingLoad;
+    _pendingLoad = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(error);
+    }
+  }
+
   Future<String> _waitForLoad(Completer<String> ready, int seconds) async {
     try {
       return await ready.future.timeout(Duration(seconds: seconds));
     } on TimeoutException {
       // A late stop cannot be attributed to the next navigation on this view.
-      if (identical(_pendingLoad, ready)) await dispose();
+      if (identical(_pendingLoad, ready)) {
+        _pendingLoad = null;
+        await dispose();
+      }
       rethrow;
     }
   }
@@ -691,7 +703,7 @@ class SourceBrowser {
 
   Future<String> stopLoading() async {
     final controller = _controller;
-    _pendingLoad = null;
+    _cancelPendingLoad(StateError('WebView2 loading stopped'));
     if (controller == null) return '';
     await controller.stopLoading();
     return '';
@@ -851,7 +863,7 @@ class SourceBrowser {
   }
 
   Future<void> dispose() async {
-    _pendingLoad = null;
+    _cancelPendingLoad(StateError('WebView2 disposed'));
     final view = _view;
     final leased = _leased;
     _view = null;

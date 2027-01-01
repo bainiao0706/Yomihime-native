@@ -76,26 +76,50 @@ class OverlayWidget extends StatefulWidget {
 }
 
 class _OverlayWidgetState extends State<OverlayWidget> {
-  static var overlayKey = GlobalKey<OverlayState>();
+  final GlobalKey<OverlayState> _overlayKey = GlobalKey<OverlayState>();
+  static _OverlayWidgetState? _activeState;
 
-  static var entries = <OverlayEntry>[];
+  static final entries = <OverlayEntry>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _activeState = this;
+  }
+
+  @override
+  void dispose() {
+    if (_activeState == this) {
+      _activeState = null;
+      for (var entry in List<OverlayEntry>.from(entries)) {
+        if (entry.mounted) {
+          entry.remove();
+        }
+      }
+      entries.clear();
+    }
+    super.dispose();
+  }
 
   static void addOverlay(OverlayEntry entry) {
-    if (overlayKey.currentState != null) {
-      overlayKey.currentState!.insert(entry);
+    final overlayState = _activeState?._overlayKey.currentState;
+    if (overlayState != null && overlayState.mounted) {
+      overlayState.insert(entry);
       entries.add(entry);
     }
   }
 
   static void remove(OverlayEntry entry) {
-    if (entries.remove(entry)) {
+    if (entries.remove(entry) && entry.mounted) {
       entry.remove();
     }
   }
 
   static void removeAll() {
-    for (var entry in entries) {
-      entry.remove();
+    for (var entry in List<OverlayEntry>.from(entries)) {
+      if (entry.mounted) {
+        entry.remove();
+      }
     }
     entries.clear();
   }
@@ -103,7 +127,7 @@ class _OverlayWidgetState extends State<OverlayWidget> {
   @override
   Widget build(BuildContext context) {
     return Overlay(
-      key: overlayKey,
+      key: _overlayKey,
       initialEntries: [OverlayEntry(builder: (context) => widget.child)],
     );
   }
@@ -182,96 +206,164 @@ Future<void> showInputDialog({
   Widget? prefix,
   String? suffixText,
 }) {
-  var controller = TextEditingController(text: initialValue);
-  bool isLoading = false;
-  String? error;
-
   return showDialog(
     context: context,
     builder: (context) {
-      return StatefulBuilder(
-        builder: (context, setState) {
-          return ContentDialog(
-            title: title,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (image != null)
-                  SizedBox(
-                    height: 108,
-                    child: Image.network(image, fit: BoxFit.none),
-                  ).paddingBottom(8),
-                if (image == null && imageData != null)
-                  SizedBox(
-                    height: 108,
-                    child: Image.memory(imageData, fit: BoxFit.none),
-                  ).paddingBottom(8),
-                TextField(
-                  controller: controller,
-                  keyboardType: keyboardType,
-                  inputFormatters: inputFormatters,
-                  decoration: InputDecoration(
-                    hintText: hintText,
-                    labelText: labelText,
-                    prefix: prefix,
-                    suffixText: suffixText,
-                    border: const OutlineInputBorder(),
-                    errorText: error,
-                  ),
-                ).paddingHorizontal(12),
-              ],
-            ),
-            actions: [
-              FilledButton(
-                onPressed: () {
-                  context.pop();
-                },
-                child: Text(cancelText.tl),
-              ),
-              FilledButton(
-                onPressed: isLoading
-                    ? null
-                    : () async {
-                        if (inputValidator != null &&
-                            !inputValidator.hasMatch(controller.text)) {
-                          setState(() => error = "Invalid input");
-                          return;
-                        }
-                        var futureOr = onConfirm(controller.text);
-                        Object? result;
-                        if (futureOr is Future) {
-                          setState(() => isLoading = true);
-                          result = await futureOr;
-                          setState(() => isLoading = false);
-                        } else {
-                          result = futureOr;
-                        }
-                        if (result == null) {
-                          // 延迟关闭对话框，确保 onConfirm 中的导航操作先执行
-                          // 避免同时关闭对话框和导航导致的 StateController 问题
-                          Future.delayed(const Duration(milliseconds: 100), () {
-                            if (context.mounted) {
-                              context.pop();
-                            }
-                          });
-                        } else {
-                          setState(() => error = result.toString());
-                        }
-                      },
-                child: isLoading
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Text(confirmText.tl),
-              ),
-            ],
-          );
-        },
+      return _InputDialog(
+        title: title,
+        hintText: hintText,
+        onConfirm: onConfirm,
+        initialValue: initialValue,
+        confirmText: confirmText,
+        cancelText: cancelText,
+        inputValidator: inputValidator,
+        image: image,
+        imageData: imageData,
+        keyboardType: keyboardType,
+        inputFormatters: inputFormatters,
+        labelText: labelText,
+        prefix: prefix,
+        suffixText: suffixText,
       );
     },
   );
+}
+
+class _InputDialog extends StatefulWidget {
+  const _InputDialog({
+    required this.title,
+    this.hintText,
+    required this.onConfirm,
+    this.initialValue,
+    required this.confirmText,
+    required this.cancelText,
+    this.inputValidator,
+    this.image,
+    this.imageData,
+    this.keyboardType,
+    this.inputFormatters,
+    this.labelText,
+    this.prefix,
+    this.suffixText,
+  });
+
+  final String title;
+  final String? hintText;
+  final FutureOr<Object?> Function(String) onConfirm;
+  final String? initialValue;
+  final String confirmText;
+  final String cancelText;
+  final RegExp? inputValidator;
+  final String? image;
+  final Uint8List? imageData;
+  final TextInputType? keyboardType;
+  final List<TextInputFormatter>? inputFormatters;
+  final String? labelText;
+  final Widget? prefix;
+  final String? suffixText;
+
+  @override
+  State<_InputDialog> createState() => _InputDialogState();
+}
+
+class _InputDialogState extends State<_InputDialog> {
+  late final TextEditingController controller =
+      TextEditingController(text: widget.initialValue);
+  bool isLoading = false;
+  String? error;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (widget.inputValidator != null &&
+        !widget.inputValidator!.hasMatch(controller.text)) {
+      setState(() => error = "Invalid input");
+      return;
+    }
+    Object? result;
+    try {
+      final futureOr = widget.onConfirm(controller.text);
+      if (futureOr is Future) {
+        if (mounted) setState(() => isLoading = true);
+        result = await futureOr;
+      } else {
+        result = futureOr;
+      }
+    } catch (e) {
+      result = e;
+    } finally {
+      if (mounted) setState(() => isLoading = false);
+    }
+    if (!mounted) return;
+    if (result == null) {
+      // 延迟关闭对话框，确保 onConfirm 中的导航操作先执行
+      // 避免同时关闭对话框和导航导致的 StateController 问题
+      Future.delayed(const Duration(milliseconds: 100), () {
+        if (mounted) {
+          context.pop();
+        }
+      });
+    } else {
+      setState(() => error = result.toString());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ContentDialog(
+      title: widget.title,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.image != null)
+            SizedBox(
+              height: 108,
+              child: Image.network(widget.image!, fit: BoxFit.none),
+            ).paddingBottom(8),
+          if (widget.image == null && widget.imageData != null)
+            SizedBox(
+              height: 108,
+              child: Image.memory(widget.imageData!, fit: BoxFit.none),
+            ).paddingBottom(8),
+          TextField(
+            controller: controller,
+            keyboardType: widget.keyboardType,
+            inputFormatters: widget.inputFormatters,
+            decoration: InputDecoration(
+              hintText: widget.hintText,
+              labelText: widget.labelText,
+              prefix: widget.prefix,
+              suffixText: widget.suffixText,
+              border: const OutlineInputBorder(),
+              errorText: error,
+            ),
+          ).paddingHorizontal(12),
+        ],
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () {
+            context.pop();
+          },
+          child: Text(widget.cancelText.tl),
+        ),
+        FilledButton(
+          onPressed: isLoading ? null : _submit,
+          child: isLoading
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(widget.confirmText.tl),
+        ),
+      ],
+    );
+  }
 }
 
 class LoadingDialogController {
@@ -334,11 +426,13 @@ LoadingDialogController showLoadingDialog(
     builder: (BuildContext context) {
       return StatefulBuilder(builder: (context, setState) {
         controller._setProgress = (value) {
+          if (!context.mounted) return;
           setState(() {
             controller._progress = value;
           });
         };
         controller._setMessage = (msg) {
+          if (!context.mounted) return;
           setState(() {
             controller._message = msg;
           });
@@ -374,7 +468,9 @@ LoadingDialogController showLoadingDialog(
   navigator.push(loadingDialogRoute).then((value) => controller.closed = true);
 
   controller.closeDialog = () {
-    navigator.removeRoute(loadingDialogRoute);
+    if (loadingDialogRoute.isActive && navigator.mounted) {
+      navigator.removeRoute(loadingDialogRoute);
+    }
   };
 
   return controller;

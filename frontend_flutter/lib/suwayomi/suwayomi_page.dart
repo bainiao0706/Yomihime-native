@@ -602,10 +602,12 @@ class _SuwayomiPageState extends State<SuwayomiPage>
         _handleGlobalInputAction(action);
       }
     });
-    service.init().then((_) {
-      if (!mounted) return;
-      setState(() {});
-    });
+    if (!service.isEmbeddedMode) {
+      service.init().then((_) {
+        if (!mounted) return;
+        setState(() {});
+      });
+    }
   }
 
   void _handleGlobalInputAction(InputAction action) {
@@ -669,7 +671,7 @@ class _SuwayomiPageState extends State<SuwayomiPage>
     if (oldWidget.initialTabIndex != widget.initialTabIndex &&
         _tabController.index != nextIndex) {
       _tabController.index = nextIndex;
-      if (nextIndex == 4 && service.status.connected) {
+      if (nextIndex == 4 && !service.isEmbeddedMode && service.status.connected) {
         service.refreshDownloads();
         service.refreshDownloadedChapters();
         service.refreshDownloadSettings();
@@ -679,7 +681,9 @@ class _SuwayomiPageState extends State<SuwayomiPage>
 
   void _onTabChanged() {
     if (_tabController.indexIsChanging) return;
-    if (_tabController.index == 4 && service.status.connected) {
+    if (_tabController.index == 4 &&
+        !service.isEmbeddedMode &&
+        service.status.connected) {
       service.refreshDownloads();
       service.refreshDownloadedChapters();
       service.refreshDownloadSettings();
@@ -1130,9 +1134,13 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                   const Tab(text: '历史'),
                   const Tab(text: '浏览'),
                   Tab(
-                    text: service.downloadQueue.isEmpty
-                        ? '更多'
-                        : '更多 (${service.downloadQueue.length})',
+                    text: () {
+                      final count = service.downloadQueue
+                          .where((item) =>
+                              !service.isMangaHiddenLocked(item.mangaId))
+                          .length;
+                      return count == 0 ? '更多' : '更多 ($count)';
+                    }(),
                   ),
                 ],
               )
@@ -1349,7 +1357,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
             final visibleCats = service.showHiddenLocked
                 ? service.categories
                 : service.categories.where((c) => !c.isHidden).toList();
-            final reorderable = visibleCats.where((c) => c.id != 0).toList();
+            final hasLockedHidden = !service.showHiddenLocked &&
+                service.categories.any((c) => c.id != 0 && c.isHidden);
+            final reorderable =
+                service.categories.where((c) => c.id != 0).toList();
             return AlertDialog(
               title: const Text('管理书架分类'),
               content: SizedBox(
@@ -1418,7 +1429,9 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                 trailing: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (cat.id != 0 && posInReorderable > 0)
+                                    if (cat.id != 0 &&
+                                        !hasLockedHidden &&
+                                        posInReorderable > 0)
                                       IconButton(
                                         tooltip: '上移',
                                         visualDensity: VisualDensity.compact,
@@ -1439,6 +1452,7 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                         },
                                       ),
                                     if (cat.id != 0 &&
+                                        !hasLockedHidden &&
                                         posInReorderable >= 0 &&
                                         posInReorderable <
                                             reorderable.length - 1)
@@ -2682,6 +2696,11 @@ class _SuwayomiPageState extends State<SuwayomiPage>
         ? service.categories
         : service.categories.where((c) => !c.isHidden).toList();
     final selected = Set<int>.from(manga.categoryIds);
+    final preservedHiddenIds = service.showHiddenLocked
+        ? const <int>[]
+        : manga.categoryIds
+            .where((id) => service.hiddenCategoryIds.contains(id))
+            .toList();
     final saved = await showBlurredDialog<List<int>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -2716,7 +2735,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, selected.toList()),
+              onPressed: () => Navigator.pop(
+                ctx,
+                {...selected, ...preservedHiddenIds}.toList(),
+              ),
               child: const Text('保存'),
             ),
           ],
@@ -3118,8 +3140,8 @@ class _SuwayomiPageState extends State<SuwayomiPage>
         final key = m.sourceName.isNotEmpty ? m.sourceName : '图源 #${m.sourceId}';
         groups.putIfAbsent(key, () => []).add(m);
       } else if (c.groupBy == 'tracked') {
-        final tracked = service.history.any((h) => h.mangaId == m.id);
-        groups.putIfAbsent(tracked ? '有阅读/追踪记录' : '未记录', () => []).add(m);
+        final hasHistory = service.history.any((h) => h.mangaId == m.id);
+        groups.putIfAbsent(hasHistory ? '有阅读记录' : '未阅读', () => []).add(m);
       } else if (c.groupBy == 'status') {
         final key = switch (m.status.toUpperCase()) {
           'ONGOING' => '连载中',
@@ -3336,7 +3358,9 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                   showTitleOverlay: c.viewMode != 'cover',
                   onContinue: _librarySelectMode
                       ? null
-                      : (c.showContinueButton ? () => _openManga(m) : null),
+                      : (c.showContinueButton
+                          ? () => _continueReadingManga(m)
+                          : null),
                   categoryLabel: catLabel,
                   onTap: () {
                     if (_librarySelectMode) {
@@ -4244,7 +4268,7 @@ class _SuwayomiPageState extends State<SuwayomiPage>
 
   Widget _buildSubscribedSourcesTab() {
     final pinned = service.sources
-        .where((s) => s.id != '0' && s.isPinned && (service.showNsfw || !s.isNsfw))
+        .where((s) => s.isPinned && service.isSourceVisible(s))
         .toList();
     if (pinned.isEmpty) {
       return _suwayomiEmptyState(
@@ -4309,7 +4333,13 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                   size: 18,
                   color: cs.primary,
                 ),
-                onPressed: () => service.toggleSourcePinned(src),
+                onPressed: () async {
+                  try {
+                    await service.toggleSourcePinned(src);
+                  } catch (e) {
+                    _showSnack('操作失败：$e');
+                  }
+                },
               ),
               FilledButton.tonal(
                 style: FilledButton.styleFrom(
@@ -4433,7 +4463,9 @@ class _SuwayomiPageState extends State<SuwayomiPage>
     final errorCount = service.updateErrors
         .where((e) => !service.isMangaHiddenLocked(e.manga.id, e.manga))
         .length;
-    final queueCount = service.downloadQueue.length;
+    final queueCount = service.downloadQueue
+        .where((item) => !service.isMangaHiddenLocked(item.mangaId))
+        .length;
     final visibleCatCount = service.showHiddenLocked
         ? service.categories.length
         : service.categories.where((c) => !c.isHidden).length;
@@ -5133,8 +5165,35 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                 style: const TextStyle(fontSize: 12),
                                 overflow: TextOverflow.ellipsis,
                               ),
-                              onDeleted: () =>
-                                  service.removeRepo(store.indexUrl),
+                              onDeleted: () async {
+                                final confirmed = await showBlurredDialog<bool>(
+                                  context: context,
+                                  builder: (ctx) => AlertDialog(
+                                    title: const Text('确认删除仓库'),
+                                    content: Text(
+                                      '确定移除仓库「${store.name.isNotEmpty ? store.name : store.indexUrl}」吗？',
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(ctx, false),
+                                        child: const Text('取消'),
+                                      ),
+                                      FilledButton(
+                                        onPressed: () =>
+                                            Navigator.pop(ctx, true),
+                                        child: const Text('移除'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (confirmed != true) return;
+                                try {
+                                  await service.removeRepo(store.indexUrl);
+                                } catch (e) {
+                                  _showSnack('移除仓库失败：$e');
+                                }
+                              },
                             ),
                           ),
                       ],
@@ -5898,6 +5957,7 @@ class _SuwayomiGlobalSearchPageState extends State<SuwayomiGlobalSearchPage> {
   String _scopeFilter = 'all'; // pinned | all | withResults
   bool _selectMode = false;
   final Set<int> _selectedIds = {};
+  int _searchRequestId = 0;
 
   @override
   void initState() {
@@ -5914,6 +5974,7 @@ class _SuwayomiGlobalSearchPageState extends State<SuwayomiGlobalSearchPage> {
 
   @override
   void dispose() {
+    _searchRequestId++;
     service.removeListener(_onServiceChanged);
     _queryController.dispose();
     super.dispose();
@@ -5931,6 +5992,8 @@ class _SuwayomiGlobalSearchPageState extends State<SuwayomiGlobalSearchPage> {
   Future<void> _runSearch() async {
     final q = _queryController.text.trim();
     if (q.isEmpty) return;
+    final requestId = ++_searchRequestId;
+    final client = service.client;
     final targets = _orderedTargetSources()
         .where((s) => _scopeFilter != 'pinned' || s.isPinned)
         .toList();
@@ -5945,26 +6008,36 @@ class _SuwayomiGlobalSearchPageState extends State<SuwayomiGlobalSearchPage> {
     });
     await Future.wait(targets.map((src) async {
       try {
-        final res = await service.client.fetchSourceManga(
+        final res = await client.fetchSourceManga(
           sourceId: src.id,
           type: 'SEARCH',
           page: 1,
           query: q,
         );
-        if (!mounted) return;
+        if (!mounted ||
+            requestId != _searchRequestId ||
+            !identical(client, service.client)) {
+          return;
+        }
         setState(() {
           _results[src.id] = res.$1;
           _loadingIds.remove(src.id);
         });
       } catch (e) {
-        if (!mounted) return;
+        if (!mounted ||
+            requestId != _searchRequestId ||
+            !identical(client, service.client)) {
+          return;
+        }
         setState(() {
           _errors[src.id] = e.toString();
           _loadingIds.remove(src.id);
         });
       }
     }));
-    if (mounted) setState(() => _searching = false);
+    if (mounted && requestId == _searchRequestId) {
+      setState(() => _searching = false);
+    }
   }
 
   Future<void> _applyBulkLibrary(
@@ -6019,8 +6092,9 @@ class _SuwayomiGlobalSearchPageState extends State<SuwayomiGlobalSearchPage> {
     final libraryIds = service.libraryMangas.map((m) => m.id).toSet();
     final hideInLib = service.browseHideInLibrarySources;
     List<SuwayomiManga> visibleFor(String sourceId) {
-      final raw = _results[sourceId] ?? const <SuwayomiManga>[];
-      if (!hideInLib) return raw;
+      final raw = (_results[sourceId] ?? const <SuwayomiManga>[])
+          .where((m) => !service.isMangaHiddenLocked(m.id, m));
+      if (!hideInLib) return raw.toList();
       return raw
           .where((m) => !libraryIds.contains(m.id) && !m.inLibrary)
           .toList();
@@ -6400,6 +6474,7 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
   final Set<String> _loadingIds = {};
   bool _searching = false;
   bool _migrating = false;
+  int _searchRequestId = 0;
 
   bool _copyCategories = true;
   bool _copyNote = true;
@@ -6416,6 +6491,7 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
 
   @override
   void dispose() {
+    _searchRequestId++;
     _queryCtrl.dispose();
     super.dispose();
   }
@@ -6423,6 +6499,8 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
   Future<void> _search() async {
     final q = _queryCtrl.text.trim();
     if (q.isEmpty) return;
+    final requestId = ++_searchRequestId;
+    final client = service.client;
     final targets = service.sources
         .where((s) =>
             service.isSourceVisible(s) && s.id != widget.sourceManga.sourceId)
@@ -6436,23 +6514,33 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
     });
     await Future.wait(targets.map((src) async {
       try {
-        final res = await service.client.fetchSourceManga(
+        final res = await client.fetchSourceManga(
           sourceId: src.id,
           type: 'SEARCH',
           page: 1,
           query: q,
         );
-        if (!mounted) return;
+        if (!mounted ||
+            requestId != _searchRequestId ||
+            !identical(client, service.client)) {
+          return;
+        }
         setState(() {
           _results[src.id] = res.$1;
           _loadingIds.remove(src.id);
         });
       } catch (_) {
-        if (!mounted) return;
+        if (!mounted ||
+            requestId != _searchRequestId ||
+            !identical(client, service.client)) {
+          return;
+        }
         setState(() => _loadingIds.remove(src.id));
       }
     }));
-    if (mounted) setState(() => _searching = false);
+    if (mounted && requestId == _searchRequestId) {
+      setState(() => _searching = false);
+    }
   }
 
   Future<void> _confirmAndMigrate(SuwayomiManga target) async {
@@ -6667,7 +6755,9 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
               itemCount: targets.length,
               itemBuilder: (_, idx) {
                 final src = targets[idx];
-                final list = _results[src.id] ?? const <SuwayomiManga>[];
+                final list = (_results[src.id] ?? const <SuwayomiManga>[])
+                    .where((m) => !service.isMangaHiddenLocked(m.id, m))
+                    .toList();
                 if (!_loadingIds.contains(src.id) && list.isEmpty) {
                   return const SizedBox.shrink();
                 }
@@ -6776,15 +6866,19 @@ class _SuwayomiSourceBrowsePageState extends State<SuwayomiSourceBrowsePage> {
   }
 
   Future<void> _loadFilters() async {
+    final client = service.client;
     try {
-      final list = await service.client.getSourceFilters(widget.source.id);
-      if (mounted) setState(() => _filters = list);
+      final list = await client.getSourceFilters(widget.source.id);
+      if (mounted && identical(client, service.client)) {
+        setState(() => _filters = list);
+      }
     } catch (_) {}
   }
 
   Future<void> _load({required bool reset}) async {
     final nextPage = reset ? 1 : _page + 1;
     final requestId = ++_requestId;
+    final client = service.client;
     setState(() {
       _loading = true;
       _error = null;
@@ -6792,21 +6886,27 @@ class _SuwayomiSourceBrowsePageState extends State<SuwayomiSourceBrowsePage> {
     try {
       final filterChanges =
           _type == 'SEARCH' ? _collectFilterChanges() : null;
-      final res = await service.client.fetchSourceManga(
+      final res = await client.fetchSourceManga(
         sourceId: widget.source.id,
         type: _type,
         page: nextPage,
         query: _type == 'SEARCH' ? _searchController.text.trim() : null,
         filters: filterChanges,
       );
-      if (!mounted || requestId != _requestId) return;
+      if (!mounted ||
+          requestId != _requestId ||
+          !identical(client, service.client)) {
+        return;
+      }
       setState(() {
         _page = nextPage;
         _hasNext = res.$2;
         _mangas = reset ? res.$1 : [..._mangas, ...res.$1];
       });
     } catch (e) {
-      if (mounted && requestId == _requestId) {
+      if (mounted &&
+          requestId == _requestId &&
+          identical(client, service.client)) {
         setState(() => _error = e.toString());
       }
     }
@@ -6871,11 +6971,13 @@ class _SuwayomiSourceBrowsePageState extends State<SuwayomiSourceBrowsePage> {
       (f) => f.typeName == 'SortFilter' && f.values.isNotEmpty,
     );
     final allLibraryIds = service.libraryMangas.map((m) => m.id).toSet();
+    final baseMangas = _mangas
+        .where((m) => !service.isMangaHiddenLocked(m.id, m));
     final visibleMangas = service.browseHideInLibrarySources
-        ? _mangas
+        ? baseMangas
             .where((m) => !allLibraryIds.contains(m.id) && !m.inLibrary)
             .toList()
-        : _mangas;
+        : baseMangas.toList();
 
     return Scaffold(
       appBar: AppBar(
@@ -7136,6 +7238,7 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
   bool _loading = false;
   String? _error;
   int _lastDownloadVersion = 0;
+  int _loadRequestId = 0;
   bool _chapterSortDesc = true;
   String _chapterSortBy = 'source'; // source | number | date
   String _chapterFilter = 'all'; // all | unread | downloaded | bookmarked
@@ -7265,22 +7368,34 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
   }
 
   Future<void> _load({required bool refresh}) async {
+    final requestId = ++_loadRequestId;
+    final client = service.client;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final res = await service.client
+      final res = await client
           .getMangaDetail(_manga.id, refreshFromSource: refresh);
-      if (!mounted) return;
+      if (!mounted ||
+          requestId != _loadRequestId ||
+          !identical(client, service.client)) {
+        return;
+      }
       setState(() {
         _manga = res.$1;
         _chapters = res.$2;
       });
     } catch (e) {
-      if (mounted) setState(() => _error = e.toString());
+      if (mounted &&
+          requestId == _loadRequestId &&
+          identical(client, service.client)) {
+        setState(() => _error = e.toString());
+      }
     }
-    if (mounted) setState(() => _loading = false);
+    if (mounted && requestId == _loadRequestId) {
+      setState(() => _loading = false);
+    }
   }
 
   Future<void> _openInNativeReader(SuwayomiChapter chapter) async {
@@ -7382,6 +7497,11 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
         ? service.categories
         : service.categories.where((c) => !c.isHidden).toList();
     final selected = Set<int>.from(_manga.categoryIds);
+    final preservedHiddenIds = service.showHiddenLocked
+        ? const <int>[]
+        : _manga.categoryIds
+            .where((id) => service.hiddenCategoryIds.contains(id))
+            .toList();
     final saved = await showBlurredDialog<List<int>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -7416,7 +7536,10 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, selected.toList()),
+              onPressed: () => Navigator.pop(
+                ctx,
+                {...selected, ...preservedHiddenIds}.toList(),
+              ),
               child: const Text('保存'),
             ),
           ],
@@ -7531,7 +7654,9 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
     List<SuwayomiChapter> asc,
     Offset globalPosition,
   ) async {
-    final idx = asc.indexWhere((e) => e.id == ch.id);
+    final canonicalAsc = List<SuwayomiChapter>.from(_chapters)
+      ..sort((a, b) => a.sourceOrder.compareTo(b.sourceOrder));
+    final idx = canonicalAsc.indexWhere((e) => e.id == ch.id);
     final action = await showSuwayomiContextMenu<String>(
       context: context,
       globalPosition: globalPosition,
@@ -7585,7 +7710,7 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
         await _markChaptersRead([ch], !ch.isRead);
       case 'prev_all_read':
         if (idx > 0) {
-          await _markChaptersRead(asc.sublist(0, idx), true);
+          await _markChaptersRead(canonicalAsc.sublist(0, idx), true);
         }
       case 'toggle_download':
         if (ch.isDownloaded) {
@@ -8186,9 +8311,13 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
                                       }
                                       await service.refreshLibrary();
                                       if (!mounted) return;
-                                      setState(() => _manga = updated);
+                                      final refreshed = service.libraryMangas
+                                          .where((m) => m.id == _manga.id)
+                                          .firstOrNull;
+                                      setState(() => _manga = refreshed ??
+                                          updated.copyWith(inLibrary: adding));
                                       if (adding &&
-                                          service.trackAutoOpenOnAdd &&
+                                          service.shouldAutoOpenTrackOnAdd &&
                                           service.status.connected) {
                                         navigator.push(
                                           MaterialPageRoute(
@@ -8891,14 +9020,21 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                       onSelected: (action) {
-                        final idx = asc.indexWhere((e) => e.id == ch.id);
+                        final canonicalAsc = List<SuwayomiChapter>.from(_chapters)
+                          ..sort(
+                            (a, b) => a.sourceOrder.compareTo(b.sourceOrder),
+                          );
+                        final idx =
+                            canonicalAsc.indexWhere((e) => e.id == ch.id);
                         if (idx < 0) return;
                         if (action == 'prev_read') {
-                          _markChaptersRead(asc.sublist(0, idx + 1), true);
+                          _markChaptersRead(
+                              canonicalAsc.sublist(0, idx + 1), true);
                         } else if (action == 'prev_unread') {
-                          _markChaptersRead(asc.sublist(0, idx + 1), false);
+                          _markChaptersRead(
+                              canonicalAsc.sublist(0, idx + 1), false);
                         } else if (action == 'next_read') {
-                          _markChaptersRead(asc.sublist(idx), true);
+                          _markChaptersRead(canonicalAsc.sublist(idx), true);
                         }
                       },
                       itemBuilder: (_) => const [

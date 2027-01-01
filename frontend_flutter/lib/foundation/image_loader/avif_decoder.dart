@@ -109,12 +109,32 @@ class _OwnedRawImageCodec implements ui.Codec {
   }
 }
 
+// isAvifBytes also accepts short probes. Only the decoder receives complete
+// files, so validate the type box and the following box at this boundary.
+bool _hasAvifPayload(Uint8List bytes) {
+  if (!isAvifBytes(bytes)) return false;
+  final view = ByteData.sublistView(bytes);
+  final offset = view.getUint32(0);
+  if (offset < 16 || offset % 4 != 0 || offset > bytes.length - 8) {
+    return false;
+  }
+  final remaining = bytes.length - offset;
+  final size = view.getUint32(offset);
+  if (size == 0) return true; // Box extends to EOF.
+  if (size == 1) {
+    if (remaining < 16) return false;
+    final extended = view.getUint64(offset + 8);
+    return extended >= 16 && extended <= remaining;
+  }
+  return size >= 8 && size <= remaining;
+}
+
 /// Prefers the Windows image codec and falls back to bundled libavif.
 ///
 /// The underlying [ui.ImageDescriptor] and [ui.ImmutableBuffer] are retained
 /// until the returned codec's [ui.Codec.dispose] is invoked.
 Future<ui.Codec> decodeAvifToCodec(Uint8List bytes) async {
-  if (bytes.length < 16 || !isAvifBytes(bytes)) {
+  if (!_hasAvifPayload(bytes)) {
     throw FormatException('Invalid or truncated AVIF data (${bytes.length}B)');
   }
   if (Platform.isWindows) {
@@ -123,7 +143,7 @@ Future<ui.Codec> decodeAvifToCodec(Uint8List bytes) async {
       if (decoded != null &&
           decoded.width > 0 &&
           decoded.height > 0 &&
-          decoded.width * decoded.height <= _maxAvifPixels &&
+          decoded.width <= _maxAvifPixels ~/ decoded.height &&
           decoded.data.length >= decoded.width * decoded.height * 4) {
         return await _rawCodec(decoded.data, decoded.width, decoded.height);
       }
@@ -145,7 +165,7 @@ Future<ui.Codec> decodeAvifToCodec(Uint8List bytes) async {
     final frame = await api.getNextFrame(key: key);
     if (frame.width <= 0 ||
         frame.height <= 0 ||
-        frame.width * frame.height > _maxAvifPixels ||
+        frame.width > _maxAvifPixels ~/ frame.height ||
         frame.data.isEmpty) {
       throw FormatException(
         'AVIF decoder returned invalid frame (${frame.width}x${frame.height}, bytes=${frame.data.length})',

@@ -34,23 +34,23 @@ void main() {
 
   test('retention only deletes generated timestamped names', () {
     final dir = seedBackups(
-        ['online-1700000000000001.json', 'online-1700000000000002.json'],
+        ['auto-online-1700000000000001.json', 'auto-online-1700000000000002.json'],
         extras: ['online-personal.json']);
     expect(lib.pruneAutoBackups(keep: 1), 1);
     expect(File(p.join(dir.path, 'online-personal.json')).existsSync(), isTrue);
   });
 
   test(
-      'pruneAutoBackups(keep: 3) removes oldest online-*.json and preserves other files',
+      'pruneAutoBackups(keep: 3) removes oldest auto-online-*.json and preserves other files',
       () {
     final backupsDir = seedBackups(
       const [
-        'online-1700000000000001.json',
-        'online-1700000000000002.json',
-        'online-1700000000000003.json',
-        'online-1700000000000004.json',
-        'online-1700000000000005.json',
-        'online-1700000000000006.json',
+        'auto-online-1700000000000001.json',
+        'auto-online-1700000000000002.json',
+        'auto-online-1700000000000003.json',
+        'auto-online-1700000000000004.json',
+        'auto-online-1700000000000005.json',
+        'auto-online-1700000000000006.json',
       ],
       extras: const [
         'yomihime-keep.tachibk',
@@ -71,10 +71,10 @@ void main() {
     expect(
       remaining,
       [
+        'auto-online-1700000000000004.json',
+        'auto-online-1700000000000005.json',
+        'auto-online-1700000000000006.json',
         'library-list-1.csv',
-        'online-1700000000000004.json',
-        'online-1700000000000005.json',
-        'online-1700000000000006.json',
         'yomihime-keep.tachibk',
       ],
     );
@@ -83,10 +83,10 @@ void main() {
   test('pruneAutoBackups() reads backup.keep option when keep is omitted', () {
     final backupsDir = seedBackups(
       const [
-        'online-1700000000000001.json',
-        'online-1700000000000002.json',
-        'online-1700000000000003.json',
-        'online-1700000000000004.json',
+        'auto-online-1700000000000001.json',
+        'auto-online-1700000000000002.json',
+        'auto-online-1700000000000003.json',
+        'auto-online-1700000000000004.json',
       ],
       extras: const [
         'yomihime-keep.tachibk',
@@ -108,9 +108,9 @@ void main() {
     expect(
       remaining,
       [
+        'auto-online-1700000000000003.json',
+        'auto-online-1700000000000004.json',
         'library-list-1.csv',
-        'online-1700000000000003.json',
-        'online-1700000000000004.json',
         'yomihime-keep.tachibk',
       ],
     );
@@ -120,9 +120,9 @@ void main() {
       () async {
     final backupsDir = seedBackups(
       const [
-        'online-1700000000000001.json',
-        'online-1700000000000002.json',
-        'online-1700000000000003.json',
+        'auto-online-1700000000000001.json',
+        'auto-online-1700000000000002.json',
+        'auto-online-1700000000000003.json',
       ],
       extras: const ['yomihime-keep.tachibk'],
     );
@@ -134,7 +134,7 @@ void main() {
       backupsDir
           .listSync(followLinks: false)
           .whereType<File>()
-          .where((f) => p.basename(f.path).startsWith('online-'))
+          .where((f) => p.basename(f.path).contains('online-'))
           .length,
       4,
     );
@@ -156,8 +156,9 @@ void main() {
     expect(
       remaining,
       [
+        'auto-online-1700000000000003.json',
+        'auto-online-1700000000000005.json',
         'online-1700000000000004.json',
-        'online-1700000000000005.json',
         'yomihime-keep.tachibk',
       ],
     );

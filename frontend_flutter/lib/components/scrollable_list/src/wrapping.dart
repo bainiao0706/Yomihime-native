@@ -222,9 +222,12 @@ class CustomRenderShrinkWrappingViewport extends CustomRenderViewport {
 
     final centerOffsetAdjustment = center!.centerOffsetAdjustment;
 
+    const int maxLayoutCycles = 10;
     double correction;
-    double effectiveExtent;
+    double effectiveExtent = 0.0;
+    var cycles = 0;
     do {
+      cycles++;
       correction = _attemptLayout(mainAxisExtent, crossAxisExtent,
           offset.pixels + centerOffsetAdjustment);
       if (correction != 0.0) {
@@ -252,6 +255,17 @@ class CustomRenderShrinkWrappingViewport extends CustomRenderViewport {
         if (didAcceptViewportDimension && didAcceptContentDimension) {
           break;
         }
+      }
+      if (cycles >= maxLayoutCycles) {
+        switch (axis) {
+          case Axis.vertical:
+            effectiveExtent = constraints.constrainHeight(_shrinkWrapExtent);
+            break;
+          case Axis.horizontal:
+            effectiveExtent = constraints.constrainWidth(_shrinkWrapExtent);
+            break;
+        }
+        break;
       }
     } while (true);
     switch (axis) {

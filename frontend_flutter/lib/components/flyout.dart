@@ -60,18 +60,33 @@ class Flyout extends StatefulWidget {
 class FlyoutState extends State<Flyout> {
   @override
   void initState() {
-    if (widget.controller != null) {
-      widget.controller?._show = show;
-    }
+    widget.controller?._show = show;
     super.initState();
   }
 
   @override
   void didChangeDependencies() {
-    if (widget.controller != null) {
+    widget.controller?._show = show;
+    super.didChangeDependencies();
+  }
+
+  @override
+  void didUpdateWidget(covariant Flyout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      if (oldWidget.controller?._show == show) {
+        oldWidget.controller?._show = null;
+      }
       widget.controller?._show = show;
     }
-    super.didChangeDependencies();
+  }
+
+  @override
+  void dispose() {
+    if (widget.controller?._show == show) {
+      widget.controller?._show = null;
+    }
+    super.dispose();
   }
 
   @override
@@ -96,19 +111,22 @@ class FlyoutState extends State<Flyout> {
   }
 
   void show() {
-    var renderBox = context.findRenderObject() as RenderBox;
-    var rect = renderBox.localToGlobal(Offset.zero) & renderBox.size;
+    final renderObject = context.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) return;
+    final rect = renderObject.localToGlobal(Offset.zero) & renderObject.size;
     var navigator = widget.navigator ??
         Navigator.of(
           context,
           rootNavigator: true,
         );
+    final openDuration = AppMotion.standard(context);
+    final closeDuration = AppMotion.quick(context);
     navigator.push(PageRouteBuilder(
         fullscreenDialog: true,
         barrierDismissible: true,
         opaque: false,
-        transitionDuration: _fastAnimationDuration,
-        reverseTransitionDuration: _fastAnimationDuration,
+        transitionDuration: openDuration,
+        reverseTransitionDuration: closeDuration,
         pageBuilder: (context, animation, secondaryAnimation) {
           var left = rect.left;
           var top = rect.bottom;
@@ -119,17 +137,8 @@ class FlyoutState extends State<Flyout> {
           if (top + minFlyoutHeight > MediaQuery.of(context).size.height) {
             top = MediaQuery.of(context).size.height - minFlyoutHeight;
           }
-
-          Widget transition(BuildContext context, Animation<double> animation,
-              Animation<double> secondaryAnimation, Widget flyout) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(0, -0.05),
-                end: const Offset(0, 0),
-              ).animate(animation),
-              child: flyout,
-            );
-          }
+          left = math.max(0.0, left);
+          top = math.max(0.0, top);
 
           return Stack(
             children: [
@@ -140,8 +149,9 @@ class FlyoutState extends State<Flyout> {
                   child: AnimatedBuilder(
                     animation: animation,
                     builder: (context, builder) {
+                      final fade = AppMotion.morphIn.transform(animation.value);
                       return ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.3 * animation.value),
+                        color: Colors.black.withValues(alpha: 0.28 * fade),
                       );
                     },
                   ),
@@ -152,11 +162,12 @@ class FlyoutState extends State<Flyout> {
                 right: 0,
                 top: top,
                 bottom: 0,
-                child: transition(
-                    context,
-                    animation,
-                    secondaryAnimation,
-                    Align(
+                child: AppMotionPopoverTransition(
+                    animation: animation,
+                    alignment: Alignment.topLeft,
+                    beginScale: 0.94,
+                    beginOffset: const Offset(0, -0.025),
+                    child: Align(
                       alignment: Alignment.topLeft,
                       child: widget.flyoutBuilder(context),
                     )),

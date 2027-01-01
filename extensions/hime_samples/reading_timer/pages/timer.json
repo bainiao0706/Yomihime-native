@@ -84,7 +84,8 @@
               "actions": [
                 {
                   "type": "timer.start",
-                  "key": "elapsedSeconds"
+                  "key": "elapsedSeconds",
+                  "runningKey": "timerRunning"
                 }
               ]
             },
@@ -97,7 +98,8 @@
               "label": "暂停并保存",
               "actions": [
                 {
-                  "type": "timer.pause"
+                  "type": "timer.pause",
+                  "runningKey": "timerRunning"
                 },
                 {
                   "type": "storage.save"
@@ -120,9 +122,6 @@
                 {
                   "type": "script.call",
                   "handler": "recordSession"
-                },
-                {
-                  "type": "storage.save"
                 }
               ]
             },
@@ -136,7 +135,8 @@
               "actions": [
                 {
                   "type": "timer.reset",
-                  "key": "elapsedSeconds"
+                  "key": "elapsedSeconds",
+                  "runningKey": "timerRunning"
                 },
                 {
                   "type": "storage.save"

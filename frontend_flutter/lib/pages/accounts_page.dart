@@ -139,24 +139,30 @@ class AccountsPage extends StatelessWidget {
             }
             logic._reLogin[element.key] = true;
             logic.update();
-            final List account = element.data["account"];
-            var res = await element.account!.login!(account[0], account[1]);
-            if (res.error) {
-              final errorMessage = res.errorMessage ?? "Network Error";
-              final isCopy210 = element.key == 'copy_manga' &&
-                  (errorMessage.contains('Invalid status code: 210') ||
-                      RegExp(r'"code"\s*:\s*210(?!\d)').hasMatch(errorMessage));
-              if (isCopy210 && context.mounted) {
-                await _showCopy210RepairDialog(context, errorMessage);
+            try {
+              final List account = element.data["account"];
+              var res = await element.account!.login!(account[0], account[1]);
+              if (res.error) {
+                final errorMessage = res.errorMessage ?? "Network Error";
+                final isCopy210 = element.key == 'copy_manga' &&
+                    (errorMessage.contains('Invalid status code: 210') ||
+                        RegExp(r'"code"\s*:\s*210(?!\d)')
+                            .hasMatch(errorMessage));
+                if (isCopy210 && context.mounted) {
+                  await _showCopy210RepairDialog(context, errorMessage);
+                } else {
+                  showToast(message: errorMessage);
+                }
               } else {
-                showToast(message: errorMessage);
+                showToast(message: "重新登录成功".tl);
               }
-            } else {
-              showToast(message: "重新登录成功".tl);
+            } catch (e) {
+              showToast(message: e.toString());
+            } finally {
+              logic._reLogin[element.key] = false;
+              logic.update();
+              StateController.findOrNull(tag: "me_page_accounts")?.update();
             }
-            logic._reLogin[element.key] = false;
-            logic.update();
-            StateController.findOrNull(tag: "me_page_accounts")?.update();
           },
             trailing: loading
                 ? const SizedBox.square(
@@ -174,10 +180,15 @@ class AccountsPage extends StatelessWidget {
             element.data["account"] = null;
             element.account?.logout();
             element.saveData();
-            // 清除 WebView 的所有 cookies，防止网页登录时自动使用旧凭证
+            // 仅清除当前图源域名的 cookies，避免影响其他已登录图源
             try {
               var cookieManager = CookieManager.instance();
-              await cookieManager.deleteAllCookies();
+              final urlStr = element.account?.loginWebsite;
+              final uri = urlStr != null ? Uri.tryParse(urlStr) : null;
+              if (uri != null && uri.host.isNotEmpty) {
+                final origin = WebUri('${uri.scheme}://${uri.host}');
+                await cookieManager.deleteCookies(url: origin);
+              }
             } catch (_) {}
             logic.update();
             StateController.findOrNull(tag: "me_page_accounts")?.update();
@@ -302,6 +313,7 @@ class _LoginPageState extends State<_LoginPage> {
       loading = true;
     });
     widget.login(username, password).then((value) {
+      if (!mounted) return;
       if (value.error) {
         final errorMessage = value.errorMessage ?? "Network Error";
         final isCopy210 = widget.source?.key == 'copy_manga' &&
@@ -310,18 +322,22 @@ class _LoginPageState extends State<_LoginPage> {
         setState(() {
           loading = false;
         });
-        if (isCopy210 && mounted) {
+        if (isCopy210) {
           _showCopy210RepairDialog(context, errorMessage);
-        } else if (!isCopy210) {
+        } else {
           showToast(message: errorMessage);
         }
       } else {
         showToast(message: "登录成功".tl, icon: const Icon(Icons.check));
         StateController.findOrNull(tag: "me_page_accounts")?.update();
-        if(mounted) {
-          context.pop();
-        }
+        context.pop();
       }
+    }).catchError((Object error) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+      });
+      showToast(message: error.toString());
     });
   }
 

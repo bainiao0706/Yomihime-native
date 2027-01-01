@@ -26,6 +26,8 @@ import org.slf4j.LoggerFactory;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 /**
@@ -173,7 +175,11 @@ public class JsonSharedPreferences implements SharedPreferences {
 
     @Override
     public synchronized Set<String> getStringSet(String s, Set<String> set) {
-        return fallbackIfNull((Set<String>) prefs.get(s), set);
+        Set<String> stored = (Set<String>) prefs.get(s);
+        if (stored == null) {
+            return set;
+        }
+        return new HashSet<>(stored);
     }
 
     @Override
@@ -213,6 +219,9 @@ public class JsonSharedPreferences implements SharedPreferences {
     @Override
     public synchronized void registerOnSharedPreferenceChangeListener(
             OnSharedPreferenceChangeListener onSharedPreferenceChangeListener) {
+        if (onSharedPreferenceChangeListener == null) {
+            return;
+        }
         if (!listeners.contains(onSharedPreferenceChangeListener)) {
             listeners.add(onSharedPreferenceChangeListener);
         }
@@ -226,115 +235,168 @@ public class JsonSharedPreferences implements SharedPreferences {
 
     public class JsonSharedPreferencesEditor implements Editor {
 
-        Map<String, Object> prefsClone = new HashMap<>(prefs);
-
-        List<String> affectedKeys = new ArrayList<>(); //List of all affected keys to invoke listeners on once changes applied
+        private final Map<String, Object> pendingPuts = new LinkedHashMap<>();
+        private final Set<String> pendingRemovals = new LinkedHashSet<>();
+        private boolean pendingClear = false;
 
         private JsonSharedPreferencesEditor() {
         }
 
-        private void  recordChange(String key) {
-            if (!affectedKeys.contains(key)) {
-                affectedKeys.add(key);
-            }
-        }
-
         public synchronized Editor put(String s, Object o) {
-            PrefType.fromObject(o); // Will throw if 'o' is invalid
-
-            prefsClone.put(s, o);
-            recordChange(s);
+            PrefType type = PrefType.fromObject(o); // Will throw if 'o' is invalid
+            pendingRemovals.remove(s);
+            if (type == PrefType.StringSet) {
+                Set<String> copy = new HashSet<>();
+                for (Object elem : (Set<?>) o) {
+                    if (!(elem instanceof String)) {
+                        throw new IllegalArgumentException("StringSet elements must be Strings");
+                    }
+                    copy.add((String) elem);
+                }
+                pendingPuts.put(s, copy);
+            } else {
+                pendingPuts.put(s, o);
+            }
             return this;
         }
 
         @Override
         public synchronized Editor putString(String s, String s1) {
-            prefsClone.put(s, s1);
-            recordChange(s);
+            if (s1 == null) {
+                return remove(s);
+            }
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, s1);
             return this;
         }
 
         @Override
         public synchronized Editor putStringSet(String s, Set<String> set) {
-            Set<String> clonedSet = new HashSet<>();
-            clonedSet.addAll(set);
-            prefsClone.put(s, clonedSet);
-            recordChange(s);
+            if (set == null) {
+                return remove(s);
+            }
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, new HashSet<>(set));
             return this;
         }
 
         @Override
         public synchronized Editor putInt(String s, int i) {
-            prefsClone.put(s, i);
-            recordChange(s);
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, i);
             return this;
         }
 
         @Override
         public synchronized Editor putLong(String s, long l) {
-            prefsClone.put(s, l);
-            recordChange(s);
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, l);
             return this;
         }
 
         @Override
         public synchronized Editor putFloat(String s, float v) {
-            prefsClone.put(s, v);
-            recordChange(s);
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, v);
             return this;
         }
 
         @Override
         public synchronized Editor putBoolean(String s, boolean b) {
-            prefsClone.put(s, b);
-            recordChange(s);
+            pendingRemovals.remove(s);
+            pendingPuts.put(s, b);
             return this;
         }
 
         @Override
         public synchronized Editor remove(String s) {
-            prefsClone.remove(s);
-            recordChange(s);
+            pendingPuts.remove(s);
+            pendingRemovals.add(s);
             return this;
         }
 
         @Override
         public synchronized Editor clear() {
-            prefsClone.keySet().forEach(this::recordChange);
-            prefsClone.clear();
+            pendingClear = true;
+            pendingPuts.clear();
+            pendingRemovals.clear();
             return this;
         }
 
         @Override
         public synchronized boolean commit() {
+            List<String> keysToNotify;
+            List<OnSharedPreferenceChangeListener> listenersSnapshot;
             synchronized (JsonSharedPreferences.this) {
-                //Backup prefs
+                // Backup prefs
                 Map<String, Object> oldPrefs = prefs;
-                prefs = prefsClone;
-                if(file != null) {
-                    //Delete old on-disk copy of preferences
-                    if(file.exists()) {
-                        file.delete();
+                Map<String, Object> nextPrefs = pendingClear ? new HashMap<>() : new HashMap<>(oldPrefs);
+                LinkedHashSet<String> affected = new LinkedHashSet<>();
+                if (pendingClear) {
+                    affected.addAll(oldPrefs.keySet());
+                }
+                for (String key : pendingRemovals) {
+                    if (nextPrefs.containsKey(key)) {
+                        nextPrefs.remove(key);
+                        affected.add(key);
                     }
-                    //Save new preferences to disk
+                }
+                for (Map.Entry<String, Object> entry : pendingPuts.entrySet()) {
+                    nextPrefs.put(entry.getKey(), entry.getValue());
+                    affected.add(entry.getKey());
+                }
+
+                prefs = nextPrefs;
+                if (file != null) {
+                    // Save new preferences to a sibling temp file and atomically replace target
                     String string = saveToString();
-                    try (PrintWriter writer = new PrintWriter(new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)))) {
-                        writer.print(string);
+                    Path targetPath = file.toPath().toAbsolutePath();
+                    Path parentDir = targetPath.getParent();
+                    if (parentDir != null && !Files.exists(parentDir)) {
+                        try {
+                            Files.createDirectories(parentDir);
+                        } catch (IOException e) {
+                            logger.error("Failed to create shared prefs directory!", e);
+                            prefs = oldPrefs;
+                            return false;
+                        }
+                    }
+                    Path tempPath = null;
+                    try {
+                        tempPath = Files.createTempFile(parentDir, file.getName() + ".", ".tmp");
+                        try (BufferedWriter writer = Files.newBufferedWriter(tempPath, StandardCharsets.UTF_8)) {
+                            writer.write(string);
+                        }
+                        try {
+                            Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                        } catch (IOException | UnsupportedOperationException moveEx) {
+                            Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                        }
                     } catch (IOException e) {
+                        if (tempPath != null) {
+                            try {
+                                Files.deleteIfExists(tempPath);
+                            } catch (IOException ignored) {
+                            }
+                        }
                         logger.error("Failed to save shared prefs!", e);
                         prefs = oldPrefs;
                         return false;
                     }
                 }
-                //Invoke preference change listeners
-                for (String key : affectedKeys) {
-                    for (OnSharedPreferenceChangeListener listener : listeners) {
-                        listener.onSharedPreferenceChanged(JsonSharedPreferences.this, key);
-                    }
-                }
-                affectedKeys.clear();
-                return true;
+                keysToNotify = new ArrayList<>(affected);
+                listenersSnapshot = new ArrayList<>(listeners);
+                pendingClear = false;
+                pendingPuts.clear();
+                pendingRemovals.clear();
             }
+            // Invoke preference change listeners outside the lock
+            for (String key : keysToNotify) {
+                for (OnSharedPreferenceChangeListener listener : listenersSnapshot) {
+                    listener.onSharedPreferenceChanged(JsonSharedPreferences.this, key);
+                }
+            }
+            return true;
         }
 
         @Override

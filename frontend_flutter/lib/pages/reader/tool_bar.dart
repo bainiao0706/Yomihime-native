@@ -127,6 +127,8 @@ extension ToolBar on ComicReadingPage {
                 : 'P${logic.index}';
           }
 
+          if (logic.isLoading) text = '加载中'.tl;
+
           Widget child = SizedBox(
             height: 105 + MediaQuery.of(context).padding.bottom,
             child: Column(
@@ -147,7 +149,9 @@ extension ToolBar on ComicReadingPage {
                           : logic.jumpToNextChapter(),
                     ),
                     Expanded(
-                      child: buildSlider(logic),
+                      child: logic.isLoading
+                          ? const LinearProgressIndicator()
+                          : buildSlider(logic),
                     ),
                     _buildToolbarJumpButton(
                       context: context,
@@ -179,7 +183,7 @@ extension ToolBar on ComicReadingPage {
                             logic.fullscreen();
                           },
                         ),
-                      if (App.isAndroid && appdata.settings[76] == "0")
+                      if (App.isAndroid && logic.readerSetting(76) == "0")
                         _buildToolIconButton(
                           context: context,
                           tooltip: "屏幕方向".tl,
@@ -211,7 +215,7 @@ extension ToolBar on ComicReadingPage {
                             }
                           },
                         ),
-                      if (enabledBtns.contains('autoTurn'))
+                      if (!logic.isLoading && enabledBtns.contains('autoTurn'))
                         _buildToolIconButton(
                           context: context,
                           tooltip: logic.runningAutoPageTurning
@@ -234,7 +238,7 @@ extension ToolBar on ComicReadingPage {
                           icon: Icons.library_books,
                           onPressed: openEpsDrawer,
                         ),
-                      if (enabledBtns.contains('readingMode'))
+                      if (!logic.isLoading && enabledBtns.contains('readingMode'))
                         Builder(
                           builder: (btnContext) => _buildToolIconButton(
                             context: btnContext,
@@ -279,7 +283,8 @@ extension ToolBar on ComicReadingPage {
                                     ),
                                 ],
                               );
-                              if (selected == null ||
+                              if (logic._disposed ||
+                                  selected == null ||
                                   (selected == current &&
                                       logic.sessionReadingMethod == null)) {
                                 return;
@@ -288,7 +293,7 @@ extension ToolBar on ComicReadingPage {
                                   logic.urls.isEmpty ? 1 : logic.urls.length;
                               final targetIndex = logic.index.clamp(1, maxIdx);
                               logic.sessionReadingMethod = null;
-                              logic.autoSinglePageInPortrait = false;
+                              logic.clearAutoSwitchState();
                               final specific =
                                   appdata.isComicSpecificSettingsEnabled(
                                 readingData.id,
@@ -302,19 +307,30 @@ extension ToolBar on ComicReadingPage {
                               );
                               appdata.updateSettings();
                               logic.clearPhotoViewControllers();
-                              final isTwoPage =
-                                  selected == '5' || selected == '6';
-                              final newIndex = isTwoPage
-                                  ? (targetIndex % 2 == 1
-                                      ? targetIndex
-                                      : (targetIndex - 1).clamp(1, maxIdx))
-                                  : targetIndex;
-                              final targetPage = ComicReadingPageLogic._getPage(
-                                newIndex,
-                                selected,
-                              );
-                              logic.replacePageController(targetPage);
+                              final newIndex = ComicReadingPageLogic._getIndex(
+                                      targetIndex, selected)
+                                  .clamp(1, maxIdx);
                               logic.index = newIndex;
+                              if (selected == '4') {
+                                logic.scrollManager ??= ScrollManager(logic);
+                                WidgetsBinding.instance
+                                    .addPostFrameCallback((_) {
+                                  if (!logic._disposed &&
+                                      logic.urls.isNotEmpty &&
+                                      logic.itemScrollController.isAttached) {
+                                    logic.itemScrollController.jumpTo(
+                                      index: (newIndex - 1)
+                                          .clamp(0, logic.urls.length - 1),
+                                    );
+                                  }
+                                });
+                              } else {
+                                final targetPage = ComicReadingPageLogic._getPage(
+                                  newIndex,
+                                  selected,
+                                );
+                                logic.replacePageController(targetPage);
+                              }
                               logic.update(["ToolBar"]);
                               logic.update();
                             },
@@ -332,14 +348,14 @@ extension ToolBar on ComicReadingPage {
                             logic.update();
                           },
                         ),
-                      if (enabledBtns.contains('save'))
+                      if (!logic.isLoading && enabledBtns.contains('save'))
                         _buildToolIconButton(
                           context: context,
                           tooltip: "保存图片".tl,
                           icon: Icons.download,
                           onPressed: saveCurrentImage,
                         ),
-                      if (enabledBtns.contains('share'))
+                      if (!logic.isLoading && enabledBtns.contains('share'))
                         _buildToolIconButton(
                           context: context,
                           tooltip: "分享".tl,
@@ -455,14 +471,15 @@ extension ToolBar on ComicReadingPage {
 
   Widget buildSlider(ComicReadingPageLogic logic) {
     if (logic.tools &&
-        logic.index != 0 &&
-        logic.index != logic.urls.length + 1) {
+        logic.urls.length > 1 &&
+        logic.index >= 1 &&
+        logic.index <= logic.urls.length) {
       return CustomSlider(
         value: logic.index.toDouble(),
         min: 1,
         reversed: isReversed,
         max: logic.urls.length.toDouble(),
-        divisions: (logic.urls.length - 1).clamp(2, 1 << 16),
+        divisions: (logic.urls.length - 1).clamp(1, 1 << 16),
         onChanged: (i) {
           final page = i.toInt();
           if (!logic.isContinuousMode) logic.index = page;
@@ -628,8 +645,9 @@ extension ToolBar on ComicReadingPage {
                               iconSize: 25,
                             ),
                           ),
-                        ...buildTranslationControls(
-                            comicReadingPageLogic, context),
+                        if (!logic.isLoading)
+                          ...buildTranslationControls(
+                              comicReadingPageLogic, context),
                         Padding(
                           padding: const EdgeInsets.fromLTRB(10, 0, 0, 0),
                           child: ValueListenableBuilder<int>(
@@ -793,6 +811,17 @@ extension ToolBar on ComicReadingPage {
       ),
     );
 
+    widgets.add(
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 0, 0, 0),
+        child: _buildToolIconButton(
+          context: context,
+          tooltip: '翻译处理窗口',
+          icon: Icons.monitor_heart_outlined,
+          onPressed: () => showTranslationActivityWindow(context),
+        ),
+      ),
+    );
     widgets.add(PopupMenuButton<bool>(
       tooltip: '保存译图',
       icon: const Icon(Icons.download_outlined),
@@ -835,7 +864,15 @@ extension ToolBar on ComicReadingPage {
       } else if (!ImageTranslationService.isReadyForComic(
           logic.data.id, logic.data.sourceKey) &&
           targets.cacheKeys.any((key) => statusOf(key) == PageTranslationStatus.idle)) {
-        final reason = !LlmTranslator.isConfigured
+        final reason = McpTranslation.enabled
+            ? (McpTranslation.useLocalOcr &&
+                    !TranslationModels.isReadyFor(
+                      TranslationConfig.of(logic.data.id, logic.data.sourceKey)
+                          .sourceLang,
+                    )
+                ? '请先下载本机 OCR/嵌字模型'
+                : (McpTranslation.installed ? '请配置 MCP 视觉模型' : '请安装 MCP 运行环境'))
+            : !LlmTranslator.isConfigured
             ? '请配置翻译服务' : '请检查文字检测和识别模型';
         widgets.add(IconButton(
           tooltip: reason,
@@ -910,8 +947,13 @@ extension ToolBar on ComicReadingPage {
     );
     if (provider is! TranslatedImageProvider) return;
     final service = ImageTranslationService.instance;
+    if (service.isPageInProgress(cacheKey)) {
+      showToast(message: '第 $page 页正在翻译中，请稍候');
+      return;
+    }
     try {
       final bytes = await provider.loadOriginal();
+      if (!_readerMounted || logic._disposed) return;
       final replaced = await service.retranslatePage(
         cacheKey,
         '${data.id}@${data.sourceKey}',
@@ -930,11 +972,14 @@ extension ToolBar on ComicReadingPage {
         ),
         legacyCacheKey: provider.legacyTranslationKey,
       );
+      if (!_readerMounted || logic._disposed) return;
       if (!replaced) {
         showToast(message: 'No translatable text found on this page'.tl);
       }
     } catch (e) {
-      showToast(message: '${'Translation failed'.tl}: $e');
+      if (_readerMounted && !logic._disposed) {
+        showToast(message: '${'Translation failed'.tl}: $e');
+      }
     }
   }
 
@@ -949,6 +994,252 @@ extension ToolBar on ComicReadingPage {
     logic.refreshTranslatedImages();
     logic.update(["ToolBar"]);
     if (error != null) showToast(message: error);
+  }
+
+  Widget buildTranslationStatusOverlay(
+    ComicReadingPageLogic logic,
+    BuildContext context,
+  ) {
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: StateBuilder<ComicReadingPageLogic>(
+        id: "TranslationStatus",
+        builder: (logic) {
+        if (!ImageTranslationService.isEnabledForComic(
+              logic.data.id,
+              logic.data.sourceKey,
+            ) ||
+            logic.showOriginalPages) {
+          return const SizedBox.shrink();
+        }
+        final service = ImageTranslationService.instance;
+        final targets = _currentTranslationTargets(logic);
+        final ready = ImageTranslationService.isReadyForComic(
+          logic.data.id,
+          logic.data.sourceKey,
+        );
+        final cs = Theme.of(context).colorScheme;
+
+        Widget? cardContent;
+        if (!ready) {
+          final missingOcr = McpTranslation.useLocalOcr &&
+              !TranslationModels.isReadyFor(
+                TranslationConfig.of(logic.data.id, logic.data.sourceKey)
+                    .sourceLang,
+              );
+          final reason = missingOcr
+              ? '必须先下载本机 OCR/嵌字模型'
+              : McpTranslation.enabled
+                  ? (McpTranslation.installed ? '请配置 MCP 视觉模型' : '请安装 MCP 运行环境')
+                  : !LlmTranslator.isConfigured
+                      ? '请配置翻译服务'
+                      : '请检查文字检测和识别模型';
+          cardContent = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.warning_amber_rounded, size: 18, color: cs.tertiary),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  reason,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, color: cs.onSurface),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                onPressed: missingOcr
+                    ? () => context.to(
+                          () => TranslationModelsPage(
+                            sourceLang: TranslationConfig.of(
+                              logic.data.id,
+                              logic.data.sourceKey,
+                            ).sourceLang,
+                          ),
+                        )
+                    : () => _openTranslationSettingsForReader(context, logic),
+                child: Text(missingOcr ? '下载 OCR 模型' : '去设置'),
+              ),
+            ],
+          );
+        } else {
+          final translatingTarget = targets != null &&
+              targets.cacheKeys.any(
+                (key) =>
+                    service.statusOf(key, targets.mode) ==
+                    PageTranslationStatus.translating,
+              );
+          final activeCount = service.activeCount;
+          final queuedCount = service.queuedCount;
+          final failed = targets == null
+              ? const <String>[]
+              : [
+                  for (final key in targets.cacheKeys)
+                    if (service.statusOf(key, targets.mode) ==
+                        PageTranslationStatus.failed)
+                      key,
+                ];
+          final prompt = logic.pendingSavePrompt;
+          if (translatingTarget || activeCount > 0 || queuedCount > 0) {
+            cardContent = _ReaderTranslationProgressCard(
+              fallbackPage: logic.index,
+              queuedCount: queuedCount,
+              onCancel: service.cancelAll,
+              onOpenWindow: () => showTranslationActivityWindow(context),
+            );
+          } else if (failed.isNotEmpty && targets != null) {
+            final err =
+                service.errorOf(failed.first, targets.mode) ?? '翻译失败';
+            cardContent = Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.error_outline, size: 18, color: cs.error),
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 260),
+                  child: Text(
+                    err,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, color: cs.onSurface),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  onPressed: () =>
+                      _retryTranslation(logic, failed, targets.mode),
+                  child: const Text('重试'),
+                ),
+                IconButton(
+                  tooltip: '查看日志',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.monitor_heart_outlined, size: 18),
+                  onPressed: () => showTranslationActivityWindow(context),
+                ),
+              ],
+            );
+          } else if (prompt != null && prompt.ep == logic.order) {
+            cardContent = Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
+              runSpacing: 4,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.check_circle_outline,
+                      size: 18,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '第 ${prompt.pageIndex + 1} 页翻译完成，是否保存译图？',
+                      style: TextStyle(fontSize: 13, color: cs.onSurface),
+                    ),
+                  ],
+                ),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  onPressed: () {
+                    final targetEp = prompt.ep;
+                    final targetPage = prompt.pageIndex;
+                    logic.dismissSavePrompt();
+                    unawaited(saveTranslatedPage(targetEp, targetPage));
+                  },
+                  child: const Text('保存本页'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () {
+                    logic.dismissSavePrompt();
+                    unawaited(exportTranslatedChapter());
+                  },
+                  child: const Text('保存本章'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () => logic.dismissSavePrompt(),
+                  child: const Text('不保存'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: cs.onSurfaceVariant,
+                  ),
+                  onPressed: () =>
+                      logic.dismissSavePrompt(suppressSession: true),
+                  child: const Text('不再提示'),
+                ),
+              ],
+            );
+          } else if (logic.translationTransientNotice != null) {
+            cardContent = Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.check_circle_outline, size: 18, color: cs.primary),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    logic.translationTransientNotice!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, color: cs.onSurface),
+                  ),
+                ),
+              ],
+            );
+          }
+        }
+
+        if (cardContent == null) return const SizedBox.shrink();
+        final topOffset =
+            MediaQuery.of(context).padding.top + (logic.tools ? 64 : 12);
+        return AnimatedPadding(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.fromLTRB(12, topOffset, 12, 0),
+          child: Align(
+            alignment: Alignment.topCenter,
+            heightFactor: 1.0,
+            child: Material(
+              elevation: 4,
+              color: cs.surfaceContainerHigh.withValues(alpha: 0.94),
+              borderRadius: BorderRadius.circular(14),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: cardContent,
+              ),
+            ),
+          ),
+        );
+        },
+      ),
+    );
   }
 
   bool _shouldShowChapterComments() {
@@ -970,11 +1261,12 @@ extension ToolBar on ComicReadingPage {
 
   void _openChapterComments(BuildContext context) {
     var source = ComicSource.find(readingData.sourceKey);
-    if (source == null) return;
+    if (source == null || readingData.eps == null) return;
 
     var logic = StateController.find<ComicReadingPageLogic>();
-    var epId = readingData.eps!.keys.elementAt(logic.order - 1);
-    var chapterTitle = readingData.eps!.values.elementAt(logic.order - 1);
+    var epId = readingData.eps!.keys.elementAtOrNull(logic.order - 1);
+    var chapterTitle = readingData.eps!.values.elementAtOrNull(logic.order - 1);
+    if (epId == null || chapterTitle == null) return;
 
     showSideBar(
       context,
@@ -1263,6 +1555,189 @@ class _ClockWidgetState extends State<_ClockWidget> {
           style: TextStyle(fontSize: 14, color: fgColor),
         ),
       ],
+    );
+  }
+}
+
+class _ReaderTranslationProgressCard extends StatefulWidget {
+  const _ReaderTranslationProgressCard({
+    required this.fallbackPage,
+    required this.queuedCount,
+    required this.onCancel,
+    required this.onOpenWindow,
+  });
+
+  final int fallbackPage;
+  final int queuedCount;
+  final VoidCallback onCancel;
+  final VoidCallback onOpenWindow;
+
+  @override
+  State<_ReaderTranslationProgressCard> createState() =>
+      _ReaderTranslationProgressCardState();
+}
+
+class _ReaderTranslationProgressCardState
+    extends State<_ReaderTranslationProgressCard> {
+  Timer? _tickTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    TranslationActivityTracker.instance.addListener(_onChanged);
+    _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tickTimer?.cancel();
+    TranslationActivityTracker.instance.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  String _formatElapsed(DateTime startedAt) {
+    final s = DateTime.now().difference(startedAt).inSeconds;
+    if (s < 60) return '${s}s';
+    final m = s ~/ 60;
+    final rem = s % 60;
+    return '${m}m${rem.toString().padLeft(2, '0')}s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tracker = TranslationActivityTracker.instance;
+    final activeJob = tracker.jobs
+            .where((j) => j.stage != TranslationJobStage.queued)
+            .firstOrNull ??
+        tracker.jobs.firstOrNull;
+    final title = activeJob == null
+        ? '第 ${widget.fallbackPage} 页 · 正在翻译'
+        : '${activeJob.pageLabel} · ${activeJob.stage.label}';
+    final provider = activeJob?.providerLabel;
+    final isGpu = provider != null && provider.contains('GPU');
+    final pct = activeJob?.progress == null
+        ? null
+        : '${(activeJob!.progress! * 100).round()}%';
+    final elapsed =
+        activeJob == null ? null : _formatElapsed(activeJob.startedAt);
+    final engineLabel =
+        activeJob?.engineLabel ?? TranslationActivityTracker.currentEngineLabel();
+    final metaParts = <String>[
+      if (activeJob?.detail != null && activeJob!.detail!.isNotEmpty)
+        activeJob.detail!,
+      if (pct != null) pct,
+      if (widget.queuedCount > 0) '队列 ${widget.queuedCount}',
+      engineLabel,
+    ];
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: cs.primary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              if (provider != null && provider.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isGpu
+                        ? Colors.green.withValues(alpha: 0.16)
+                        : cs.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    provider,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: isGpu ? Colors.green : cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+              if (elapsed != null) ...[
+                const SizedBox(width: 6),
+                Text(
+                  elapsed,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+              const SizedBox(width: 4),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minimumSize: const Size(0, 28),
+                ),
+                onPressed: widget.onCancel,
+                child: const Text('取消', style: TextStyle(fontSize: 12)),
+              ),
+              IconButton(
+                tooltip: '打开翻译处理窗口',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                icon: const Icon(Icons.monitor_heart_outlined, size: 18),
+                onPressed: widget.onOpenWindow,
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: activeJob?.progress,
+              minHeight: 3.5,
+              backgroundColor: cs.surfaceContainerHighest,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            metaParts.join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
     );
   }
 }

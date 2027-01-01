@@ -10,6 +10,10 @@ class LocalFavoritesSettings extends StatefulWidget {
 class _LocalFavoritesSettingsState extends State<LocalFavoritesSettings> {
   @override
   Widget build(BuildContext context) {
+    final folderNames = LocalFavoritesManager().folderNames;
+    final folderIndex = folderNames.indexOf(appdata.settings[51]);
+    const pageOptions = ["1", "2", "3", "4", "5", "10", "99"];
+    final pageIndex = pageOptions.indexOf(appdata.settings[71]);
     return Column(
       children: [
         ListTile(
@@ -17,15 +21,13 @@ class _LocalFavoritesSettingsState extends State<LocalFavoritesSettings> {
           title: Text("快速收藏".tl),
           subtitle: Text("长按收藏按钮执行快速收藏".tl),
           trailing: components.Select(
-            initialValue: LocalFavoritesManager()
-                .folderNames
-                .indexOf(appdata.settings[51]),
+            initialValue: folderIndex >= 0 ? folderIndex : 0,
             onChange: (i) {
-              appdata.settings[51] =
-              LocalFavoritesManager().folderNames[i];
+              if (i < 0 || i >= folderNames.length) return;
+              appdata.settings[51] = folderNames[i];
               appdata.updateSettings();
             },
-            values: LocalFavoritesManager().folderNames,
+            values: folderNames,
           ),
         ),
         SelectSettingWithAppdata(
@@ -50,11 +52,11 @@ class _LocalFavoritesSettingsState extends State<LocalFavoritesSettings> {
           leading: const Icon(Icons.sync),
           title: Text("下拉更新拉取页数".tl),
           trailing: components.Select(
-            initialValue: ["1", "2", "3", "4", "5", "10", "99"]
-                .indexOf(appdata.settings[71]),
-            values: const ["1", "2", "3", "4", "5", "10", "99"],
+            initialValue: pageIndex >= 0 ? pageIndex : 0,
+            values: pageOptions,
             onChange: (i) {
-              appdata.settings[71] = ["1", "2", "3", "4", "5", "10", "99"][i];
+              if (i < 0 || i >= pageOptions.length) return;
+              appdata.settings[71] = pageOptions[i];
               appdata.updateSettings();
             },
             width: 140,

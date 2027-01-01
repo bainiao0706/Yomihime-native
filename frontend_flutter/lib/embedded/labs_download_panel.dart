@@ -1,14 +1,17 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:archive/archive.dart';
-import 'package:file_picker/file_picker.dart';
+import '../suwayomi/gamepad_file_browser.dart';
 import 'package:path/path.dart' as p;
 import 'package:material_ui/material_ui.dart';
+import 'package:pica_comic/foundation/labs_config.dart';
 import 'package:pica_comic/embedded/mdm_adapter.dart';
 import 'package:pica_comic/embedded/library.dart';
 import 'package:pica_comic/pages/settings/labs_settings_page.dart';
+import 'package:pica_comic/suwayomi/gamepad_console.dart';
 import 'package:pica_comic/suwayomi/suwayomi_settings_sections.dart'
     show EmbeddedSettingsBridge;
+import 'package:pica_comic/suwayomi/xbox_gamepad_service.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
 const String _kDownloadModeBuiltin = 'builtin';
@@ -101,6 +104,25 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final clamped = value.clamp(min, max);
+    if (XboxGamepadService.instance.console.value) {
+      final span = max - min;
+      final step = span >= 64 ? 4 : 1;
+      final progress = span <= 0 ? 0.0 : (clamped - min) / span;
+      return PadStepperRow(
+        key: sliderKey,
+        title: title,
+        subtitle: helperText,
+        valueLabel: valueLabel,
+        progress: progress,
+        enabled: enabled,
+        onDecrement: !enabled || clamped <= min
+            ? null
+            : () => onChanged((clamped - step).clamp(min, max)),
+        onIncrement: !enabled || clamped >= max
+            ? null
+            : () => onChanged((clamped + step).clamp(min, max)),
+      );
+    }
     return Opacity(
       opacity: enabled ? 1.0 : 0.56,
       child: Column(
@@ -174,13 +196,17 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
     }
 
     return ListenableBuilder(
-      listenable: lib,
+      listenable: Listenable.merge(
+        [lib, LabsConfig.instance, XboxGamepadService.instance.console],
+      ),
       builder: (context, _) {
+        final console = XboxGamepadService.instance.console.value;
         final theme = Theme.of(context);
         final colors = theme.colorScheme;
         final isDark = theme.brightness == Brightness.dark;
         final enabled = lib.labsDownloadEnabled;
         final conservative = lib.conservativeRequests;
+        final custom = lib.customDownloader;
         final mode = lib.downloadMode != _kDownloadModeBuiltin
             ? _custom
             : _kDownloadModeBuiltin;
@@ -192,20 +218,30 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SwitchListTile(
-              key: const ValueKey('labs-download-enabled-switch'),
-              contentPadding: EdgeInsets.zero,
-              title: const Text('启用实验性并发下载'),
-              subtitle: Text(
-                subtitleText,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onSurfaceVariant,
-                  height: 1.4,
+            if (console)
+              PadSwitchRow(
+                key: const ValueKey('labs-download-enabled-switch'),
+                icon: Icons.speed_outlined,
+                title: '启用实验性并发下载',
+                subtitle: subtitleText,
+                value: enabled,
+                onChanged: lib.setLabsDownloadEnabled,
+              )
+            else
+              SwitchListTile(
+                key: const ValueKey('labs-download-enabled-switch'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('启用实验性并发下载'),
+                subtitle: Text(
+                  subtitleText,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    height: 1.4,
+                  ),
                 ),
+                value: enabled,
+                onChanged: lib.setLabsDownloadEnabled,
               ),
-              value: enabled,
-              onChanged: lib.setLabsDownloadEnabled,
-            ),
             if (conservative) ...[
               const SizedBox(height: 8),
               _buildBanner(
@@ -246,35 +282,71 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
               onChanged: lib.setLabsDownloadImages,
             ),
             const Divider(height: 24),
-            Text(
-              '下载模式',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                fontWeight: FontWeight.w500,
+            if (console)
+              PadActionRow(
+                key: const ValueKey('labs-download-mode-selector'),
+                icon: mode == _custom
+                    ? Icons.open_in_new_outlined
+                    : Icons.download_outlined,
+                title: '下载模式',
+                subtitle: mode == _custom
+                    ? (lib.externalDownloader?.label ?? '自定义下载器')
+                    : '选择自定义可指定本机下载器，每话提交一个 CBZ 任务。',
+                trailingText: mode == _custom ? '自定义' : '内置',
+                onTap: () async {
+                  final chosen = await showPadChoiceDialog<String>(
+                    context: context,
+                    title: '下载模式',
+                    current: mode,
+                    options: const [
+                      (
+                        value: _kDownloadModeBuiltin,
+                        label: '内置',
+                        subtitle: '使用应用内置并发下载引擎',
+                      ),
+                      (
+                        value: _custom,
+                        label: '自定义',
+                        subtitle: '指定本机下载器，每话提交一个 CBZ 任务',
+                      ),
+                    ],
+                  );
+                  if (chosen != null && mounted) {
+                    await _selectMode(lib, chosen);
+                  }
+                },
+              )
+            else ...[
+              Text(
+                '下载模式',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w500,
+                ),
               ),
-            ),
-            const SizedBox(height: 8),
-            SegmentedButton<String>(
-              key: const ValueKey('labs-download-mode-selector'),
-              showSelectedIcon: false,
-              segments: const <ButtonSegment<String>>[
-                ButtonSegment<String>(
-                  value: _kDownloadModeBuiltin,
-                  icon: Icon(Icons.download_outlined, size: 18),
-                  label: Text('内置'),
-                ),
-                ButtonSegment<String>(
-                  value: _custom,
-                  icon: Icon(Icons.open_in_new_outlined, size: 18),
-                  label: Text('自定义'),
-                ),
-              ],
-              selected: <String>{mode},
-              onSelectionChanged: (selection) {
-                if (selection.isNotEmpty) {
-                  _selectMode(lib, selection.first);
-                }
-              },
-            ),
+              const SizedBox(height: 8),
+              SegmentedButton<String>(
+                key: const ValueKey('labs-download-mode-selector'),
+                showSelectedIcon: false,
+                segments: const <ButtonSegment<String>>[
+                  ButtonSegment<String>(
+                    value: _kDownloadModeBuiltin,
+                    icon: Icon(Icons.download_outlined, size: 18),
+                    label: Text('内置'),
+                  ),
+                  ButtonSegment<String>(
+                    value: _custom,
+                    icon: Icon(Icons.open_in_new_outlined, size: 18),
+                    label: Text('自定义'),
+                  ),
+                ],
+                selected: <String>{mode},
+                onSelectionChanged: (selection) {
+                  if (selection.isNotEmpty) {
+                    _selectMode(lib, selection.first);
+                  }
+                },
+              ),
+            ],
             const SizedBox(height: 10),
             if (mode == _custom) ...[
               ListTile(
@@ -282,7 +354,7 @@ class _LabsDownloadPanelState extends State<LabsDownloadPanel> {
                 title: Text(lib.externalDownloader?.label ?? '自定义下载器'),
                 subtitle: Text(lib.downloadMode == 'external_mdm'
                     ? MdmAdapter.executable
-                    : lib.customDownloader!.program),
+                    : (custom?.program ?? '')),
                 trailing: OutlinedButton(
                     onPressed: () => _selectMode(lib, _custom),
                     child: const Text('更改下载器')),
@@ -333,11 +405,11 @@ class _DownloaderDialogState extends State<_DownloaderDialog> {
 
   Future<void> pick() async {
     try {
-      final selection = await FilePicker.platform.pickFiles(
-          type: FileType.custom,
-          allowedExtensions: ['exe'],
-          dialogTitle: '选择下载器程序');
-      final file = selection?.files.single.path;
+      final file = await pickFileAdaptive(
+        context,
+        title: '选择下载器程序',
+        allowedExtensions: const ['exe'],
+      );
       if (!mounted || file == null) return;
       final preset = switch (p.basename(file).toLowerCase()) {
         'idman.exe' => 'IDM',

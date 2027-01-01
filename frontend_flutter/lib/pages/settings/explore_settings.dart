@@ -17,7 +17,7 @@ Widget buildExploreSettings(BuildContext context, bool popUp) {
       ),
       NewPageSetting(
         title: "网络收藏页面".tl,
-        onTap: () => showPopUpWidget(App.globalContext!,
+        onTap: () => showPopUpWidget(context,
             MultiPagesFilter("网络收藏页面".tl, 68, networkFavorites())),
         icon: const Icon(Icons.local_activity_outlined),
       ),
@@ -28,7 +28,7 @@ Widget buildExploreSettings(BuildContext context, bool popUp) {
       ),
       NewPageSetting(
           title: "分类页面".tl,
-          onTap: () => showPopUpWidget(App.globalContext!,
+          onTap: () => showPopUpWidget(context,
               MultiPagesFilter("分类页面".tl, 67, categoryPages())),
           icon:  const Icon(Icons.account_tree_outlined)
       ),
@@ -58,8 +58,12 @@ Widget buildExploreSettings(BuildContext context, bool popUp) {
         leading: const Icon(Icons.search),
         title: "默认搜索源".tl,
         values: searchSource,
-        initialValue: searchSource.indexOf(appdata.appSettings.initialSearchTarget),
+        initialValue: (() {
+          final index = searchSource.indexOf(appdata.appSettings.initialSearchTarget);
+          return index >= 0 ? index : 0;
+        })(),
         onChanged: (i) {
+          if (i < 0 || i >= searchSource.length) return;
           appdata.appSettings.initialSearchTarget = searchSource[i];
           appdata.updateSettings();
         },
@@ -138,7 +142,7 @@ Widget buildExploreSettings(BuildContext context, bool popUp) {
       SelectSetting(
         leading: const Icon(Icons.web),
         title: "漫画块显示模式".tl,
-        initialValue: int.parse(appdata.settings[44].split(',').first),
+        initialValue: int.tryParse(appdata.settings[44].split(',').first) ?? 0,
         onChanged: (i) {
           var settings = appdata.settings[44].split(',');
           settings[0] = i.toString();

@@ -11,6 +11,12 @@ class CommentsPageLogic extends StateController {
   bool sending = false;
   var controller = TextEditingController();
 
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
   void change() {
     isLoading = !isLoading;
     update();
@@ -207,6 +213,12 @@ class ReplyPageLogic extends StateController {
   var comments = Reply("", 0, 1, []);
   bool sending = false;
   var controller = TextEditingController();
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
 
   void change() {
     isLoading = !isLoading;

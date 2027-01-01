@@ -91,10 +91,18 @@ class PicacgLeaveMsgPageLogic extends StateController {
   int total = 0;
   int limit = 20;
   final controller = TextEditingController();
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    controller.dispose();
+    super.dispose();
+  }
 
   /// 加载指定页的留言, [toEnd]为true时追加到列表末尾
   Future<void> loadPage(int page, {bool toEnd = false}) async {
-    if (loading) {
+    if (loading || _disposed) {
       return;
     }
     loading = true;
@@ -103,6 +111,7 @@ class PicacgLeaveMsgPageLogic extends StateController {
       expiredTime: CacheExpiredTime.no,
     );
     loading = false;
+    if (_disposed) return;
     if (res.error) {
       isLoading = false;
       update();
@@ -115,9 +124,9 @@ class PicacgLeaveMsgPageLogic extends StateController {
       return;
     }
     var comments = data["comments"];
-    pages = int.parse(comments["pages"].toString());
-    limit = int.parse(comments["limit"].toString());
-    total = int.parse(comments["total"].toString());
+    pages = int.tryParse(comments["pages"].toString()) ?? 1;
+    limit = int.tryParse(comments["limit"].toString()) ?? 20;
+    total = int.tryParse(comments["total"].toString()) ?? 0;
     var docs = comments["docs"] ?? [];
     var newItems = <LeaveMsgItem>[];
     if (page == 1) {
@@ -168,6 +177,7 @@ class PicacgLeaveMsgPage extends StatelessWidget {
       ),
       body: StateBuilder<PicacgLeaveMsgPageLogic>(
         init: PicacgLeaveMsgPageLogic(),
+        dispose: (logic) => logic.dispose(),
         builder: (logic) {
           if (logic.isLoading) {
             if (!logic.started) {
@@ -196,8 +206,15 @@ class PicacgLeaveMsgPage extends StatelessWidget {
                               childCount: logic.items.length,
                               (context, index) {
                         if (index == logic.items.length - 1 &&
-                            logic.page < logic.pages) {
-                          logic.loadPage(logic.page + 1, toEnd: true);
+                            logic.page < logic.pages &&
+                            !logic.loading) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (!logic._disposed &&
+                                logic.page < logic.pages &&
+                                !logic.loading) {
+                              logic.loadPage(logic.page + 1, toEnd: true);
+                            }
+                          });
                         }
                         var comment = logic.items[index].comment;
                         var floor = logic.items[index].floor;
@@ -235,8 +252,7 @@ class PicacgLeaveMsgPage extends StatelessWidget {
                         ),
                       SliverPadding(
                         padding: EdgeInsets.only(
-                            bottom:
-                                MediaQuery.of(App.globalContext!).padding.bottom),
+                            bottom: MediaQuery.paddingOf(context).bottom),
                       ),
                     ],
                   ),
@@ -302,6 +318,7 @@ class PicacgLeaveMsgPage extends StatelessWidget {
                                               kLeaveMsgId,
                                               logic.controller.text,
                                               false);
+                                          if (logic._disposed) return;
                                           if (b) {
                                             logic.controller.text = "";
                                             logic.sending = false;
@@ -360,38 +377,10 @@ class PicacgLeaveMsgPage extends StatelessWidget {
                 onTap: () async {
                   final page = await showDialog<int>(
                     context: context,
-                    builder: (context) {
-                      final controller = TextEditingController(
-                        text: logic.page.toString(),
-                      );
-                      return ContentDialog(
-                        title: "输入页码".tl,
-                        content: TextField(
-                          controller: controller,
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(
-                            labelText: "页码".tl,
-                            hintText: "1-${logic.pages}",
-                          ),
-                          inputFormatters: <TextInputFormatter>[
-                            FilteringTextInputFormatter.digitsOnly,
-                          ],
-                        ).paddingHorizontal(16),
-                        actions: [
-                          Button.filled(
-                            onPressed: () {
-                              final p = int.tryParse(controller.text);
-                              if (p != null && p >= 1 && p <= logic.pages) {
-                                Navigator.pop(context, p);
-                              } else {
-                                showToast(message: "页码无效".tl);
-                              }
-                            },
-                            child: Text("确认".tl),
-                          ),
-                        ],
-                      );
-                    },
+                    builder: (_) => _LeaveMsgPageJumpDialog(
+                      initialPage: logic.page,
+                      maxPages: logic.pages,
+                    ),
                   );
                   if (page != null) {
                     logic.jumpTo(page);
@@ -414,5 +403,66 @@ class PicacgLeaveMsgPage extends StatelessWidget {
         ).fixWidth(84),
       ],
     ).paddingVertical(8).paddingHorizontal(16);
+  }
+}
+
+class _LeaveMsgPageJumpDialog extends StatefulWidget {
+  const _LeaveMsgPageJumpDialog({
+    required this.initialPage,
+    required this.maxPages,
+  });
+
+  final int initialPage;
+  final int maxPages;
+
+  @override
+  State<_LeaveMsgPageJumpDialog> createState() =>
+      _LeaveMsgPageJumpDialogState();
+}
+
+class _LeaveMsgPageJumpDialogState extends State<_LeaveMsgPageJumpDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialPage.toString());
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ContentDialog(
+      title: "输入页码".tl,
+      content: TextField(
+        controller: _controller,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          labelText: "页码".tl,
+          hintText: "1-${widget.maxPages}",
+        ),
+        inputFormatters: <TextInputFormatter>[
+          FilteringTextInputFormatter.digitsOnly,
+        ],
+      ).paddingHorizontal(16),
+      actions: [
+        Button.filled(
+          onPressed: () {
+            final p = int.tryParse(_controller.text);
+            if (p != null && p >= 1 && p <= widget.maxPages) {
+              Navigator.pop(context, p);
+            } else {
+              showToast(message: "页码无效".tl);
+            }
+          },
+          child: Text("确认".tl),
+        ),
+      ],
+    );
   }
 }

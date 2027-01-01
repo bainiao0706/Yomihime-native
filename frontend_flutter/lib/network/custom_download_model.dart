@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show compute;
@@ -206,7 +207,7 @@ class CustomDownloadingItem extends DownloadingItem {
     DownloadProgress? result;
     await for (final progress
         in ImageManager().getCustomThumbnail(cover, source.key, headers)) {
-      if (progress.currentBytes == progress.expectedBytes) {
+      if (progress.finished) {
         result = progress;
       }
     }
@@ -215,28 +216,41 @@ class CustomDownloadingItem extends DownloadingItem {
     }
     final bytes = result.data ?? await result.getFile().readAsBytes();
     if (file.existsSync()) return;
-    await file.create(recursive: true);
-    await file.writeAsBytes(bytes);
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(file.path);
   }
 
   Future<void> getOneEp(int i, Map<int, List<String>> links) async {
     if (links[i + 1] != null) return;
+    final ids = comic.chapters!.ids.toList();
+    if (i < 0 || i >= ids.length) {
+      throw RangeError.index(i, ids, 'episode index');
+    }
 
+    Object? lastError;
     int retry = 0;
 
     while (retry < 3) {
       try {
-        links[i + 1] = (await source.loadComicPages!(
-                comic.comicId, comic.chapters!.ids.elementAt(i)))
-            .data;
+        final res = await source.loadComicPages!(
+            comic.comicId, ids[i]);
+        if (res.error) {
+          throw Exception(res.errorMessage ?? "Failed to load chapter pages");
+        }
+        links[i + 1] = res.data;
         return;
       } catch (e) {
-        await Future.delayed(const Duration(seconds: 3));
+        lastError = e;
         retry++;
+        if (retry < 3) {
+          await Future.delayed(const Duration(seconds: 3));
+        }
       }
     }
 
-    throw Exception("Failed to get chapters");
+    throw Exception("Failed to get chapters: $lastError");
   }
 
   @override
@@ -255,6 +269,9 @@ class CustomDownloadingItem extends DownloadingItem {
       await Future.wait(futures);
     } else {
       var res = await source.loadComicPages!(comic.comicId, null);
+      if (res.error) {
+        throw Exception(res.errorMessage ?? "Failed to load comic pages");
+      }
       links[0] = res.data;
     }
     await source.resetWebFallback();
@@ -360,7 +377,11 @@ class CustomDownloadingItem extends DownloadingItem {
         if (!res.error && res.data.isNotEmpty) {
           var allComments = res.data.toList();
           var maxP = res.subData;
-          for (var p = 2; maxP != null && p <= maxP; p++) {
+          const maxCommentPages = 50;
+          final pageLimit = maxP is num
+              ? (maxP.toInt() > maxCommentPages ? maxCommentPages : maxP.toInt())
+              : 0;
+          for (var p = 2; p <= pageLimit; p++) {
             var r = await source.chapterCommentsLoader!(
               comic.comicId,
               epId,
@@ -379,7 +400,9 @@ class CustomDownloadingItem extends DownloadingItem {
             chapterTitle: chapterTitle,
           );
         }
-      } catch (e) {
+      } catch (e, s) {
+        LogManager.addLog(LogLevel.warning, "Download",
+            "Failed to save chapter comments for ep $ep: $e\n$s");
         continue;
       }
     }
@@ -433,9 +456,164 @@ class CustomArchiveDownloadingItem extends CustomDownloadingItem {
     _work = _downloadArchive(cancel, previous);
   }
 
+  static const int _maxArchiveBytes = 2 * 1024 * 1024 * 1024;
+  static const int _maxArchiveRedirects = 5;
+  static final RegExp _numericImageName = RegExp(
+    r'^\d+\.(jpg|jpeg|png|gif|webp|avif|bmp)$',
+    caseSensitive: false,
+  );
+
+  static InternetAddress? _tryParseNonCanonicalIpv4(String rawHost) {
+    final host = rawHost.trim().toLowerCase();
+    if (host.isEmpty) return null;
+    final parts = host.split('.');
+    if (parts.isEmpty || parts.length > 4) return null;
+    final values = <int>[];
+    for (final part in parts) {
+      if (part.isEmpty) return null;
+      int? parsed;
+      if (part.startsWith('0x') && part.length > 2) {
+        parsed = int.tryParse(part.substring(2), radix: 16);
+      } else if (part.startsWith('0') && part.length > 1) {
+        parsed = int.tryParse(part.substring(1), radix: 8);
+      } else if (RegExp(r'^[0-9]+$').hasMatch(part)) {
+        parsed = int.tryParse(part, radix: 10);
+      } else {
+        return null;
+      }
+      if (parsed == null || parsed < 0) return null;
+      values.add(parsed);
+    }
+    int ip;
+    switch (values.length) {
+      case 1:
+        if (values[0] > 0xffffffff) return null;
+        ip = values[0];
+      case 2:
+        if (values[0] > 0xff || values[1] > 0xffffff) return null;
+        ip = (values[0] << 24) | values[1];
+      case 3:
+        if (values[0] > 0xff || values[1] > 0xff || values[2] > 0xffff) {
+          return null;
+        }
+        ip = (values[0] << 24) | (values[1] << 16) | values[2];
+      case 4:
+        if (values.any((v) => v > 0xff)) return null;
+        ip = (values[0] << 24) |
+            (values[1] << 16) |
+            (values[2] << 8) |
+            values[3];
+      default:
+        return null;
+    }
+    return InternetAddress.fromRawAddress(
+      Uint8List.fromList([
+        (ip >> 24) & 0xff,
+        (ip >> 16) & 0xff,
+        (ip >> 8) & 0xff,
+        ip & 0xff,
+      ]),
+      type: InternetAddressType.IPv4,
+    );
+  }
+
+  static bool _isBlockedArchiveIp(InternetAddress address) {
+    if (address.isLoopback || address.isLinkLocal || address.isMulticast) {
+      return true;
+    }
+    final bytes = address.rawAddress;
+    if (address.type == InternetAddressType.IPv4 && bytes.length == 4) {
+      final a = bytes[0];
+      final b = bytes[1];
+      if (a == 0 || a == 10 || a == 127 || a >= 240) return true;
+      if (a == 100 && b >= 64 && b <= 127) return true;
+      if (a == 169 && b == 254) return true;
+      if (a == 172 && b >= 16 && b <= 31) return true;
+      if (a == 192 && b == 168) return true;
+      return false;
+    }
+    if (address.type == InternetAddressType.IPv6 && bytes.length == 16) {
+      if (bytes.every((x) => x == 0)) return true;
+      if ((bytes[0] & 0xfe) == 0xfc) return true;
+      if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true;
+      final isV4Mapped = bytes.sublist(0, 10).every((x) => x == 0) &&
+          bytes[10] == 0xff &&
+          bytes[11] == 0xff;
+      if (isV4Mapped) {
+        return _isBlockedArchiveIp(InternetAddress.fromRawAddress(
+            bytes.sublist(12, 16),
+            type: InternetAddressType.IPv4));
+      }
+      final isV4Compat = bytes.sublist(0, 12).every((x) => x == 0);
+      if (isV4Compat) {
+        return _isBlockedArchiveIp(InternetAddress.fromRawAddress(
+            bytes.sublist(12, 16),
+            type: InternetAddressType.IPv4));
+      }
+      final isNat64 = bytes[0] == 0x00 &&
+          bytes[1] == 0x64 &&
+          bytes[2] == 0xff &&
+          bytes[3] == 0x9b &&
+          bytes.sublist(4, 12).every((x) => x == 0);
+      if (isNat64) {
+        return _isBlockedArchiveIp(InternetAddress.fromRawAddress(
+            bytes.sublist(12, 16),
+            type: InternetAddressType.IPv4));
+      }
+      if (bytes[0] == 0x20 && bytes[1] == 0x02) {
+        return _isBlockedArchiveIp(InternetAddress.fromRawAddress(
+            bytes.sublist(2, 6),
+            type: InternetAddressType.IPv4));
+      }
+    }
+    return false;
+  }
+
+  static Future<void> _validateArchiveUri(Uri uri) async {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw ArgumentError('Blocked non-http(s) archive URL scheme: $scheme');
+    }
+    var host = uri.host.trim().toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    host = host.replaceAll(RegExp(r'\.+$'), '');
+    if (host.isEmpty || host == 'localhost' || host.endsWith('.localhost')) {
+      throw ArgumentError('Blocked archive host: $host');
+    }
+    final literal =
+        InternetAddress.tryParse(host) ?? _tryParseNonCanonicalIpv4(host);
+    if (literal != null) {
+      if (_isBlockedArchiveIp(literal)) {
+        throw ArgumentError('Blocked private/loopback archive IP: $host');
+      }
+      return;
+    }
+    try {
+      final resolved = await InternetAddress.lookup(host)
+          .timeout(const Duration(seconds: 5));
+      for (final addr in resolved) {
+        if (_isBlockedArchiveIp(addr)) {
+          throw ArgumentError(
+              'Archive host resolved to private/loopback IP: $host');
+        }
+      }
+    } on ArgumentError {
+      rethrow;
+    } catch (_) {
+      // Allow DNS failures to surface via Dio / proxy.
+    }
+  }
+
   Future<void> _downloadArchive(CancelToken cancel, Future<void>? previous) async {
     final dio = logDio();
     try {
+      final initialUri = Uri.tryParse(archiveUrl);
+      if (initialUri == null) {
+        throw ArgumentError('Invalid archive URL: $archiveUrl');
+      }
+      await _validateArchiveUri(initialUri);
       // Serialize runs so resumed downloads cannot race extraction or file writes.
       await previous;
       if (cancel.isCancelled) return;
@@ -450,18 +628,80 @@ class CustomArchiveDownloadingItem extends CustomDownloadingItem {
       final clock = Stopwatch()..start();
       var lastBytes = 0;
       final zip = File('$path/.archive.zip');
-      await dio.download(archiveUrl, zip.path, cancelToken: cancel,
-          onReceiveProgress: (received, total) {
-        if (cancel.isCancelled) return;
-        _received = received;
-        _total = (total > received ? total : received) + 1;
-        if (clock.elapsedMilliseconds >= 500) {
-          _speed = (received - lastBytes) * 1000 ~/ clock.elapsedMilliseconds;
-          lastBytes = received;
-          clock.reset();
-          updateInfo?.call();
+      // Resolve redirects manually so every hop is validated.
+      var targetUri = initialUri;
+      final visited = <String>{targetUri.removeFragment().toString()};
+      for (int hop = 0; hop <= _maxArchiveRedirects; hop++) {
+        final headResp = await dio.getUri<ResponseBody>(
+          targetUri,
+          cancelToken: cancel,
+          options: Options(
+            responseType: ResponseType.stream,
+            followRedirects: false,
+            validateStatus: (s) => s != null && s >= 200 && s < 400,
+          ),
+        );
+        final status = headResp.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          final loc = headResp.headers.value('location')?.trim();
+          headResp.data?.stream.drain<void>().catchError((_) {});
+          if (loc == null || loc.isEmpty) {
+            throw StateError('Redirect missing Location header');
+          }
+          if (hop == _maxArchiveRedirects) {
+            throw StateError('Exceeded maximum archive redirects');
+          }
+          final next = targetUri.resolve(loc);
+          await _validateArchiveUri(next);
+          if (!visited.add(next.removeFragment().toString())) {
+            throw StateError('Redirect loop detected');
+          }
+          targetUri = next;
+          continue;
         }
-      });
+        final contentLen =
+            int.tryParse(headResp.headers.value('content-length') ?? '');
+        if (contentLen != null && contentLen > _maxArchiveBytes) {
+          headResp.data?.stream.drain<void>().catchError((_) {});
+          throw StateError('Archive exceeds maximum allowed size');
+        }
+        final bodyStream = headResp.data?.stream;
+        if (bodyStream == null) {
+          throw StateError('Archive response body is empty');
+        }
+        final tmpZip = File('${zip.path}.tmp');
+        final sink = tmpZip.openWrite();
+        int received = 0;
+        final total = contentLen ?? 0;
+        try {
+          await for (final chunk in bodyStream) {
+            if (cancel.isCancelled) break;
+            received += chunk.length;
+            if (received > _maxArchiveBytes) {
+              cancel.cancel('Archive exceeds maximum allowed size');
+              throw StateError('Archive exceeds maximum allowed size');
+            }
+            sink.add(chunk);
+            _received = received;
+            _total = (total > received ? total : received) + 1;
+            if (clock.elapsedMilliseconds >= 500) {
+              _speed = (received - lastBytes) * 1000 ~/ clock.elapsedMilliseconds;
+              lastBytes = received;
+              clock.reset();
+              updateInfo?.call();
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        if (cancel.isCancelled) {
+          if (await tmpZip.exists()) await tmpZip.delete();
+          return;
+        }
+        await tmpZip.rename(zip.path);
+        break;
+      }
       if (cancel.isCancelled) return;
       _speed = 0;
       await updateInfo?.call();
@@ -472,20 +712,24 @@ class CustomArchiveDownloadingItem extends CustomDownloadingItem {
       await for (final file in Directory(path).list()) {
         if (cancel.isCancelled) return;
         if (file is File &&
-            RegExp(r'^\d+\.(jpg|jpeg|png|gif|webp|avif|bmp)$')
-                .hasMatch(file.uri.pathSegments.last)) {
+            _numericImageName.hasMatch(file.uri.pathSegments.last)) {
           await file.delete();
         }
       }
       await for (final file in staging.list()) {
         if (cancel.isCancelled) return;
         if (file is File) {
-          await file.copy('$path/${file.uri.pathSegments.last}');
+          final fileName = file.uri.pathSegments.last;
+          if (!_numericImageName.hasMatch(fileName)) continue;
+          final dest = File('$path/$fileName');
+          final tmpDest = File('$path/$fileName.tmp');
+          await file.copy(tmpDest.path);
+          await tmpDest.rename(dest.path);
         }
       }
       if (cancel.isCancelled) return;
-      await staging.delete(recursive: true);
-      await zip.delete();
+      if (await staging.exists()) await staging.delete(recursive: true);
+      if (await zip.exists()) await zip.delete();
       if (cancel.isCancelled) return;
       _received = _total;
       if (identical(DownloadManager().downloading.firstOrNull, this)) {
@@ -511,9 +755,30 @@ class CustomArchiveDownloadingItem extends CustomDownloadingItem {
   @override
   void stop() async {
     _stopped = true;
-    _cancel?.cancel();
-    await _work;
-    if (directory != null) super.stop();
+    final token = _cancel;
+    token?.cancel();
+    final work = _work;
+    final capturedDir = directory;
+    await work;
+    if (capturedDir == null || capturedDir.isEmpty) return;
+    if (!identical(_cancel, token)) return;
+    final archiveZip = File('$path/.archive.zip');
+    final archiveZipTmp = File('$path/.archive.zip.tmp');
+    final archivePages = Directory('$path/.archive-pages');
+    try {
+      if (await archiveZip.exists()) await archiveZip.delete();
+      if (await archiveZipTmp.exists()) await archiveZipTmp.delete();
+      if (await archivePages.exists()) {
+        await archivePages.delete(recursive: true);
+      }
+    } catch (_) {}
+    if (DownloadManager()
+        .downloading
+        .any((e) => !identical(e, this) && e.id == id)) {
+      return;
+    }
+    directory = capturedDir;
+    super.stop();
   }
 
   @override

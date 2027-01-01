@@ -50,7 +50,7 @@ WicFrame? _decode(String path, Uint8List bytes) {
     if (rgba == nullptr) return null;
     final width = size[0];
     final height = size[1];
-    if (width <= 0 || height <= 0 || width * height > _maxWicPixels) {
+    if (width <= 0 || height <= 0 || width > _maxWicPixels ~/ height) {
       return null;
     }
     return (

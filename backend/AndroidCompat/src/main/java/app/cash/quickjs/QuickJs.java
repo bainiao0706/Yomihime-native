@@ -4,23 +4,59 @@ import org.graalvm.polyglot.*;
 
 import java.io.Closeable;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class QuickJs implements Closeable {
-    private Context context;
+    private static final long DEFAULT_TIMEOUT_MS = 30_000L;
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "quickjs-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final AtomicReference<Context> contextRef;
+    private final long timeoutMs;
 
     public static QuickJs create() {
         return new QuickJs();
     }
 
     public QuickJs() {
-        this.context = Context
+        this(resolveTimeoutMs());
+    }
+
+    public QuickJs(long timeoutMs) {
+        this.timeoutMs = timeoutMs > 0L ? timeoutMs : DEFAULT_TIMEOUT_MS;
+        this.contextRef = new AtomicReference<>(Context
                 .newBuilder("js")
-                .allowHostAccess(HostAccess.ALL)
+                .allowHostAccess(HostAccess.EXPLICIT)
                 .allowPolyglotAccess(PolyglotAccess.NONE)
                 .allowHostClassLoading(false)
-                .build();
-        context.enter();
+                .allowIO(false)
+                .allowCreateThread(false)
+                .allowNativeAccess(false)
+                .build());
+    }
+
+    private static long resolveTimeoutMs() {
+        String raw = System.getProperty("yomihime.quickjs.timeoutMs");
+        if (raw != null && !raw.trim().isEmpty()) {
+            try {
+                long parsed = Long.parseLong(raw.trim());
+                if (parsed > 0L) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return DEFAULT_TIMEOUT_MS;
     }
 
     public Object evaluate(String script, String ignoredFileName) {
@@ -28,11 +64,43 @@ public final class QuickJs implements Closeable {
     }
 
     public Object evaluate(String script) {
+        Context ctx = this.contextRef.get();
+        if (ctx == null) {
+            throw new QuickJsException("QuickJs context is closed", null);
+        }
+        AtomicBoolean finished = new AtomicBoolean(false);
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> watchdogTask = WATCHDOG.schedule(() -> {
+            if (finished.compareAndSet(false, true)) {
+                timedOut.set(true);
+                this.contextRef.compareAndSet(ctx, null);
+                try {
+                    ctx.close(true);
+                } catch (Exception ignored) {
+                }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+        boolean entered = false;
         try {
-            Value value = context.eval("js", script);
+            ctx.enter();
+            entered = true;
+            Value value = ctx.eval("js", script);
             return translateType(value);
         } catch (Exception exception) {
+            if (timedOut.get()) {
+                this.contextRef.compareAndSet(ctx, null);
+                throw new QuickJsException("QuickJs execution timed out after " + timeoutMs + "ms", exception);
+            }
             throw new QuickJsException(exception.getMessage(), exception);
+        } finally {
+            finished.set(true);
+            watchdogTask.cancel(false);
+            if (entered) {
+                try {
+                    ctx.leave();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
@@ -77,23 +145,34 @@ public final class QuickJs implements Closeable {
     }
 
     public byte[] compile(String sourceCode, String ignoredFileName) {
-        return sourceCode.getBytes();
+        return sourceCode.getBytes(StandardCharsets.UTF_8);
     }
 
     public Object execute(byte[] bytecode) {
-        return this.evaluate(new String(bytecode));
+        return this.evaluate(new String(bytecode, StandardCharsets.UTF_8));
     }
 
     public <T> void set(String name, Class<T> ignoredType, T object) {
-        context.getBindings("js").putMember(name, object);
+        Context ctx = this.contextRef.get();
+        if (ctx == null) {
+            throw new QuickJsException("QuickJs context is closed", null);
+        }
+        ctx.enter();
+        try {
+            ctx.getBindings("js").putMember(name, object);
+        } finally {
+            try {
+                ctx.leave();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
     public void close() {
-        if (this.context != null) {
-            this.context.leave();
-            this.context.close();
-            this.context = null;
+        Context ctx = this.contextRef.getAndSet(null);
+        if (ctx != null) {
+            ctx.close(true);
         }
     }
 }
